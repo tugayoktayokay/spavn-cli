@@ -1,0 +1,55 @@
+src/memory.rs
+  h_8896a74f9763fb 185-188,197
+src/tools/shell.rs
+  h_8896a74f9763fb 57-61,91,94
+src/hud/input.rs
+  h_8896a74f9763fb 724-726,1355-1387
+src/router/openai.rs
+  h_8896a74f9763fb 207,210,293-299,437-442,449,506-511,641-645,749-846
+src/hud/dock.rs
+  h_8896a74f9763fb 149-150,569-572,589-592
+src/main.rs
+  h_8896a74f9763fb 5
+src/tools/read.rs
+  h_8896a74f9763fb 6-11,45,52,56-84,227-231,303,306-307,313,317-321,324-332,355,370-371
+src/router/anthropic.rs
+  h_8896a74f9763fb 144-159,167-173,192-194,236
+src/turn.rs
+  h_8896a74f9763fb 91-97,122,124,162,356,372,374-375,377-378,395-396,440-445,477-478,482,705,753-773,868-869,877,884-898,991,1026,1043,1092,1320-1324,1327-1331
+src/tools/schema.rs
+  h_8896a74f9763fb 41,45,50,59-71,115,119-122
+src/tools/tests.rs
+  h_8896a74f9763fb 1026-1027,1029-1032,1034-1039,1067-1068,1074-1077,1093-1165
+src/session.rs
+  h_8896a74f9763fb 555-557,757,760
+  h_8896a74f9763fb 83,87-102
+src/router/vision.rs
+  h_8896a74f9763fb 52-53
+src/http.rs
+  h_8896a74f9763fb 9-11
+src/hud/pickers.rs
+  h_8896a74f9763fb 90-93
+src/router/mod.rs
+  h_8896a74f9763fb 6,8
+src/tools/search.rs
+  h_8896a74f9763fb 130-135,221-240,242-254,259-274,284,287,291-304,312-319,340,342,347,349,441-447,461-466,483-485
+src/tools/mod.rs
+  h_8896a74f9763fb 9,11,17,389-390,573-577
+src/tools/mcp_subagent.rs
+  h_8896a74f9763fb 316-320,442-446,570-571,573,583-584
+src/hud/mod.rs
+  h_8896a74f9763fb 15-16,35-36,276-293,308-310,318-322,581,584-608,610,642-652,656,658,662,709-719
+src/tools/edit.rs
+  h_8896a74f9763fb 484-618,620-675,855,857-858
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6ca0e303a0471d1b525d59fbee5509aaa669c2a5",
+  "prompts": {},
+  "humans": {
+    "h_8896a74f9763fb": {
+      "author": "TUGAY OKTAY OKAY <tugayoktay.okay@globalbilgi.com.tr>"
+    }
+  }
+}
