@@ -2002,4 +2002,72 @@ mod harness_intelligence_tests {
             Some(crate::spavn_engine::AgentRoleKey::Coder)
         );
     }
+
+    #[test]
+    fn cross_file_atomic_edit_supports_line_range_and_tag_with_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "spavn_xfile_tag_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("a.rs");
+        let fb = dir.join("b.rs");
+        fs::write(&fa, "const A: i32 = 1;\n").unwrap();
+        fs::write(&fb, "const B: i32 = 2;\n").unwrap();
+        let mut c = ToolContext::new(
+            AccessMode::Auto,
+            "local".to_string(),
+            dir.clone(),
+            AgentPhase::Code,
+        );
+        let out_a = exec_read(&mut c, &json!({ "path": "a.rs" }));
+        let out_b = exec_read(&mut c, &json!({ "path": "b.rs" }));
+        let tag_a = out_a
+            .lines()
+            .next()
+            .unwrap()
+            .trim_start_matches("[a.rs#")
+            .trim_end_matches(']')
+            .to_string();
+        let tag_b = out_b
+            .lines()
+            .next()
+            .unwrap()
+            .trim_start_matches("[b.rs#")
+            .trim_end_matches(']')
+            .to_string();
+
+        // Stale tag on entry #2 must roll back entry #1
+        let fail = exec_edit(
+            &mut c,
+            &json!({
+                "path": "a.rs",
+                "files": [
+                    { "path": "a.rs", "start_line": 1, "end_line": 1, "new_text": "const A: i32 = 10;", "tag": tag_a },
+                    { "path": "b.rs", "start_line": 1, "end_line": 1, "new_text": "const B: i32 = 20;", "tag": "0000" }
+                ]
+            }),
+        );
+        assert!(fail.contains("atomic rollback"), "{fail}");
+        assert_eq!(fs::read_to_string(&fa).unwrap(), "const A: i32 = 1;\n");
+
+        // Valid tags on both files succeed atomically
+        let ok = exec_edit(
+            &mut c,
+            &json!({
+                "path": "a.rs",
+                "files": [
+                    { "path": "a.rs", "start_line": 1, "end_line": 1, "new_text": "const A: i32 = 10;", "tag": tag_a },
+                    { "path": "b.rs", "start_line": 1, "end_line": 1, "new_text": "const B: i32 = 20;", "tag": tag_b }
+                ]
+            }),
+        );
+        assert!(ok.starts_with("Successfully edited 2 file(s)"), "{ok}");
+        assert_eq!(fs::read_to_string(&fa).unwrap(), "const A: i32 = 10;\n");
+        assert_eq!(fs::read_to_string(&fb).unwrap(), "const B: i32 = 20;\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

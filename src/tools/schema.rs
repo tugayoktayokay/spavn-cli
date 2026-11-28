@@ -67,15 +67,19 @@ pub fn tool_definitions() -> Value {
                         },
                         "files": {
                             "type": "array",
-                            "description": "Cross-file atomic transaction: array of `{path, old_text, new_text}` applied across multiple files with full rollback on error",
+                            "description": "Cross-file atomic transaction: array of `{path, new_text}` with either `old_text` or `start_line`/`end_line`/`insert_after_line` (plus optional `tag` from `[path#TAG]`), applied atomically across files with full rollback on error",
                             "items": {
                                 "type": "object",
                                 "properties": {
                                     "path": { "type": "string" },
                                     "old_text": { "type": "string" },
-                                    "new_text": { "type": "string" }
+                                    "new_text": { "type": "string" },
+                                    "start_line": { "type": "integer" },
+                                    "end_line": { "type": "integer" },
+                                    "insert_after_line": { "type": "integer" },
+                                    "tag": { "type": "string" }
                                 },
-                                "required": ["path", "old_text", "new_text"]
+                                "required": ["path", "new_text"]
                             }
                         }
                     },
@@ -306,8 +310,9 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }
-        ,
-        {
+    ]);
+    if let Some(arr) = val.as_array_mut() {
+        arr.push(json!({
             "type": "function",
             "function": {
                 "name": "eval",
@@ -323,31 +328,29 @@ pub fn tool_definitions() -> Value {
                     "required": ["language", "code"]
                 }
             }
-        },
-        {
+        }));
+        arr.push(json!({
             "type": "function",
             "function": {
                 "name": "browser",
-                "description": "Open a URL in real headless Chrome/Chromium (supports JS-rendered pages and `localhost` dev servers). Extract rendered text/DOM, capture a PNG screenshot attached directly to vision context, or interact via CDP (`click`, `fill`, `selector`, `eval_js`).",
+                "description": "Persistent headless Chrome/Chromium browser session (keeps cookies, login state, DOM, and localStorage across turns until `op='close'` or `reset: true`). Subsequent calls (`text`, `screenshot`, `click`, `fill`, `eval_js`) may omit `url` to act on the currently open tab.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "op": { "type": "string", "enum": ["open", "text", "screenshot", "eval_js"], "description": "Action: `open`/`text` (rendered text), `screenshot` (PNG attached to vision), `eval_js` (run JS in page)" },
-                        "url": { "type": "string", "description": "Target `http(s)://` URL (public or localhost dev server)" },
+                        "op": { "type": "string", "enum": ["open", "text", "screenshot", "eval_js", "close"], "description": "Action: `open`/`text` (rendered text), `screenshot` (PNG attached to vision), `eval_js` (run JS in page), `close` (shut down persistent session)" },
+                        "url": { "type": "string", "description": "Target `http(s)://` URL (public or localhost dev server; optional once a tab is already open)" },
                         "selector": { "type": "string", "description": "Optional CSS selector to extract text from" },
                         "click": { "type": "string", "description": "Optional CSS selector to click before reading/screenshotting" },
                         "fill": { "type": "object", "properties": { "selector": { "type": "string" }, "value": { "type": "string" } }, "description": "Optional input field to fill before clicking/reading" },
                         "script": { "type": "string", "description": "JavaScript expression to evaluate when `op='eval_js'`" },
                         "width": { "type": "integer", "description": "Viewport width (default 1280)" },
                         "height": { "type": "integer", "description": "Viewport height (default 900)" },
-                        "wait_ms": { "type": "integer", "description": "Wait time after navigation in ms (default 2500)" }
-                    },
-                    "required": ["url"]
+                        "wait_ms": { "type": "integer", "description": "Wait time after navigation in ms (default 2000)" },
+                        "reset": { "type": "boolean", "description": "Restart the persistent browser profile cleanly before running" }
+                    }
                 }
             }
-        }
-    ]);
-    if let Some(arr) = val.as_array_mut() {
+        }));
         for mcp in discover_configured_mcp_tools() {
             arr.push(json!({
                 "type": "function",

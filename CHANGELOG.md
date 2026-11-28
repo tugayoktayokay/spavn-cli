@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.27 (2026-11-28) — Persistent Browser Sessions, Turn Branching & Multi-File Tag Edits
+
+### Browser, Edit & Session Upgrades (`src/tools/browser.rs`, `src/tools/schema.rs`, `src/slash_commands.rs`)
+- **New, persistent multi-turn `browser` session (`src/tools/browser.rs`, `src/tools/schema.rs`)**: Keeps one long-lived headless Chrome + CDP bridge process across turns so cookies, login state, DOM, and localStorage persist; subsequent `text`/`screenshot`/`click`/`fill`/`eval_js` calls may omit `url` to act on the open tab, and `op='close'` / `reset: true` cleanly shut down the session.
+- **New, `/tree` and `/fork <N>` session branching (`src/slash_commands.rs`)**: `/tree` (or `/fork list`) lists all user turns in the active session; `/fork <N>` clones and branches the session up to turn `#N` into a new file while keeping the original session intact.
+- **New, multi-file line-range & snapshot-tag `edit` schema (`src/tools/schema.rs`, `src/tools/tests.rs`)**: `edit(files=[...])` now exposes `start_line`, `end_line`, `insert_after_line`, and `tag` per entry (with `old_text` optional), enabling atomic multi-file line-range edits with stale-tag rollback.
+
 ## v0.2.26 (2026-11-28) — Persistent `eval` Kernels & Built-In `browser` Tool
 
 ### New First-Class Tools (`src/tools/eval.rs`, `src/tools/browser.rs`, `src/tools/mod.rs`, `src/tools/schema.rs`)

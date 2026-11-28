@@ -1594,12 +1594,69 @@ fn cmd_new(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
     None
 }
 
+fn collect_user_turn_indices(messages: &[ChatMessage]) -> Vec<usize> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "user")
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn slice_messages_through_user_turn(messages: &[ChatMessage], turn_1based: usize) -> Option<Vec<ChatMessage>> {
+    let user_idxs = collect_user_turn_indices(messages);
+    if turn_1based == 0 || turn_1based > user_idxs.len() {
+        return None;
+    }
+    let cutoff = if turn_1based < user_idxs.len() {
+        user_idxs[turn_1based]
+    } else {
+        messages.len()
+    };
+    Some(messages[..cutoff].to_vec())
+}
+
 fn cmd_fork(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
     let endpoint = &mut *c.endpoint;
     let session_file = &mut *c.session_file;
     let session_name = &mut *c.session_name;
     let messages = &mut *c.messages;
-    if input == "/fork" {
+    let trimmed = input.trim();
+    if trimmed == "/tree" || trimmed == "/fork list" {
+        let user_idxs = collect_user_turn_indices(messages);
+        if user_idxs.is_empty() {
+            println!("\n{}🌿 No user turns in this session yet.{}", DIM, RESET);
+            return Some(SlashOutcome::Handled);
+        }
+        println!(
+            "\n{}🌿 Session Turn Tree ({} turns — use `/fork <N>` to branch from turn N):{}",
+            GREEN,
+            user_idxs.len(),
+            RESET
+        );
+        for (turn_no, &msg_idx) in user_idxs.iter().enumerate() {
+            let raw = messages[msg_idx].content.as_deref().unwrap_or("");
+            let clean = crate::session::strip_spavn_internal_blocks(raw);
+            let preview: String = clean
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect();
+            println!(
+                "  {}#{} {}[msg {}]{} {}",
+                BOLD,
+                turn_no + 1,
+                DIM,
+                msg_idx,
+                RESET,
+                preview
+            );
+        }
+        return Some(SlashOutcome::Handled);
+    }
+    if trimmed == "/fork" {
         *session_file = fork_session(messages);
         save_session_model(session_file, &endpoint.key);
         *session_name = session_file
@@ -1616,6 +1673,38 @@ fn cmd_fork(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
             messages.len()
         );
         return Some(SlashOutcome::Handled);
+    }
+    if let Some(arg) = trimmed.strip_prefix("/fork ") {
+        let arg = arg.trim().trim_start_matches('#');
+        if let Ok(turn_n) = arg.parse::<usize>() {
+            if let Some(sliced) = slice_messages_through_user_turn(messages, turn_n) {
+                *messages = sliced;
+                *session_file = fork_session(messages);
+                save_session_model(session_file, &endpoint.key);
+                *session_name = session_file
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                println!(
+                    "\n{}🌿 Branched from turn #{} into {}{}{} ({} messages kept; original session untouched)",
+                    GREEN,
+                    turn_n,
+                    BOLD,
+                    session_name,
+                    RESET,
+                    messages.len()
+                );
+                return Some(SlashOutcome::Handled);
+            } else {
+                let total = collect_user_turn_indices(messages).len();
+                println!(
+                    "\n{}⚠️  Turn #{} out of range (session has {} user turns; run `/tree` to list).{}",
+                    YELLOW, turn_n, total, RESET
+                );
+                return Some(SlashOutcome::Handled);
+            }
+        }
     }
     None
 }

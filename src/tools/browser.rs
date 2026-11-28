@@ -1,17 +1,24 @@
-//! Built-in real browser automation tool backed by local Chrome/Chromium headless + CDP.
+//! Built-in real browser automation tool backed by local Chrome/Chromium headless + persistent CDP.
 //!
 //! Zero extra Rust dependencies:
-//! - Fast `open` / `text` and `screenshot` run Chrome `--headless=new` directly.
-//! - Interactive `click`, `fill`, `selector`, and `eval_js` drive Chrome DevTools Protocol (CDP)
-//!   over a short-lived loopback WebSocket using the host's `node` or `bun` runtime.
-//! - Screenshots are attached straight to SPAVN's multimodal vision context (and temp files removed).
+//! - Keeps one long-lived headless Chrome + CDP WebSocket bridge process per SPAVN session
+//!   (over newline-delimited JSON stdio), so cookies, login state, localStorage, and open tabs
+//!   persist across turns until `op: "close"` or `reset: true`.
+//! - Subsequent calls (`click`, `fill`, `text`, `screenshot`, `eval_js`) can omit `url` to act on
+//!   the currently open tab.
+//! - Screenshots are attached straight to SPAVN's multimodal vision context.
+//! - Falls back to one-shot Chrome `--headless=new` when `node`/`bun` is unavailable.
 
 use super::*;
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_WAIT_MS: u64 = 2500;
+const DEFAULT_WAIT_MS: u64 = 2000;
 const MAX_WAIT_MS: u64 = 20_000;
+const DEFAULT_TIMEOUT_SECS: u64 = 45;
 const MAX_TEXT_CHARS: usize = 16_000;
 
 /// Locate an installed Chromium/Chrome/Brave binary.
@@ -52,7 +59,7 @@ pub(crate) fn find_chrome_binary() -> Option<String> {
 
 /// Validates a browser URL: allows `http://` / `https://` (including `localhost` / `127.0.0.1`
 /// for local dev servers), while blocking `file://`, `javascript:`, cloud metadata (`169.254.169.254`),
-/// and non-loopback private LAN targets unless explicitly permitted.
+/// and non-loopback private LAN targets.
 pub(crate) fn validate_browser_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -98,23 +105,48 @@ fn find_js_runtime() -> Option<&'static str> {
     None
 }
 
-const CDP_DRIVER_JS: &str = r#"
+/// Persistent CDP bridge: spawns one Chrome instance and serves newline-delimited JSON commands
+/// on stdin/stdout, preserving cookies, login sessions, DOM, and localStorage across turns.
+const PERSISTENT_CDP_DRIVER_JS: &str = r#"
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const readline = require("node:readline");
 
-async function main() {
-  const cfg = JSON.parse(fs.readFileSync(0, "utf8"));
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "spavn-cdp-"));
-  const chrome = spawn(cfg.chrome, [
+const chromePath = process.argv[1];
+const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "spavn-browser-"));
+let chrome = null;
+let ws = null;
+let seq = 0;
+const pending = new Map();
+
+function cleanup() {
+  try { if (ws) ws.close(); } catch {}
+  try { if (chrome) chrome.kill("SIGKILL"); } catch {}
+  try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+}
+process.on("exit", cleanup);
+process.on("SIGINT", () => { cleanup(); process.exit(0); });
+process.on("SIGTERM", () => { cleanup(); process.exit(0); });
+
+function send(method, params = {}) {
+  return new Promise((res, rej) => {
+    const id = ++seq;
+    pending.set(id, { res, rej });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+
+async function bootChrome() {
+  chrome = spawn(chromePath, [
     "--headless=new",
     "--disable-gpu",
     "--no-sandbox",
     "--disable-dev-shm-usage",
     "--remote-debugging-port=0",
     `--user-data-dir=${userDataDir}`,
-    `--window-size=${cfg.width},${cfg.height}`,
+    "--window-size=1280,900",
     "about:blank",
   ], { stdio: ["ignore", "ignore", "pipe"] });
 
@@ -142,12 +174,8 @@ async function main() {
   if (!pageTarget || !pageTarget.webSocketDebuggerUrl) {
     throw new Error("No page target available in Chrome CDP");
   }
-
-  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+  ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-
-  let seq = 0;
-  const pending = new Map();
   ws.onmessage = (ev) => {
     const msg = JSON.parse(typeof ev.data === "string" ? ev.data : ev.data.toString());
     if (msg.id && pending.has(msg.id)) {
@@ -157,80 +185,183 @@ async function main() {
       else res(msg.result);
     }
   };
-  const send = (method, params = {}) => new Promise((res, rej) => {
-    const id = ++seq;
-    pending.set(id, { res, rej });
-    ws.send(JSON.stringify({ id, method, params }));
-  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+}
 
-  try {
-    await send("Page.enable");
-    await send("Runtime.enable");
+async function handleReq(cfg) {
+  if (cfg.width && cfg.height) {
     await send("Emulation.setDeviceMetricsOverride", {
       width: cfg.width, height: cfg.height, deviceScaleFactor: 1, mobile: false,
     });
+  }
+  if (cfg.url) {
     await send("Page.navigate", { url: cfg.url });
-    await new Promise((r) => setTimeout(r, cfg.waitMs));
-
-    if (cfg.fill && cfg.fill.selector) {
-      const sel = JSON.stringify(cfg.fill.selector);
-      const val = JSON.stringify(String(cfg.fill.value ?? ""));
-      await send("Runtime.evaluate", {
-        expression: `(() => { const el = document.querySelector(${sel}); if (!el) throw new Error('selector not found: ' + ${sel}); el.focus(); el.value = ${val}; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return true; })()`,
-        returnByValue: true,
-      });
-    }
-    if (cfg.click) {
-      const sel = JSON.stringify(cfg.click);
-      await send("Runtime.evaluate", {
-        expression: `(() => { const el = document.querySelector(${sel}); if (!el) throw new Error('selector not found: ' + ${sel}); el.click(); return true; })()`,
-        returnByValue: true,
-      });
-      await new Promise((r) => setTimeout(r, Math.min(cfg.waitMs, 1500)));
-    }
-
-    const out = {};
-    const meta = await send("Runtime.evaluate", {
-      expression: `({ title: document.title, url: location.href })`,
+    await new Promise((r) => setTimeout(r, cfg.waitMs || 2000));
+  }
+  if (cfg.fill && cfg.fill.selector) {
+    const sel = JSON.stringify(cfg.fill.selector);
+    const val = JSON.stringify(String(cfg.fill.value ?? ""));
+    const ev = await send("Runtime.evaluate", {
+      expression: `(() => { const el = document.querySelector(${sel}); if (!el) throw new Error('selector not found: ' + ${sel}); el.focus(); el.value = ${val}; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return true; })()`,
       returnByValue: true,
     });
-    out.title = meta?.result?.value?.title || "";
-    out.url = meta?.result?.value?.url || cfg.url;
-
-    if (cfg.op === "eval_js" && cfg.script) {
-      const ev = await send("Runtime.evaluate", {
-        expression: cfg.script,
-        awaitPromise: true,
-        returnByValue: true,
-      });
-      if (ev.exceptionDetails) {
-        out.error = ev.exceptionDetails.text || JSON.stringify(ev.exceptionDetails);
-      } else {
-        out.result = ev?.result?.value;
-      }
-    } else if (cfg.op === "screenshot") {
-      const shot = await send("Page.captureScreenshot", { format: "png" });
-      out.screenshot_b64 = shot.data;
-    } else {
-      const selExpr = cfg.selector
-        ? `(() => { const el = document.querySelector(${JSON.stringify(cfg.selector)}); return el ? el.innerText : ''; })()`
-        : `(document.body ? document.body.innerText : document.documentElement.innerText || '')`;
-      const txt = await send("Runtime.evaluate", { expression: selExpr, returnByValue: true });
-      out.text = String(txt?.result?.value || "");
+    if (ev.exceptionDetails) {
+      throw new Error(ev.exceptionDetails.exception?.description || ev.exceptionDetails.text || "fill failed");
     }
-    process.stdout.write(JSON.stringify(out));
-  } finally {
-    try { ws.close(); } catch {}
-    try { chrome.kill("SIGKILL"); } catch {}
-    try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
   }
+  if (cfg.click) {
+    const sel = JSON.stringify(cfg.click);
+    const ev = await send("Runtime.evaluate", {
+      expression: `(() => { const el = document.querySelector(${sel}); if (!el) throw new Error('selector not found: ' + ${sel}); el.click(); return true; })()`,
+      returnByValue: true,
+    });
+    if (ev.exceptionDetails) {
+      throw new Error(ev.exceptionDetails.exception?.description || ev.exceptionDetails.text || "click failed");
+    }
+    await new Promise((r) => setTimeout(r, Math.min(cfg.waitMs || 1500, 2000)));
+  }
+
+  const meta = await send("Runtime.evaluate", {
+    expression: `({ title: document.title, url: location.href })`,
+    returnByValue: true,
+  });
+  const out = {
+    ok: true,
+    title: meta?.result?.value?.title || "",
+    url: meta?.result?.value?.url || cfg.url || "",
+  };
+
+  if (cfg.op === "eval_js" && cfg.script) {
+    const ev = await send("Runtime.evaluate", {
+      expression: cfg.script,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (ev.exceptionDetails) {
+      out.ok = false;
+      out.error = ev.exceptionDetails.exception?.description || ev.exceptionDetails.text || "JS error";
+    } else {
+      out.result = ev?.result?.value;
+    }
+  } else if (cfg.op === "screenshot") {
+    const shot = await send("Page.captureScreenshot", { format: "png" });
+    out.screenshot_b64 = shot.data;
+  } else {
+    const selExpr = cfg.selector
+      ? `(() => { const el = document.querySelector(${JSON.stringify(cfg.selector)}); return el ? el.innerText : ''; })()`
+      : `(document.body ? document.body.innerText : document.documentElement.innerText || '')`;
+    const txt = await send("Runtime.evaluate", { expression: selExpr, returnByValue: true });
+    out.text = String(txt?.result?.value || "");
+  }
+  return out;
 }
 
-main().catch((e) => {
-  process.stderr.write(String(e && e.stack ? e.stack : e));
+(async () => {
+  await bootChrome();
+  process.stdout.write(JSON.stringify({ ready: true }) + "\n");
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", async (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    try {
+      const cfg = JSON.parse(trimmed);
+      const res = await handleReq(cfg);
+      process.stdout.write(JSON.stringify(res) + "\n");
+    } catch (e) {
+      process.stdout.write(JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) }) + "\n");
+    }
+  });
+  rl.on("close", () => { cleanup(); process.exit(0); });
+})().catch((e) => {
+  process.stdout.write(JSON.stringify({ ready: false, error: String(e && e.message ? e.message : e) }) + "\n");
+  cleanup();
   process.exit(1);
 });
 "#;
+
+struct BrowserSession {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<Option<String>>,
+    has_page: bool,
+}
+
+impl BrowserSession {
+    fn spawn(js_bin: &str, chrome: &str) -> Result<Self, String> {
+        let mut child = Command::new(js_bin)
+            .args(["-e", PERSISTENT_CDP_DRIVER_JS, chrome])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to start browser CDP bridge: {}", e))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to attach browser bridge stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to attach browser bridge stdout".to_string())?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Some(line.clone())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(Some(ready_line)) => {
+                let v: Value = serde_json::from_str(&ready_line).unwrap_or(Value::Null);
+                if v.get("ready").and_then(|r| r.as_bool()) == Some(true) {
+                    Ok(Self {
+                        child,
+                        stdin,
+                        rx,
+                        has_page: false,
+                    })
+                } else {
+                    let err = v
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("Chrome CDP startup failed");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    Err(format!("Browser startup error: {}", err))
+                }
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err("Browser startup timed out waiting for Chrome CDP.".to_string())
+            }
+        }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn kill(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static BROWSER_SESSION: Mutex<Option<BrowserSession>> = Mutex::new(None);
 
 fn run_chrome_direct_screenshot(
     chrome: &str,
@@ -306,13 +437,30 @@ pub(crate) fn exec_browser(ctx: &mut ToolContext, args: &Value) -> String {
         .trim()
         .to_ascii_lowercase();
     let op = if op.is_empty() { "open" } else { op.as_str() };
-    let url = get_str_alias(args, &["url", "target"]).trim();
-    if url.is_empty() {
-        return "Browser error: missing required 'url' parameter.".to_string();
+    let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    if op == "close" {
+        let mut guard = match BROWSER_SESSION.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(old) = guard.take() {
+            old.kill();
+            return "[browser] Persistent session closed.".to_string();
+        }
+        return "[browser] No active browser session.".to_string();
     }
-    if let Err(e) = validate_browser_url(url) {
-        return e;
-    }
+
+    let raw_url = get_str_alias(args, &["url", "target"]).trim();
+    let url_opt = if raw_url.is_empty() {
+        None
+    } else {
+        if let Err(e) = validate_browser_url(raw_url) {
+            return e;
+        }
+        Some(raw_url)
+    };
+
     let Some(chrome) = find_chrome_binary() else {
         return "Browser error: Chrome/Chromium not found. Install Google Chrome or set SPAVN_CHROME_BIN.".to_string();
     };
@@ -350,133 +498,193 @@ pub(crate) fn exec_browser(ctx: &mut ToolContext, args: &Value) -> String {
         .filter(|s| !s.is_empty());
 
     if ctx.access == AccessMode::Safe
-        && !prompt_user_approval(ctx, &format!("Browser ({})", op), url)
+        && !prompt_user_approval(
+            ctx,
+            &format!("Browser ({})", op),
+            url_opt.unwrap_or("(current tab)"),
+        )
     {
         return "User rejected browser call in SAFE mode.".to_string();
     }
 
-    let needs_cdp = op == "eval_js" || click.is_some() || fill.is_some() || selector.is_some();
+    // Prefer persistent CDP session when `node` or `bun` is installed (keeps cookies/login/DOM).
+    if let Some(js_bin) = find_js_runtime() {
+        let mut guard = match BROWSER_SESSION.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if reset {
+            if let Some(old) = guard.take() {
+                old.kill();
+            }
+        }
+        let needs_spawn = if let Some(s) = guard.as_mut() {
+            if s.is_alive() {
+                false
+            } else {
+                if let Some(old) = guard.take() {
+                    old.kill();
+                }
+                true
+            }
+        } else {
+            true
+        };
+        if needs_spawn {
+            if url_opt.is_none() {
+                return "Browser error: no tab is open yet — provide `url` on the first call."
+                    .to_string();
+            }
+            match BrowserSession::spawn(js_bin, &chrome) {
+                Ok(s) => *guard = Some(s),
+                Err(e) => return e,
+            }
+        } else if url_opt.is_none() && !guard.as_ref().map(|s| s.has_page).unwrap_or(false) {
+            return "Browser error: no page loaded yet — provide `url` first.".to_string();
+        }
 
-    if !needs_cdp {
-        if op == "screenshot" {
-            return match run_chrome_direct_screenshot(&chrome, url, width, height, wait_ms) {
-                Ok(bytes) => {
-                    let kb = (bytes.len() as f64 / 1024.0).max(0.1);
-                    let b64 = crate::router::base64_encode_bytes(&bytes);
+        let payload = format!(
+            "{}\n",
+            json!({
+                "url": url_opt,
+                "op": op,
+                "width": width,
+                "height": height,
+                "waitMs": wait_ms,
+                "selector": selector,
+                "click": click,
+                "fill": fill,
+                "script": script,
+            })
+        );
+        let write_res = {
+            let s = guard.as_mut().unwrap();
+            s.stdin
+                .write_all(payload.as_bytes())
+                .and_then(|_| s.stdin.flush())
+        };
+        if let Err(e) = write_res {
+            if let Some(old) = guard.take() {
+                old.kill();
+            }
+            return format!("Browser CDP write error: {}", e);
+        }
+        let recv = {
+            let s = guard.as_ref().unwrap();
+            s.rx.recv_timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+        };
+        return match recv {
+            Ok(Some(line)) => {
+                let parsed: Value = match serde_json::from_str(&line) {
+                    Ok(v) => v,
+                    Err(e) => return format!("Browser CDP JSON error: {}", e),
+                };
+                if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    let err = parsed
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown CDP error");
+                    return format!("Browser error: {}", err);
+                }
+                if url_opt.is_some() {
+                    if let Some(s) = guard.as_mut() {
+                        s.has_page = true;
+                    }
+                }
+                let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let final_url = parsed
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .or(url_opt)
+                    .unwrap_or("");
+                if let Some(b64) = parsed.get("screenshot_b64").and_then(|v| v.as_str()) {
+                    let approx_kb = ((b64.len() * 3 / 4) as f64 / 1024.0).max(0.1);
                     let drag_img = crate::router::DraggedImage {
-                        raw_span: url.to_string(),
-                        path: url.to_string(),
+                        raw_span: final_url.to_string(),
+                        path: final_url.to_string(),
                         filename: "browser-screenshot.png".to_string(),
                         mime: "image/png",
-                        size_bytes: bytes.len(),
-                        base64: b64,
+                        size_bytes: b64.len() * 3 / 4,
+                        base64: b64.to_string(),
                     };
                     crate::hud::render_inline_image_preview(&drag_img);
-                    crate::router::register_read_image(url, drag_img);
-                    format!(
-                        "[SPAVN Vision Image Loaded: {} (image/png, {:.1} KB, {}x{}) — browser screenshot attached to your visual context]",
-                        url, kb, width, height
-                    )
+                    crate::router::register_read_image(final_url, drag_img);
+                    return format!(
+                        "[SPAVN Vision Image Loaded: {} (image/png, ~{:.1} KB, {}x{}, title: '{}') — browser screenshot attached to your visual context]",
+                        final_url, approx_kb, width, height, title
+                    );
                 }
-                Err(e) => e,
-            };
-        }
-        return match run_chrome_direct_dump_dom(&chrome, url, wait_ms) {
-            Ok(text) => format!("URL: {}\n\n{}", url, text),
+                if op == "eval_js" {
+                    let res = parsed.get("result").cloned().unwrap_or(Value::Null);
+                    return format!(
+                        "Title: {}\nURL: {}\nResult:\n{}",
+                        title,
+                        final_url,
+                        serde_json::to_string_pretty(&res)
+                            .unwrap_or_else(|_| res.to_string())
+                            .chars()
+                            .take(MAX_TEXT_CHARS)
+                            .collect::<String>()
+                    );
+                }
+                let text: String = parsed
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(MAX_TEXT_CHARS)
+                    .collect();
+                format!("Title: {}\nURL: {}\n\n{}", title, final_url, text)
+            }
+            Ok(None) => {
+                if let Some(old) = guard.take() {
+                    old.kill();
+                }
+                "Browser error: Chrome CDP session exited unexpectedly (next call will start a fresh session).".to_string()
+            }
+            Err(_) => {
+                if let Some(old) = guard.take() {
+                    old.kill();
+                }
+                format!(
+                    "Browser timeout after {}s: Chrome session killed (next call will start fresh).",
+                    DEFAULT_TIMEOUT_SECS
+                )
+            }
+        };
+    }
+
+    // One-shot Chrome fallback when neither `node` nor `bun` is available.
+    let Some(url) = url_opt else {
+        return "Browser error: `url` is required when `node`/`bun` is unavailable for persistent CDP.".to_string();
+    };
+    if op == "screenshot" {
+        return match run_chrome_direct_screenshot(&chrome, url, width, height, wait_ms) {
+            Ok(bytes) => {
+                let kb = (bytes.len() as f64 / 1024.0).max(0.1);
+                let b64 = crate::router::base64_encode_bytes(&bytes);
+                let drag_img = crate::router::DraggedImage {
+                    raw_span: url.to_string(),
+                    path: url.to_string(),
+                    filename: "browser-screenshot.png".to_string(),
+                    mime: "image/png",
+                    size_bytes: bytes.len(),
+                    base64: b64,
+                };
+                crate::hud::render_inline_image_preview(&drag_img);
+                crate::router::register_read_image(url, drag_img);
+                format!(
+                    "[SPAVN Vision Image Loaded: {} (image/png, {:.1} KB, {}x{}) — browser screenshot attached to your visual context]",
+                    url, kb, width, height
+                )
+            }
             Err(e) => e,
         };
     }
-
-    let Some(js_bin) = find_js_runtime() else {
-        return "Browser error: interactive CDP mode requires `node` or `bun` in PATH.".to_string();
-    };
-    let payload = json!({
-        "chrome": chrome,
-        "url": url,
-        "op": op,
-        "width": width,
-        "height": height,
-        "waitMs": wait_ms,
-        "selector": selector,
-        "click": click,
-        "fill": fill,
-        "script": script,
-    })
-    .to_string();
-
-    let mut child = match Command::new(js_bin)
-        .args(["-e", CDP_DRIVER_JS])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return format!("Browser CDP spawn error: {}", e),
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.as_bytes());
+    match run_chrome_direct_dump_dom(&chrome, url, wait_ms) {
+        Ok(text) => format!("URL: {}\n\n{}", url, text),
+        Err(e) => e,
     }
-    let output = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => return format!("Browser CDP wait error: {}", e),
-    };
-    if !output.status.success() {
-        return format!(
-            "Browser CDP failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-                .chars()
-                .take(400)
-                .collect::<String>()
-        );
-    }
-    let parsed: Value = match serde_json::from_slice(&output.stdout) {
-        Ok(v) => v,
-        Err(e) => return format!("Browser CDP JSON error: {}", e),
-    };
-    if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
-        return format!("Browser JS error: {}", err);
-    }
-    let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("");
-    let final_url = parsed.get("url").and_then(|v| v.as_str()).unwrap_or(url);
-    if let Some(b64) = parsed.get("screenshot_b64").and_then(|v| v.as_str()) {
-        let approx_kb = ((b64.len() * 3 / 4) as f64 / 1024.0).max(0.1);
-        let drag_img = crate::router::DraggedImage {
-            raw_span: final_url.to_string(),
-            path: final_url.to_string(),
-            filename: "browser-screenshot.png".to_string(),
-            mime: "image/png",
-            size_bytes: b64.len() * 3 / 4,
-            base64: b64.to_string(),
-        };
-        crate::hud::render_inline_image_preview(&drag_img);
-        crate::router::register_read_image(final_url, drag_img);
-        return format!(
-            "[SPAVN Vision Image Loaded: {} (image/png, ~{:.1} KB, {}x{}, title: '{}') — browser screenshot attached to your visual context]",
-            final_url, approx_kb, width, height, title
-        );
-    }
-    if op == "eval_js" {
-        let res = parsed.get("result").cloned().unwrap_or(Value::Null);
-        return format!(
-            "Title: {}\nURL: {}\nResult:\n{}",
-            title,
-            final_url,
-            serde_json::to_string_pretty(&res)
-                .unwrap_or_else(|_| res.to_string())
-                .chars()
-                .take(MAX_TEXT_CHARS)
-                .collect::<String>()
-        );
-    }
-    let text: String = parsed
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .chars()
-        .take(MAX_TEXT_CHARS)
-        .collect();
-    format!("Title: {}\nURL: {}\n\n{}", title, final_url, text)
 }
 
 #[cfg(test)]
