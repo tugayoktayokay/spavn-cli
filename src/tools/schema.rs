@@ -351,6 +351,41 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "find",
+                "description": "Ranked behavioral code discovery across the workspace. Describe the behavior in plain language (`query`) plus optional verbatim `keywords` and `path` to get ranked `path:start-end (score) snippet` hits ready for `read`. Use before blind grepping when file/symbol locations are unknown.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Plain-language description of the behavior or feature to locate" },
+                        "keywords": { "type": "array", "items": { "type": "string" }, "description": "Optional verbatim symbols or terms likely present in implementing files" },
+                        "path": { "type": "string", "description": "Optional directory or file scope (defaults to workspace root)" },
+                        "limit": { "type": "integer", "description": "Maximum ranked hits to return (default 10, max 25)" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "archive",
+                "description": "Read-only access to SPAVN's past session history (`~/.spavn/sessions/`). Use `op='sessions'` to list recent sessions, `op='search'` to search past turns, `op='transcript'` to read a compact turn-by-turn transcript of one session within a char budget, or `op='stats'` to inspect tool call and error rates across recent sessions.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["sessions", "search", "transcript", "stats"], "description": "Archive operation (default: `sessions`)" },
+                        "query": { "type": "string", "description": "Filter/search text for `sessions` or `search`" },
+                        "session_id": { "type": "string", "description": "Session ID or prefix for `transcript` (defaults to newest session)" },
+                        "last_turns": { "type": "integer", "description": "Optional: only render the last N turns in `transcript`" },
+                        "budget": { "type": "integer", "description": "Max characters for `transcript` (default 6000, max 40000)" },
+                        "limit": { "type": "integer", "description": "Max sessions/hits to return (default 15, max 100)" }
+                    }
+                }
+            }
+        }));
         for mcp in discover_configured_mcp_tools() {
             arr.push(json!({
                 "type": "function",
@@ -429,6 +464,18 @@ pub fn tool_definitions_for_turn(
         || lower.contains("ekran görüntüsü")
         || lower.contains("localhost:")
         || lower.contains("127.0.0.1:");
+    let want_archive = lower.contains("archive")
+        || lower.contains("oturum")
+        || lower.contains("geçmiş")
+        || lower.contains("dün")
+        || lower.contains("session")
+        || lower.contains("history")
+        || lower.contains("önceki");
+    let want_find = lower.contains("find")
+        || lower.contains("nerede")
+        || lower.contains("locate")
+        || lower.contains("hangi dosya")
+        || lower.contains("where");
     if let Value::Array(items) = base {
         let filtered: Vec<Value> = items
             .into_iter()
@@ -448,6 +495,8 @@ pub fn tool_definitions_for_turn(
                     "ast_grep" => want_ast,
                     "eval" => want_eval,
                     "browser" => want_browser,
+                    "archive" => want_archive,
+                    "find" => want_find,
                     "ask" => false,
                     other if other.starts_with("mcp__") => want_lsp,
                     _ => true,

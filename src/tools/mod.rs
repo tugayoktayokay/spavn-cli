@@ -1,5 +1,7 @@
+pub mod archive;
 pub mod browser;
 pub mod eval;
+pub mod find;
 pub mod edit;
 pub mod lsp;
 pub mod mcp_subagent;
@@ -13,9 +15,11 @@ mod tests;
 pub mod web;
 pub mod web_search;
 
+pub(crate) use archive::*;
 pub(crate) use browser::*;
 pub(crate) use eval::*;
 pub(crate) use edit::*;
+pub(crate) use find::*;
 pub use edit::{
     build_live_project_signatures, check_unfinished_placeholders, find_manifest_dir_for_gate,
     has_compiler_or_test_error_signature, is_verification_shell_command,
@@ -928,10 +932,12 @@ pub fn execute_tool(ctx: &mut ToolContext, name: &str, args_json: &str) -> Strin
         "ast_grep" | "ast_edit" | "sg" => exec_ast_grep(ctx, &args),
         "eval" | "repl" | "python" | "notebook" => exec_eval(ctx, &args),
         "browser" | "browse" | "screenshot" => exec_browser(ctx, &args),
+        "archive" | "history" | "session_history" => exec_archive(&args),
+        "find" | "find_code" | "locate" => exec_find(ctx, &args),
         other if other.starts_with("mcp__") => exec_mcp_direct(ctx, other, &args),
         "ask" | "ask_user" | "clarify" => exec_ask(ctx, &args),
         _ => format!(
-            "Unknown tool '{}'. Valid tools are: read, edit, write, bash, search, glob, memory, skill, web, subagent, lsp, ast_grep, eval, browser, ask.",
+            "Unknown tool '{}'. Valid tools are: read, edit, write, bash, search, find, glob, memory, archive, skill, web, subagent, lsp, ast_grep, eval, browser, ask.",
             name
         ),
     }
@@ -1027,6 +1033,12 @@ pub fn parallel_safe_tool(name: &str) -> bool {
             | "websearch"
             | "webfetch"
             | "web_fetch"
+            | "archive"
+            | "history"
+            | "session_history"
+            | "find"
+            | "find_code"
+            | "locate"
     )
 }
 
@@ -1053,6 +1065,9 @@ pub fn batch_call_safe(ctx: &ToolContext, name: &str, args_json: &str) -> bool {
             | "websearch"
             | "webfetch"
             | "web_fetch"
+            | "archive"
+            | "history"
+            | "session_history"
     ) {
         return true;
     }

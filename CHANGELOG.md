@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.29 (2026-12-01) — Built-In `find` Code Discovery, `archive` Session History & `eval` Discipline
+
+### omp-Inspired Ergonomics in Pure Rust (`src/tools/find.rs`, `src/tools/archive.rs`, `src/tools/mod.rs`, `src/tools/schema.rs`, `src/memory.rs`)
+- **New, `find` ranked behavioral code discovery (`src/tools/find.rs`)**: Pure-Rust zero-dependency workspace scanner that takes a plain-language `query` plus optional verbatim `keywords` and `path`, scores files and 18-line windows by path match, declaration lines, keyword density, and multi-term coverage, and returns ranked `path:start-end (score) snippet` hits ready for `read`. Parallel-safe in read-only batches.
+- **New, `archive` read-only session history tool (`src/tools/archive.rs`)**: Inspect `~/.spavn/sessions/*.jsonl` directly with `op='sessions'` (recent listing + filter), `op='search'` (full-text search with snippets), `op='transcript'` (compact turn-by-turn transcript with folded tool summaries within a char budget), and `op='stats'` (tool call counts, error rates, and harness compaction/artifact telemetry).
+- **New, context-clean analysis guidance (`src/memory.rs`)**: Updated `FULL_CONSTITUTION` and `COMPACT_CONSTITUTION` to route multi-step JSON/XML/log inspection through persistent `eval` kernels, unknown code discovery through `find`, and past-session lookups through `archive`.
+
 ## v0.2.28 (2026-12-01) — Workspace-Anchored File CWD, Long-Session Semantic Compact & Artifact Precision
 
 ### Harness Stability & Context Hygiene (`src/tools/mod.rs`, `src/turn.rs`, `src/session.rs`, `src/spavn_engine.rs`)
