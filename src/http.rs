@@ -3,7 +3,7 @@ use std::time::Duration;
 /// Agent tuned for long-lived streaming (SSE) responses.
 ///
 /// `timeout_per_read` restarts on every transport read, so a slow model never
-/// trips a total-body budget, while a dead connection still fails within 90s.
+/// trips a total-body budget, while a dead connection still fails within 180s.
 pub fn agent_stream() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.28 (2026-12-01) — Workspace-Anchored File CWD, Long-Session Semantic Compact & Artifact Precision
+
+### Harness Stability & Context Hygiene (`src/tools/mod.rs`, `src/turn.rs`, `src/session.rs`, `src/spavn_engine.rs`)
+- **Fix, workspace-anchored file path & sandbox resolution (`src/tools/mod.rs`, `src/turn.rs`, `src/tools/tests.rs`)**: Added `ToolContext::effective_workspace_cwd()` and updated `resolve_local_path`, `enforce_path`, `is_prompt_free`, and the Zero-Stop Verification Gate so `bash` `cd` into a project subdirectory (e.g. `backend/`, `panel/`) no longer turns workspace-relative paths into doubled paths (`backend/backend/worker.py`) or narrows the sandbox off sibling directories, while still following external `cd` targets outside the workspace.
+- **Fix, long-session LLM semantic auto-compact (`src/session.rs`)**: Removed the `messages.len() <= 80` gate in `should_use_llm_compact` that silently disabled semantic compaction on long cloud sessions; enriched the compactor handoff prompt to preserve runtime infra/container/host names, key file symbols, verified commands, and failed dead ends; bounded transcript input (`MAX_COMPACT_TRANSCRIPT_LINES = 18`, `MAX_COMPACT_PROMPT_TRANSCRIPT_CHARS = 10_000`) and bumped `touched_tools` to `32` so repeated compactions never balloon.
+- **Fix, tighter knowledge artifact relevance (`src/spavn_engine.rs`)**: Expanded Turkish/English conversational stopwords, excluded generic path segments (`backend`, `src`, `config`, `json`, etc.) from specific file hits, raised summary-only match threshold to `>= 3` terms, and blocked out-of-workspace artifacts (e.g. `~/.spavn/config.json`) unless explicitly named.
+
 ## v0.2.27 (2026-11-28) — Persistent Browser Sessions, Turn Branching & Multi-File Tag Edits
 
 ### Browser, Edit & Session Upgrades (`src/tools/browser.rs`, `src/tools/schema.rs`, `src/slash_commands.rs`)

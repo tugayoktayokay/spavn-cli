@@ -1431,7 +1431,10 @@ mod harness_intelligence_tests {
         let out_sibling = exec_read(&mut c, &json!({ "path": "deploy/gate.py" }));
         assert!(out_sibling.contains("GATE = True"), "sibling read: {out_sibling}");
 
-        assert_eq!(c.effective_workspace_cwd(), ws);
+        assert_eq!(
+            c.effective_workspace_cwd().canonicalize().unwrap(),
+            ws.canonicalize().unwrap()
+        );
         let _ = fs::remove_dir_all(&ws);
     }
 
