@@ -21,8 +21,8 @@ pub const LOCAL_READ_BUDGET: usize = 5;
 /// A single repeat is noise; two identical steps mean the local model is stuck in a loop.
 pub const MAX_REPEATS_BEFORE_ESCALATE: usize = 2;
 
-/// Per-tier streaming/compaction token caps, applied by endpoint cost tier.
-pub const FREE_FLASH_TOKEN_CAP: usize = 64_000;
+/// Per-tier streaming/compaction token caps, applied by endpoint cost tier and context window.
+pub const FREE_TOKEN_CAP: usize = 64_000;
 pub const HIGH_CONTEXT_TOKEN_CAP: usize = 240_000;
 pub const STANDARD_TOKEN_CAP: usize = 120_000;
 
@@ -34,28 +34,37 @@ pub const HARD_COMPACT_RATIO_PCT: usize = 80;
 
 /// Token usage that triggers turn-start Context Shaking (spill to recoverable files).
 pub const FIRST_TURN_SHAKE_TOKENS: usize = 24_000;
-pub const LOW_COST_TURN_SHAKE_TOKENS: usize = 32_000;
+pub const LOCAL_SHAKE_MIN_TOKENS: usize = 12_000;
+pub const LOCAL_SHAKE_MAX_TOKENS: usize = 48_000;
+pub const FREE_TURN_SHAKE_TOKENS: usize = 32_000;
 pub const STANDARD_CLOUD_TURN_SHAKE_TOKENS: usize = 48_000;
 pub const HIGH_CONTEXT_TURN_SHAKE_TOKENS: usize = 96_000;
 
 /// Token threshold at which turn-start Context Shaking runs.
-/// Large-window cloud models wait until 96k so prefix caches stay intact during normal sessions.
+/// - Local models scale with their actual context window (`55%`, clamped to `12k..48k`) so small
+///   16k–32k models shake before hard compaction while 64k–128k M-series models retain working memory.
+/// - Free-tier endpoints use `32k` to respect tight TPM/RPM limits.
+/// - All paid cloud models (regardless of name: Flash, Pro, Neon, Claude, GLM) scale purely by
+///   their actual `max_ctx_tokens`: `96k` for >=500k windows, `48k` otherwise.
 pub fn turn_start_shake_threshold(
     is_local: bool,
-    is_low_cost: bool,
+    is_free: bool,
     max_ctx_tokens: usize,
 ) -> usize {
     if is_local {
-        FIRST_TURN_SHAKE_TOKENS
-    } else if is_low_cost {
-        LOW_COST_TURN_SHAKE_TOKENS
+        if max_ctx_tokens == 0 {
+            FIRST_TURN_SHAKE_TOKENS
+        } else {
+            ((max_ctx_tokens * 55) / 100).clamp(LOCAL_SHAKE_MIN_TOKENS, LOCAL_SHAKE_MAX_TOKENS)
+        }
+    } else if is_free {
+        FREE_TURN_SHAKE_TOKENS
     } else if max_ctx_tokens >= HIGH_CONTEXT_THRESHOLD {
         HIGH_CONTEXT_TURN_SHAKE_TOKENS
     } else {
         STANDARD_CLOUD_TURN_SHAKE_TOKENS
     }
 }
-
 /// Prune budget for the "compact old tool messages" gate inside `compact_messages_for_model`.
 /// Fallback when context is unknown, otherwise ~25% of the context window clamped to a sane range.
 pub const COMPACT_PRUNE_BUDGET_FALLBACK: usize = 16_000;
@@ -102,9 +111,10 @@ pub fn should_escalate_to_cloud(is_local: bool, repeat_count: usize) -> bool {
 }
 
 /// Per-tier token cap for streaming/compaction decisions.
-pub fn tier_token_cap(is_free_or_flash: bool, max_ctx_tokens: usize) -> usize {
-    if is_free_or_flash {
-        FREE_FLASH_TOKEN_CAP
+/// Driven purely by `is_free` and actual `max_ctx_tokens` — no model-name (`flash`) discrimination.
+pub fn tier_token_cap(is_free: bool, max_ctx_tokens: usize) -> usize {
+    if is_free {
+        FREE_TOKEN_CAP
     } else if max_ctx_tokens >= HIGH_CONTEXT_THRESHOLD {
         HIGH_CONTEXT_TOKEN_CAP
     } else {
@@ -1510,13 +1520,31 @@ mod tests {
 
     #[test]
     fn turn_start_shake_threshold_scales_by_tier_for_prefix_cache() {
+        // Local scales dynamically (55% clamped to 12k..48k)
         assert_eq!(
-            turn_start_shake_threshold(true, false, 131_072),
-            FIRST_TURN_SHAKE_TOKENS
+            turn_start_shake_threshold(true, false, 16_384),
+            LOCAL_SHAKE_MIN_TOKENS
         );
         assert_eq!(
+            turn_start_shake_threshold(true, false, 32_768),
+            18_022
+        );
+        assert_eq!(
+            turn_start_shake_threshold(true, false, 65_536),
+            36_044
+        );
+        assert_eq!(
+            turn_start_shake_threshold(true, false, 131_072),
+            LOCAL_SHAKE_MAX_TOKENS
+        );
+        assert_eq!(
+            turn_start_shake_threshold(true, false, 0),
+            FIRST_TURN_SHAKE_TOKENS
+        );
+        // Free stays tight at 32k; all paid cloud models scale purely by max_ctx_tokens
+        assert_eq!(
             turn_start_shake_threshold(false, true, 1_000_000),
-            LOW_COST_TURN_SHAKE_TOKENS
+            FREE_TURN_SHAKE_TOKENS
         );
         assert_eq!(
             turn_start_shake_threshold(false, false, 1_000_000),
@@ -1530,7 +1558,8 @@ mod tests {
 
     #[test]
     fn tier_cap_selects_by_cost_tier_and_context() {
-        assert_eq!(tier_token_cap(true, 120_000), FREE_FLASH_TOKEN_CAP);
+        assert_eq!(tier_token_cap(true, 120_000), FREE_TOKEN_CAP);
+        assert_eq!(tier_token_cap(true, 1_000_000), FREE_TOKEN_CAP);
         assert_eq!(
             tier_token_cap(false, HIGH_CONTEXT_THRESHOLD),
             HIGH_CONTEXT_TOKEN_CAP
@@ -1539,10 +1568,8 @@ mod tests {
             tier_token_cap(false, HIGH_CONTEXT_THRESHOLD + 1),
             HIGH_CONTEXT_TOKEN_CAP
         );
-        // Standard tier: below the high-context boundary.
         assert_eq!(tier_token_cap(false, 200_000), STANDARD_TOKEN_CAP);
     }
-
     #[test]
     fn compact_threshold_is_ratio_capped_by_tier_cap() {
         // 1M context * 80% = 800k, but standard tier caps at 120k.

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.31 (2026-12-01) — Adaptive Local & Pure Context-Window Auto-Compact Thresholds
+
+### Context Budget Calibration (`src/harness.rs`, `src/router/mod.rs`, `src/turn.rs`)
+- **Fix, pure context-window compaction caps (no `flash` name penalty)**: Removed `flash` from the low-cost compaction cap so all paid cloud models (including 1M Flash models) scale purely by their actual `context_window` (`96k` shake / `240k` compact for `>=500k`; `48k` shake / `min(80%, 120k)` compact for `<500k`). Only strict `free`-tier endpoints stay capped at `32k` / `64k`.
+- **Fix, window-proportional local LLM context shaking (`src/harness.rs`)**: Local models now scale turn-start Context Shaking to `55%` of their actual context window clamped to `12k..48k` (e.g. `12k` on 16k, `18k` on 32k, `36k` on 64k, `48k` on 128k) so small local models shake before hard compaction while 64k–128k M-series models retain working memory without KV-cache thrashing.
+
 ## v0.2.30 (2026-12-01) — Subagent Budget Final Synthesis & Glob `{a,b}` Brace Expansion
 
 ### Field-Tested Fixes (`src/tools/subagent.rs`, `src/tools/search.rs`)

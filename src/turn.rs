@@ -572,11 +572,11 @@ fn prepare_context_window(
         compact_messages_for_model(messages, step_endpoint.is_local(), max_ctx_tokens);
     let mut view_tok = hud::estimate_messages_tokens(&view_messages);
     let mut effective_tok = view_tok.max(*last_observed_total_tokens);
-    let is_low_cost = step_endpoint.is_low_cost_tier();
-    let token_cap = tier_token_cap(is_low_cost, max_ctx_tokens);
+    let is_free = step_endpoint.is_free_tier();
+    let token_cap = tier_token_cap(is_free, max_ctx_tokens);
     let compact_threshold = hard_compact_threshold(max_ctx_tokens, token_cap);
     let shake_threshold =
-        turn_start_shake_threshold(step_endpoint.is_local(), is_low_cost, max_ctx_tokens);
+        turn_start_shake_threshold(step_endpoint.is_local(), is_free, max_ctx_tokens);
 
     if total_turn_steps == 0
         && effective_tok >= shake_threshold

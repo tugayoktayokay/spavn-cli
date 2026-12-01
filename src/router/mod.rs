@@ -941,12 +941,12 @@ impl ModelEndpoint {
             || (key.contains("flash") && cw < 200_000)
     }
 
-    /// True for the cheap/free tiers where long round-trips (LLM context compaction, rich
-    /// tool schemas) cost more than the tokens they save.
-    pub fn is_low_cost_tier(&self) -> bool {
-        let key = self.model.to_lowercase();
-        key.contains("free") || key.contains("flash") || self.key.to_lowercase().contains("free")
+    /// True for strict free-tier endpoints where small token caps protect TPM/RPM quotas.
+    pub fn is_free_tier(&self) -> bool {
+        self.model.to_lowercase().contains("free") || self.key.to_lowercase().contains("free")
     }
+
+    // Paid cloud models (including 1M Flash models) scale purely by their actual `context_window`.
 
     /// True when the endpoint speaks the native Anthropic Messages API
     /// (`/v1/messages`, `x-api-key`) rather than the OpenAI chat-completions
