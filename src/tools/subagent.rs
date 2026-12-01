@@ -753,6 +753,7 @@ pub fn run_single_subagent(
         ));
     }
 
+
     for step in 0..task_spec.max_steps {
         steps_used = step + 1;
 
@@ -826,6 +827,14 @@ pub fn run_single_subagent(
             break;
         }
 
+        if should_emit_wrap_up_notice(step, task_spec.max_steps) {
+            msgs.push(crate::router::ChatMessage::user(format!(
+                "[SPAVN Subagent Budget Notice: {} step(s) remaining before max_steps={}. Stop broad exploration and synthesize your final findings now.]",
+                task_spec.max_steps.saturating_sub(step),
+                task_spec.max_steps
+            )));
+        }
+
         let completion_res =
             crate::router::stream_chat_completion(&ep, &msgs, &sub_tools, |_| {}, |_| {});
         let res = match completion_res {
@@ -867,7 +876,7 @@ pub fn run_single_subagent(
                         AgentKind::Scout => {
                             if matches!(
                                 tname.as_str(),
-                                "read" | "search" | "glob" | "memory" | "web" | "lsp" | "skill"
+                                "read" | "search" | "find" | "glob" | "memory" | "archive" | "web" | "lsp" | "skill"
                             ) {
                                 execute_tool(&mut sub_ctx, &tname, &tc.function.arguments)
                             } else {
@@ -956,8 +965,42 @@ pub fn run_single_subagent(
 
     if steps_used >= task_spec.max_steps && !status.is_failed() {
         status = SubagentStatus::BudgetExhausted;
+        // Give the sub-agent 1 final tools-disabled synthesis turn so research gathered
+        // across all `max_steps` turns is distilled into an actionable report instead of
+        // being dropped as a raw tool transcript.
+        if last_error.is_none()
+            && !crate::is_interrupted()
+            && crate::state::cost_limit_exceeded().is_none()
+        {
+            crate::hud::set_spinner_label(&format!(
+                "🐝 Sub-agent #{} [{}] synthesizing final report (budget reached)",
+                task_idx + 1,
+                task_spec.kind.as_str()
+            ));
+            msgs.push(crate::router::ChatMessage::user(
+                "[SPAVN Subagent Final Synthesis: Step budget exhausted and tools are now disabled. Write your concise, evidence-backed final report summarizing all concrete findings gathered so far.]",
+            ));
+            let empty_tools = serde_json::json!([]);
+            if let Ok(synth_res) =
+                crate::router::stream_chat_completion(&ep, &msgs, &empty_tools, |_| {}, |_| {})
+            {
+                let synth_msg = synth_res.message;
+                let has_text = synth_msg
+                    .content
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                    || synth_msg
+                        .reasoning_content
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                if has_text {
+                    msgs.push(synth_msg);
+                }
+            }
+        }
     }
-
     let final_ans = if let Some(ref err) = last_error {
         let partial = summarize_transcript(&msgs);
         if partial == "(no tool activity recorded)" {
@@ -1169,6 +1212,10 @@ pub fn exec_subagent(ctx: &mut ToolContext, args: &Value) -> String {
     }
 
     format_results(&results)
+}
+
+fn should_emit_wrap_up_notice(step: usize, max_steps: usize) -> bool {
+    max_steps >= 4 && step + 2 == max_steps
 }
 
 #[cfg(test)]
@@ -1492,5 +1539,15 @@ mod tests {
         wt4.cleanup();
 
         let _ = std::fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
+    fn test_wrap_up_notice_triggers_at_max_steps_minus_two() {
+        assert!(!should_emit_wrap_up_notice(0, 3));
+        assert!(!should_emit_wrap_up_notice(1, 3));
+        assert!(!should_emit_wrap_up_notice(27, 30));
+        assert!(should_emit_wrap_up_notice(28, 30));
+        assert!(!should_emit_wrap_up_notice(29, 30));
+        assert!(should_emit_wrap_up_notice(2, 4));
     }
 }

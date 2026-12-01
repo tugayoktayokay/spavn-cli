@@ -81,9 +81,81 @@ pub(crate) fn wildcard_match_segment(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Expands `{a,b,c}` brace groups in a glob pattern (supports multiple and nested braces,
+/// capped to prevent combinatorial explosion).
+pub(crate) fn expand_glob_braces(pattern: &str) -> Vec<String> {
+    const MAX_EXPANSIONS: usize = 64;
+    fn expand_one(pat: &str, out: &mut Vec<String>) {
+        if out.len() >= MAX_EXPANSIONS {
+            return;
+        }
+        let bytes = pat.as_bytes();
+        let mut open_idx = None;
+        let mut depth = 0usize;
+        let mut close_idx = None;
+        let mut commas = Vec::new();
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'{' => {
+                    if depth == 0 {
+                        open_idx = Some(i);
+                    }
+                    depth += 1;
+                }
+                b',' if depth == 1 => {
+                    commas.push(i);
+                }
+                b'}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (Some(start), Some(end)) = (open_idx, close_idx) else {
+            out.push(pat.to_string());
+            return;
+        };
+        if commas.is_empty() {
+            out.push(pat.to_string());
+            return;
+        }
+        let prefix = &pat[..start];
+        let suffix = &pat[end + 1..];
+        let mut seg_start = start + 1;
+        for c in commas.into_iter().chain(std::iter::once(end)) {
+            let alt = &pat[seg_start..c];
+            let combined = format!("{}{}{}", prefix, alt, suffix);
+            expand_one(&combined, out);
+            seg_start = c + 1;
+            if out.len() >= MAX_EXPANSIONS {
+                break;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    expand_one(pattern, &mut out);
+    out
+}
+
 /// Matches a repository-relative path (forward-slash normalized) against a glob pattern
-/// supporting `**/`, `/**`, `*`, and `?`.
+/// supporting `{a,b}` brace expansion, `**/`, `/**`, `*`, and `?`.
 pub(crate) fn glob_pattern_matches(pattern: &str, rel_path: &str) -> bool {
+    if pattern.contains('{') && pattern.contains('}') {
+        let expanded = expand_glob_braces(pattern);
+        if expanded.len() > 1 {
+            return expanded
+                .iter()
+                .any(|p| glob_pattern_matches_single(p, rel_path));
+        }
+    }
+    glob_pattern_matches_single(pattern, rel_path)
+}
+
+fn glob_pattern_matches_single(pattern: &str, rel_path: &str) -> bool {
     let pat = pattern.trim_start_matches("./");
     let rel = rel_path.trim_start_matches("./");
     let file_name = rel.rsplit('/').next().unwrap_or(rel);
@@ -91,11 +163,11 @@ pub(crate) fn glob_pattern_matches(pattern: &str, rel_path: &str) -> bool {
         if !tail.contains('/') {
             return wildcard_match_segment(tail, file_name);
         }
-        if glob_pattern_matches(tail, rel) {
+        if glob_pattern_matches_single(tail, rel) {
             return true;
         }
         for (idx, ch) in rel.char_indices() {
-            if ch == '/' && glob_pattern_matches(tail, &rel[idx + 1..]) {
+            if ch == '/' && glob_pattern_matches_single(tail, &rel[idx + 1..]) {
                 return true;
             }
         }
@@ -952,12 +1024,18 @@ pub(crate) fn exec_glob(ctx: &mut ToolContext, args: &Value) -> String {
     if hidden {
         cmd.arg("--hidden");
     }
-    cmd.args(["-g", pattern]);
+    for expanded_pat in expand_glob_braces(pattern) {
+        cmd.args(["-g", &expanded_pat]);
+    }
     if !hidden {
         cmd.args(["-g", "!**/.*"]);
     }
     push_ignore_globs(&mut cmd);
-    cmd.arg(path.as_os_str());
+    if path.is_dir() {
+        cmd.current_dir(&path);
+    } else {
+        cmd.arg(path.as_os_str());
+    }
 
     match run_command_with_timeout(cmd, 8) {
         Ok((_, stdout, _, timed_out)) => {
@@ -1294,4 +1372,62 @@ pub(crate) fn ast_grep_available() -> Option<&'static str> {
         })
     });
     *BIN
+}
+
+#[cfg(test)]
+mod glob_brace_tests {
+    use super::*;
+    use crate::tools::{AccessMode, ToolContext};
+    use crate::spavn_engine::AgentPhase;
+    use serde_json::json;
+
+    #[test]
+    fn expand_glob_braces_handles_single_multiple_and_nested_groups() {
+        assert_eq!(
+            expand_glob_braces("src/**/*.{ts,tsx}"),
+            vec!["src/**/*.ts", "src/**/*.tsx"]
+        );
+        assert_eq!(
+            expand_glob_braces("{src,app}/**/*.{ts,tsx}"),
+            vec![
+                "src/**/*.ts",
+                "src/**/*.tsx",
+                "app/**/*.ts",
+                "app/**/*.tsx"
+            ]
+        );
+        assert_eq!(
+            expand_glob_braces("src/*.{js,{ts,tsx}}"),
+            vec!["src/*.js", "src/*.ts", "src/*.tsx"]
+        );
+        assert_eq!(expand_glob_braces("plain/*.rs"), vec!["plain/*.rs"]);
+    }
+
+    #[test]
+    fn glob_pattern_matches_and_exec_glob_support_brace_expansion() {
+        assert!(glob_pattern_matches("src/**/*.{ts,tsx}", "src/screens/Home.tsx"));
+        assert!(glob_pattern_matches("src/**/*.{ts,tsx}", "src/utils/api.ts"));
+        assert!(!glob_pattern_matches("src/**/*.{ts,tsx}", "src/utils/api.js"));
+
+        let ws = std::env::temp_dir().join(format!("spavn-glob-brace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src/screens")).unwrap();
+        fs::create_dir_all(ws.join("src/utils")).unwrap();
+        fs::write(ws.join("src/screens/Home.tsx"), "export const Home = () => null;\n").unwrap();
+        fs::write(ws.join("src/utils/api.ts"), "export const x = 1;\n").unwrap();
+        fs::write(ws.join("src/utils/ignore.js"), "module.exports = {};\n").unwrap();
+
+        let mut ctx = ToolContext::new(
+            AccessMode::Sovereign,
+            "local".to_string(),
+            ws.clone(),
+            AgentPhase::Code,
+        );
+        let out = exec_glob(&mut ctx, &json!({ "pattern": "src/**/*.{ts,tsx}" }));
+        assert!(out.contains("Home.tsx"), "expected Home.tsx in:\n{out}");
+        assert!(out.contains("api.ts"), "expected api.ts in:\n{out}");
+        assert!(!out.contains("ignore.js"), "did not expect ignore.js in:\n{out}");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

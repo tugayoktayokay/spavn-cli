@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.30 (2026-12-01) — Subagent Budget Final Synthesis & Glob `{a,b}` Brace Expansion
+
+### Field-Tested Fixes (`src/tools/subagent.rs`, `src/tools/search.rs`)
+- **Fix, subagent `max_steps` wrap-up notice + final tools-disabled synthesis turn (`src/tools/subagent.rs`)**: Injects a budget notice at `max_steps - 2` prompting the sub-agent to stop broad exploration and synthesize findings, and if `max_steps` is still exhausted while calling tools, executes one final synthesis turn with tools disabled (`[]`) so scouts always return an evidence-backed report instead of cutting off with a raw tool dump. Also enables `find` and `archive` in Scout's read-only tool allowlist.
+- **Fix, `{a,b}` brace expansion in `glob` (`src/tools/search.rs`)**: Added `expand_glob_braces` (supporting single, multiple, and nested brace groups, capped at 64 expansions) and wired it into both `glob_pattern_matches` (native fallback) and `exec_glob` (`rg -g`), so patterns like `src/**/*.{ts,tsx}` match in a single call.
+
 ## v0.2.29 (2026-12-01) — Built-In `find` Code Discovery, `archive` Session History & `eval` Discipline
 
 ### omp-Inspired Ergonomics in Pure Rust (`src/tools/find.rs`, `src/tools/archive.rs`, `src/tools/mod.rs`, `src/tools/schema.rs`, `src/memory.rs`)
