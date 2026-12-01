@@ -168,12 +168,69 @@ impl ToolContext {
         }
     }
 
+    fn is_last_cwd_within_workspace(&self) -> bool {
+        if !self.last_cwd.is_dir() {
+            return false;
+        }
+        let ws = self
+            .policy
+            .cwd
+            .canonicalize()
+            .unwrap_or_else(|_| self.policy.cwd.clone());
+        let cur = self
+            .last_cwd
+            .canonicalize()
+            .unwrap_or_else(|_| self.last_cwd.clone());
+        cur.starts_with(&ws)
+    }
+
+    /// Effective workspace root for path-sandbox policy and project-level checks.
+    /// When `bash` `cd`s into a subdirectory of `policy.cwd` (e.g. `backend/`), keep the
+    /// workspace root anchored at `policy.cwd` so sibling paths (`deploy/`, `frontend/`)
+    /// remain in-scope. When `bash` `cd`s to an external directory outside `policy.cwd`,
+    /// follow `last_cwd`.
+    pub fn effective_workspace_cwd(&self) -> PathBuf {
+        if self.last_cwd.is_dir() && !self.is_last_cwd_within_workspace() {
+            self.last_cwd.clone()
+        } else {
+            self.policy.cwd.clone()
+        }
+    }
+
     pub fn resolve_local_path(&self, raw_path: &str) -> PathBuf {
         let expanded = expand_tilde(raw_path);
         if expanded.is_absolute() {
-            expanded
+            return expanded;
+        }
+        if self.is_last_cwd_within_workspace() {
+            let ws_candidate = self.policy.cwd.join(&expanded);
+            if ws_candidate.exists() {
+                return ws_candidate;
+            }
+            let sub_candidate = self.last_cwd.join(&expanded);
+            if sub_candidate.exists() {
+                return sub_candidate;
+            }
+            // For new files (e.g. `write("backend/new.py")`), prefer workspace root if its
+            // parent directory already exists under `policy.cwd` to avoid `backend/backend/...`.
+            if ws_candidate
+                .parent()
+                .map(|p| p != self.policy.cwd && p.is_dir())
+                .unwrap_or(false)
+            {
+                return ws_candidate;
+            }
+            ws_candidate
         } else if self.last_cwd.is_dir() {
-            self.last_cwd.join(expanded)
+            let sub_candidate = self.last_cwd.join(&expanded);
+            if sub_candidate.exists() {
+                return sub_candidate;
+            }
+            let ws_candidate = self.policy.cwd.join(&expanded);
+            if ws_candidate.exists() {
+                return ws_candidate;
+            }
+            sub_candidate
         } else {
             self.policy.cwd.join(expanded)
         }
@@ -202,9 +259,7 @@ impl ToolContext {
 
     fn enforce_path(&mut self, raw_path: &str, write: bool, verb: &str) -> Result<(), String> {
         let mut policy = self.policy.clone();
-        if self.last_cwd.is_dir() {
-            policy.cwd = self.last_cwd.clone();
-        }
+        policy.cwd = self.effective_workspace_cwd();
         match policy.check(raw_path, write) {
             PathRisk::Allow => Ok(()),
             PathRisk::Deny { reason } => Err(format!(
@@ -1022,9 +1077,7 @@ pub fn batch_call_safe(ctx: &ToolContext, name: &str, args_json: &str) -> bool {
     };
 
     let mut policy = ctx.policy.clone();
-    if ctx.last_cwd.is_dir() {
-        policy.cwd = ctx.last_cwd.clone();
-    }
+    policy.cwd = ctx.effective_workspace_cwd();
 
     // `search` supports `;`-separated paths; every segment must be prompt-free.
     for seg in default_target.split(';') {

@@ -51,11 +51,13 @@ pub fn new_session_path() -> PathBuf {
     let ts = dur.as_secs();
     let dir = sessions_dir();
     let mut path = dir.join(format!("session-{}.jsonl", ts));
-    if path.exists() && fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+    // Atomically reserve the path so two processes starting in the same second
+    // never share a file. `create_new` fails if the file already exists.
+    // NOTE: `create_new` requires write (or append) access; without `.write(true)`
+    // it always returns `Err(InvalidInput)` and the file is never created.
+    if fs::OpenOptions::new().write(true).create_new(true).open(&path).is_err() {
         path = dir.join(format!("session-{}-{}.jsonl", ts, dur.subsec_millis()));
-    }
-    if let Ok(file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-        drop(file);
+        let _ = fs::OpenOptions::new().write(true).create_new(true).open(&path);
     }
     secure_file(&path);
     path
@@ -69,7 +71,20 @@ pub fn latest_session_path() -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
         .collect();
-    entries.sort();
+    // Sort by mtime (not by name): the same-second collision case produces
+    // `session-T.jsonl` (created first) and `session-T-<ms>.jsonl` (created second).
+    // A lexicographic sort puts the base name (`.` = 0x2E) *after* the millis name
+    // (`-` = 0x2D), so `pop()` would return the older base file. mtime is the true
+    // "latest" and matches `list_recent_sessions` ordering.
+    entries.sort_by(|a, b| {
+        let ma = fs::metadata(a)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mb = fs::metadata(b)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        ma.cmp(&mb).then_with(|| a.cmp(b))
+    });
     entries.pop()
 }
 
@@ -189,11 +204,17 @@ pub fn rewrite_session(path: &PathBuf, messages: &[ChatMessage]) {
 }
 
 pub fn fork_session(messages: &[ChatMessage]) -> PathBuf {
-    let ts = SystemTime::now()
+    let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let forked_path = sessions_dir().join(format!("session-{}-fork.jsonl", ts));
+        .unwrap_or_default();
+    let ts = dur.as_secs();
+    // Include subsec_millis so two forks in the same second don't collide:
+    // `rewrite_session` truncates, so a same-second fork would clobber the first.
+    let forked_path = sessions_dir().join(format!(
+        "session-{}-{}-fork.jsonl",
+        ts,
+        dur.subsec_millis()
+    ));
     rewrite_session(&forked_path, messages);
     forked_path
 }
@@ -844,7 +865,7 @@ pub fn perform_manual_compact(
                 } else {
                     format!("{}({})", tc.function.name, summary)
                 };
-                if !touched_tools.contains(&item) && touched_tools.len() < 24 {
+                if !touched_tools.contains(&item) && touched_tools.len() < 32 {
                     touched_tools.push(item);
                 }
             }
@@ -887,7 +908,7 @@ pub fn perform_manual_compact(
                         let line = after.lines().next().unwrap_or("").trim();
                         for item in line.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                             let owned = item.to_string();
-                            if !touched_tools.contains(&owned) && touched_tools.len() < 24 {
+                            if !touched_tools.contains(&owned) && touched_tools.len() < 32 {
                                 touched_tools.push(owned);
                             }
                         }
@@ -979,13 +1000,29 @@ pub fn perform_manual_compact(
 
         let user_messages_section = build_user_messages_section(&mut user_messages);
 
+        const MAX_COMPACT_TRANSCRIPT_LINES: usize = 18;
+        const MAX_COMPACT_PROMPT_TRANSCRIPT_CHARS: usize = 10_000;
+        let omitted_transcript_lines = transcript_lines
+            .len()
+            .saturating_sub(MAX_COMPACT_TRANSCRIPT_LINES);
+        if omitted_transcript_lines > 0 {
+            let keep_from = transcript_lines.len() - MAX_COMPACT_TRANSCRIPT_LINES;
+            let mut trimmed = Vec::with_capacity(MAX_COMPACT_TRANSCRIPT_LINES + 1);
+            trimmed.push(format!(
+                "- [prior]: (... {} older assistant summaries omitted)",
+                omitted_transcript_lines
+            ));
+            trimmed.extend(transcript_lines.drain(keep_from..));
+            transcript_lines = trimmed;
+        }
+
         let focus_note = focus.map(|f| format!(" (Odak: {})", f)).unwrap_or_default();
         // Try LLM-powered semantic compaction on cloud endpoints (or when an explicit `/compact <focus>`
-        // is requested). On local models (`endpoint.is_local()`) during auto-compact, skip the LLM
-        // summarization round-trip so we never flush the local KV-cache or stall for 20-30s.
+        // is requested), regardless of message count — long sessions need semantic compaction most,
+        // and the input is bounded by MAX_COMPACT_TRANSCRIPT_LINES + MAX_COMPACT_PROMPT_TRANSCRIPT_CHARS.
+        // On local models during auto-compact, skip the LLM round-trip to preserve local KV-cache.
         let mut llm_summary: Option<String> = None;
-        let use_llm_compact = focus.is_some()
-            || (!endpoint.is_local() && !endpoint.model.contains("free") && messages.len() <= 80);
+        let use_llm_compact = should_use_llm_compact(endpoint, focus);
         if (!transcript_lines.is_empty() || !user_messages_section.is_empty()) && use_llm_compact {
             let mut spin = LiveSpinner::start(tr_en(
                 "🗜️  Bağlam LLM ile anlamsal olarak özetleniyor",
@@ -994,12 +1031,26 @@ pub fn perform_manual_compact(
             let focus_instruction = focus
                 .map(|f| format!("\nFocus especially on: {}", f))
                 .unwrap_or_default();
+            let transcript_joined = if transcript_lines.is_empty() {
+                "(none)".to_string()
+            } else {
+                let raw = transcript_lines.join("\n");
+                if raw.len() > MAX_COMPACT_PROMPT_TRANSCRIPT_CHARS {
+                    format!(
+                        "{}\n…(truncated)",
+                        safe_utf8_prefix(&raw, MAX_COMPACT_PROMPT_TRANSCRIPT_CHARS)
+                    )
+                } else {
+                    raw
+                }
+            };
             let prompt_body = format!(
-                "Summarize the following coding session history into a dense, high-signal technical handoff (<300 words) preserving:\n\
-                 1. Goal & User Preferences\n\
-                 2. Constraints & Decisions (latest wins)\n\
-                 3. Files Modified & Key Architectural Decisions\n\
-                 4. Current State & Pending Next Steps{}\n\n\
+                "Summarize the following coding session history into a dense, high-signal technical handoff (<450 words) preserving:\n\
+                 1. Goal & User Preferences / Constraints (latest wins)\n\
+                 2. Modified or Inspected Files & Key Symbols/Signatures\n\
+                 3. Runtime Environment, Infra & Verified Commands (exact container/service/host names, DB/API details, test & deploy commands)\n\
+                 4. Verified Facts, Decisions & Failed Dead Ends (what already failed so it is NOT retried)\n\
+                 5. Current State & Exact Pending Next Steps{}\n\n\
                  Touched tools/files: {}\n\n\
                  User Messages:\n{}\n\n\
                  Conversation Transcript:\n{}",
@@ -1014,11 +1065,7 @@ pub fn perform_manual_compact(
                 } else {
                     user_messages_section.clone()
                 },
-                if transcript_lines.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    transcript_lines.join("\n")
-                }
+                transcript_joined
             );
             let compact_msgs = vec![
                 ChatMessage::system(
@@ -1127,6 +1174,10 @@ pub fn perform_manual_compact(
     );
 }
 
+
+pub fn should_use_llm_compact(endpoint: &ModelEndpoint, focus: Option<&str>) -> bool {
+    focus.is_some() || (!endpoint.is_local() && !endpoint.model.contains("free"))
+}
 pub fn format_compact_done_banner(before_tok: usize, after_tok: usize, saved_pct: usize) -> String {
     tr_en(
         "[Compact Tamamlandı]: ~{0} tok -> ~{1} tok (%{2} bağlam tasarrufu)",
@@ -1140,6 +1191,18 @@ pub fn format_compact_done_banner(before_tok: usize, after_tok: usize, saved_pct
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `new_session_path` and `latest_session_path` both route through
+    // `spavn_dir()`, which reads the global `SPAVN_HOME` env var. Tests that
+    // override it must not run concurrently, so serialize them with a lock.
+    static SPAVN_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_spavn_home(home: &Path, f: impl FnOnce()) {
+        let _guard = SPAVN_HOME_LOCK.lock().unwrap();
+        std::env::set_var("SPAVN_HOME", home);
+        f();
+        std::env::remove_var("SPAVN_HOME");
+    }
 
     #[test]
     fn session_model_sidecar_is_scoped_per_session() {
@@ -1160,6 +1223,60 @@ mod tests {
         assert!(dir.join("session-1.model").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_session_path_prefers_newest_on_same_second_collision() {
+        // Two sessions created in the same second produce `session-T.jsonl`
+        // (created first) and `session-T-<ms>.jsonl` (created second). A
+        // lexicographic sort puts the base name after the millis name (`-` < `.`),
+        // so `pop()` would return the *older* base file. mtime must win.
+        let home = std::env::temp_dir().join(format!("spavn-latest-test-{}", std::process::id()));
+        let sessions = home.join("sessions");
+        let _ = fs::create_dir_all(&sessions);
+
+        with_spavn_home(&home, || {
+            let ts = 1_700_000_000u64;
+            let base = sessions.join(format!("session-{}.jsonl", ts));
+            let millis = sessions.join(format!("session-{}-123.jsonl", ts));
+            // base is created first (older mtime), millis second (newer mtime).
+            // A short sleep guarantees distinct mtimes (APFS has ns resolution).
+            fs::write(&base, "{}\n").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            fs::write(&millis, "{}\n").unwrap();
+
+            let latest = latest_session_path().expect("a session exists");
+            assert_eq!(
+                latest, millis,
+                "latest_session_path must return the newer (millis) session, not the older base session"
+            );
+        });
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn new_session_path_creates_file_and_prevents_same_second_collision() {
+        // `create_new` requires write (or append) access; without `.write(true)`
+        // it always returns `Err(InvalidInput)` and the file is never created.
+        // This test locks in both the on-disk file creation and the
+        // same-second collision guard (two sessions never share a file).
+        let home = std::env::temp_dir().join(format!("spavn-new-session-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&home);
+
+        with_spavn_home(&home, || {
+            let p1 = new_session_path();
+            let p2 = new_session_path();
+
+            // The returned path must actually exist on disk (not just be a name).
+            assert!(p1.exists(), "new_session_path must create the file on disk: {:?}", p1);
+            assert!(p2.exists(), "new_session_path must create the file on disk: {:?}", p2);
+
+            // Two calls in the same second must never resolve to the same file.
+            assert_ne!(p1, p2, "two sessions in the same second must get distinct paths");
+        });
+
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1706,5 +1823,71 @@ mod tests {
         let rep2 = repair_interrupted_session(&mut msgs);
         assert_eq!(rep2.orphaned_tool_calls_repaired, 0);
         assert!(!rep2.has_unfinished_turn);
+    }
+
+    #[test]
+    fn should_use_llm_compact_enabled_for_cloud_and_explicit_focus() {
+        let cloud = ModelEndpoint {
+            key: "cloud".to_string(),
+            model: "gemini-4-neon-medium".to_string(),
+            base_url: "https://example.invalid/v1".to_string(),
+            api_key: "k".to_string(),
+            label: "Cloud".to_string(),
+            is_local_flag: false,
+            has_quota_pool: false,
+            configured_context_window: None,
+        };
+        let local = ModelEndpoint {
+            model: "qwen-coder".to_string(),
+            base_url: "http://127.0.0.1:8000/v1".to_string(),
+            is_local_flag: true,
+            ..cloud.clone()
+        };
+        let free = ModelEndpoint {
+            model: "gemini-free".to_string(),
+            ..cloud.clone()
+        };
+        assert!(should_use_llm_compact(&cloud, None));
+        assert!(!should_use_llm_compact(&local, None));
+        assert!(should_use_llm_compact(&local, Some("formulas")));
+        assert!(!should_use_llm_compact(&free, None));
+        assert!(should_use_llm_compact(&free, Some("formulas")));
+    }
+
+    #[test]
+    fn fallback_compaction_caps_transcript_lines_for_long_sessions() {
+        let local = ModelEndpoint {
+            key: "local".to_string(),
+            model: "qwen-coder".to_string(),
+            base_url: "http://127.0.0.1:8000/v1".to_string(),
+            api_key: "local".to_string(),
+            label: "Local".to_string(),
+            is_local_flag: true,
+            has_quota_pool: false,
+            configured_context_window: None,
+        };
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("Investigate formula issues"),
+        ];
+        for step in 0..35 {
+            msgs.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: Some(format!("Step {} completed with analysis details", step)),
+                reasoning_content: None,
+                thought_signature: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            });
+        }
+        perform_manual_compact(&local, &mut msgs, None);
+        let handoff = msgs[1].content.as_deref().unwrap_or("");
+        assert!(
+            handoff.contains("older assistant summaries omitted"),
+            "expected omission marker, got:\n{handoff}"
+        );
+        assert!(handoff.contains("Step 30 completed"), "newest summaries must remain");
+        assert!(!handoff.contains("Step 0 completed"), "oldest summaries must be trimmed");
     }
 }

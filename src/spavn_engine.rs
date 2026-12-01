@@ -843,11 +843,47 @@ fn is_artifact_stopword(w: &str) -> bool {
             | "zaman"
             | "peki"
             | "kardeş"
+            | "son"
+            | "sonra"
+            | "önce"
+            | "den"
+            | "dan"
+            | "mesela"
+            | "tekrar"
+            | "sanırım"
+            | "bunda"
+            | "bunu"
+            | "bunun"
+            | "bunlar"
+            | "güncelleme"
+            | "bakalım"
+            | "canlı"
+            | "canlıya"
+            | "olabilir"
+            | "acaba"
+            | "diğer"
+            | "bizde"
+            | "sadece"
+            | "hala"
+            | "yine"
+            | "kadar"
+            | "olan"
+            | "göre"
+            | "üzerinden"
             | "find"
             | "give"
             | "need"
             | "want"
             | "continue"
+            | "after"
+            | "before"
+            | "again"
+            | "still"
+            | "just"
+            | "about"
+            | "then"
+            | "also"
+            | "only"
     )
 }
 
@@ -888,11 +924,57 @@ pub fn extract_artifact_query_terms(query: &str) -> Vec<String> {
     terms
 }
 
-fn is_specific_file_term(term: &str) -> bool {
-    term.chars().count() >= 4 || term.contains('.') || term.contains('_') || term.contains('-')
+fn is_generic_path_segment(term: &str) -> bool {
+    matches!(
+        term,
+        "users"
+            | "home"
+            | "apps"
+            | "src"
+            | "lib"
+            | "bin"
+            | "backend"
+            | "frontend"
+            | "test"
+            | "tests"
+            | "docs"
+            | "config"
+            | "index"
+            | "main"
+            | "mod"
+            | "utils"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "txt"
+            | "md"
+    )
 }
 
-fn score_artifact_match(q_terms: &[String], art: &KnowledgeArtifact) -> Option<usize> {
+fn is_specific_file_term(term: &str) -> bool {
+    !is_generic_path_segment(term)
+        && (term.chars().count() >= 4
+            || term.contains('.')
+            || term.contains('_')
+            || term.contains('-'))
+}
+
+fn artifact_has_file_in_cwd(cwd: &str, art: &KnowledgeArtifact) -> bool {
+    if art.files.is_empty() {
+        return false;
+    }
+    let cwd_norm = cwd.trim_end_matches('/');
+    if cwd_norm.is_empty() {
+        return true;
+    }
+    art.files.iter().any(|f| {
+        let p = Path::new(f);
+        !p.is_absolute() || f == cwd_norm || f.starts_with(&format!("{}/", cwd_norm))
+    })
+}
+
+fn score_artifact_match_parts(q_terms: &[String], art: &KnowledgeArtifact) -> Option<(usize, usize)> {
     if q_terms.is_empty() {
         return None;
     }
@@ -906,12 +988,16 @@ fn score_artifact_match(q_terms: &[String], art: &KnowledgeArtifact) -> Option<u
         .iter()
         .filter(|t| summary_tokens.iter().any(|st| st == *t))
         .count();
-    let hits = file_hits + summary_hits;
-    if file_hits >= 1 || hits >= 2 {
-        Some(hits + file_hits)
+    if file_hits >= 1 || summary_hits >= 3 {
+        Some((file_hits * 2 + summary_hits, file_hits))
     } else {
         None
     }
+}
+
+#[cfg(test)]
+fn score_artifact_match(q_terms: &[String], art: &KnowledgeArtifact) -> Option<usize> {
+    score_artifact_match_parts(q_terms, art).map(|(score, _)| score)
 }
 
 pub fn retrieve_relevant_artifacts(cwd: &str, query: &str, k: usize) -> Vec<KnowledgeArtifact> {
@@ -934,7 +1020,15 @@ pub fn retrieve_relevant_artifacts(cwd: &str, query: &str, k: usize) -> Vec<Know
 
     let mut scored: Vec<(usize, KnowledgeArtifact)> = items
         .into_iter()
-        .filter_map(|art| score_artifact_match(&q_terms, &art).map(|s| (s, art)))
+        .filter_map(|art| {
+            let (score, file_hits) = score_artifact_match_parts(&q_terms, &art)?;
+            // Never leak out-of-workspace artifacts (e.g. ~/.spavn/config.json) into a project
+            // prompt unless the user explicitly named a file token from that artifact.
+            if file_hits == 0 && !artifact_has_file_in_cwd(cwd, &art) {
+                return None;
+            }
+            Some((score, art))
+        })
         .collect();
     scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     scored.into_iter().take(k).map(|(_, a)| a).collect()
@@ -1345,6 +1439,36 @@ mod engine_tests {
         // Exact file token MUST match
         let real = extract_artifact_query_terms("bulk.ts içindeki enterprise endpointine bak");
         assert!(score_artifact_match(&real, &art).is_some());
+    }
+
+    #[test]
+    fn score_artifact_match_rejects_generic_turkish_fillers_and_out_of_workspace_noise() {
+        let stale = KnowledgeArtifact {
+            ts: "2026-11-08 21:58:57".to_string(),
+            project: "saylonconverter".to_string(),
+            files: vec!["/Users/u/apps/saylonconverter/backend/semantic_columns.py".to_string()],
+            summary: "canlıya al bunu bakalım sonra test et son bu sistemleri canlı üzerinden"
+                .to_string(),
+        };
+        let q = extract_artifact_query_terms(
+            "https://converter.saylonconnect.com/result?id=b592&tab=preview mesela bunda kesir çizgileri bozuk tekrar oluşturmadık sanırım son güncelleme den sonra",
+        );
+        assert_eq!(score_artifact_match(&q, &stale), None);
+
+        let cfg_art = KnowledgeArtifact {
+            ts: "2026-11-10 16:32:28".to_string(),
+            project: "saylonconverter".to_string(),
+            files: vec!["/Users/u/.spavn/config.json".to_string()],
+            summary: "model ayarlarını güncelle".to_string(),
+        };
+        assert!(!artifact_has_file_in_cwd(
+            "/Users/u/apps/saylonconverter",
+            &cfg_art
+        ));
+        assert!(artifact_has_file_in_cwd(
+            "/Users/u/apps/saylonconverter",
+            &stale
+        ));
     }
 
     #[test]

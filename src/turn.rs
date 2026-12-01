@@ -1866,11 +1866,8 @@ pub(crate) fn run_agent_turn(
         // An identical diagnostic means the previous round changed nothing relevant; re-sending
         // it just burns a whole API turn, so the gate stops nudging instead of looping.
         if !modified_files_in_turn.is_empty() && auto_verify_rounds < 4 {
-            let eff_cwd = if ctx.last_cwd.is_dir() {
-                &ctx.last_cwd
-            } else {
-                &ctx.policy.cwd
-            };
+            let eff_cwd_buf = ctx.effective_workspace_cwd();
+            let eff_cwd = eff_cwd_buf.as_path();
             let cwd_str = eff_cwd.to_string_lossy();
             let gate_res = tools::run_project_verification_gate(&cwd_str, &modified_files_in_turn);
             if let Some(gate_err) = gate_res {

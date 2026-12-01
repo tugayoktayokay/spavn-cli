@@ -1402,6 +1402,40 @@ mod harness_intelligence_tests {
     }
 
     #[test]
+    fn subdir_last_cwd_resolves_both_workspace_relative_and_subdir_relative_paths() {
+        let ws = std::env::temp_dir().join(format!("spavn-cwd-ws-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("backend")).unwrap();
+        fs::create_dir_all(ws.join("deploy")).unwrap();
+        fs::write(ws.join("backend/worker.py"), "def run():\n    return 1\n").unwrap();
+        fs::write(ws.join("deploy/gate.py"), "GATE = True\n").unwrap();
+
+        let mut c = ToolContext::new(
+            AccessMode::Sovereign,
+            "local".to_string(),
+            ws.clone(),
+            AgentPhase::Code,
+        );
+        // Simulate `bash` having `cd backend` inside the workspace.
+        c.last_cwd = ws.join("backend");
+
+        // Workspace-relative path (`backend/worker.py`) must NOT become `backend/backend/worker.py`.
+        let out_ws_rel = exec_read(&mut c, &json!({ "path": "backend/worker.py" }));
+        assert!(out_ws_rel.contains("def run"), "ws-rel read: {out_ws_rel}");
+
+        // Subdir-relative path (`worker.py`) also resolves cleanly.
+        let out_sub_rel = exec_read(&mut c, &json!({ "path": "worker.py" }));
+        assert!(out_sub_rel.contains("def run"), "sub-rel read: {out_sub_rel}");
+
+        // Sibling directory (`deploy/gate.py`) remains readable inside workspace root.
+        let out_sibling = exec_read(&mut c, &json!({ "path": "deploy/gate.py" }));
+        assert!(out_sibling.contains("GATE = True"), "sibling read: {out_sibling}");
+
+        assert_eq!(c.effective_workspace_cwd(), ws);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn artifact_shield_blocks_compiled_bundles_and_allows_normal_sources() {
         let huge_bundle = "var a = 1;\n".repeat(4_000);
         assert!(
