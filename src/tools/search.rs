@@ -1377,8 +1377,8 @@ pub(crate) fn ast_grep_available() -> Option<&'static str> {
 #[cfg(test)]
 mod glob_brace_tests {
     use super::*;
-    use crate::tools::{AccessMode, ToolContext};
     use crate::spavn_engine::AgentPhase;
+    use crate::tools::{AccessMode, ToolContext};
     use serde_json::json;
 
     #[test]
@@ -1389,12 +1389,7 @@ mod glob_brace_tests {
         );
         assert_eq!(
             expand_glob_braces("{src,app}/**/*.{ts,tsx}"),
-            vec![
-                "src/**/*.ts",
-                "src/**/*.tsx",
-                "app/**/*.ts",
-                "app/**/*.tsx"
-            ]
+            vec!["src/**/*.ts", "src/**/*.tsx", "app/**/*.ts", "app/**/*.tsx"]
         );
         assert_eq!(
             expand_glob_braces("src/*.{js,{ts,tsx}}"),
@@ -1405,15 +1400,28 @@ mod glob_brace_tests {
 
     #[test]
     fn glob_pattern_matches_and_exec_glob_support_brace_expansion() {
-        assert!(glob_pattern_matches("src/**/*.{ts,tsx}", "src/screens/Home.tsx"));
-        assert!(glob_pattern_matches("src/**/*.{ts,tsx}", "src/utils/api.ts"));
-        assert!(!glob_pattern_matches("src/**/*.{ts,tsx}", "src/utils/api.js"));
+        assert!(glob_pattern_matches(
+            "src/**/*.{ts,tsx}",
+            "src/screens/Home.tsx"
+        ));
+        assert!(glob_pattern_matches(
+            "src/**/*.{ts,tsx}",
+            "src/utils/api.ts"
+        ));
+        assert!(!glob_pattern_matches(
+            "src/**/*.{ts,tsx}",
+            "src/utils/api.js"
+        ));
 
         let ws = std::env::temp_dir().join(format!("spavn-glob-brace-{}", std::process::id()));
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(ws.join("src/screens")).unwrap();
         fs::create_dir_all(ws.join("src/utils")).unwrap();
-        fs::write(ws.join("src/screens/Home.tsx"), "export const Home = () => null;\n").unwrap();
+        fs::write(
+            ws.join("src/screens/Home.tsx"),
+            "export const Home = () => null;\n",
+        )
+        .unwrap();
         fs::write(ws.join("src/utils/api.ts"), "export const x = 1;\n").unwrap();
         fs::write(ws.join("src/utils/ignore.js"), "module.exports = {};\n").unwrap();
 
@@ -1426,7 +1434,10 @@ mod glob_brace_tests {
         let out = exec_glob(&mut ctx, &json!({ "pattern": "src/**/*.{ts,tsx}" }));
         assert!(out.contains("Home.tsx"), "expected Home.tsx in:\n{out}");
         assert!(out.contains("api.ts"), "expected api.ts in:\n{out}");
-        assert!(!out.contains("ignore.js"), "did not expect ignore.js in:\n{out}");
+        assert!(
+            !out.contains("ignore.js"),
+            "did not expect ignore.js in:\n{out}"
+        );
 
         let _ = fs::remove_dir_all(&ws);
     }

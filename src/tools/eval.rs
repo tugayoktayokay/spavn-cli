@@ -348,7 +348,11 @@ pub(crate) fn exec_eval(ctx: &mut ToolContext, args: &Value) -> String {
         if let Some(old) = guard.take() {
             old.kill();
         }
-        return format!("Eval error: failed writing to {} kernel: {}", lang.label(), e);
+        return format!(
+            "Eval error: failed writing to {} kernel: {}",
+            lang.label(),
+            e
+        );
     }
 
     let recv = {
@@ -360,7 +364,9 @@ pub(crate) fn exec_eval(ctx: &mut ToolContext, args: &Value) -> String {
         Ok(Some(line)) => {
             let parsed: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
-                Err(e) => return format!("Eval protocol error: {} (raw: {})", e, clip_output(&line)),
+                Err(e) => {
+                    return format!("Eval protocol error: {} (raw: {})", e, clip_output(&line))
+                }
             };
             let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
             let stdout = parsed.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
@@ -427,18 +433,14 @@ pub(crate) fn exec_eval(ctx: &mut ToolContext, args: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::spavn_engine::AgentPhase;
     use super::*;
+    use crate::spavn_engine::AgentPhase;
 
     #[test]
     fn python_kernel_persists_state_and_resets() {
         let dir = std::env::temp_dir();
-        let mut ctx = ToolContext::new(
-            AccessMode::Auto,
-            "local".to_string(),
-            dir,
-            AgentPhase::Code,
-        );
+        let mut ctx =
+            ToolContext::new(AccessMode::Auto, "local".to_string(), dir, AgentPhase::Code);
         let r1 = exec_eval(
             &mut ctx,
             &json!({ "language": "py", "code": "x_spavn_test = 21\nx_spavn_test * 2", "reset": true }),
@@ -461,12 +463,8 @@ mod tests {
     #[test]
     fn js_kernel_persists_state_across_cells() {
         let dir = std::env::temp_dir();
-        let mut ctx = ToolContext::new(
-            AccessMode::Auto,
-            "local".to_string(),
-            dir,
-            AgentPhase::Code,
-        );
+        let mut ctx =
+            ToolContext::new(AccessMode::Auto, "local".to_string(), dir, AgentPhase::Code);
         let r1 = exec_eval(
             &mut ctx,
             &json!({ "language": "js", "code": "var spavnVal = 10; spavnVal * 3", "reset": true }),

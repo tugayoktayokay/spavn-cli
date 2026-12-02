@@ -753,7 +753,6 @@ pub fn run_single_subagent(
         ));
     }
 
-
     for step in 0..task_spec.max_steps {
         steps_used = step + 1;
 
@@ -876,7 +875,15 @@ pub fn run_single_subagent(
                         AgentKind::Scout => {
                             if matches!(
                                 tname.as_str(),
-                                "read" | "search" | "find" | "glob" | "memory" | "archive" | "web" | "lsp" | "skill"
+                                "read"
+                                    | "search"
+                                    | "find"
+                                    | "glob"
+                                    | "memory"
+                                    | "archive"
+                                    | "web"
+                                    | "lsp"
+                                    | "skill"
                             ) {
                                 execute_tool(&mut sub_ctx, &tname, &tc.function.arguments)
                             } else {

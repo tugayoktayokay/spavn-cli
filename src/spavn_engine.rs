@@ -974,7 +974,10 @@ fn artifact_has_file_in_cwd(cwd: &str, art: &KnowledgeArtifact) -> bool {
     })
 }
 
-fn score_artifact_match_parts(q_terms: &[String], art: &KnowledgeArtifact) -> Option<(usize, usize)> {
+fn score_artifact_match_parts(
+    q_terms: &[String],
+    art: &KnowledgeArtifact,
+) -> Option<(usize, usize)> {
     if q_terms.is_empty() {
         return None;
     }
@@ -1427,7 +1430,9 @@ mod engine_tests {
         let art = KnowledgeArtifact {
             ts: "2026-11-23 11:37:46".to_string(),
             project: "remasterhr".to_string(),
-            files: vec!["/Users/u/apps/remasterhr/backend/src/routes/enterprise/bulk.ts".to_string()],
+            files: vec![
+                "/Users/u/apps/remasterhr/backend/src/routes/enterprise/bulk.ts".to_string(),
+            ],
             summary: "enterprise bulk upload validation fix".to_string(),
         };
         // "bul" must NOT substring-match "bulk.ts"

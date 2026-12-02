@@ -19,8 +19,7 @@ use spavn::skills::expand_inline_skills;
 use spavn::slash_commands::{dispatch_slash_command, SlashCtx, SlashOutcome};
 use spavn::spavn_engine::{
     dispatch_optional_role_from_prompt, record_knowledge_artifact, retrieve_relevant_artifacts,
-    AgentPhase,
-    AgentRoleKey,
+    AgentPhase, AgentRoleKey,
 };
 use spavn::state::{install_sigint_handler, push_queued_message, queued_message_count};
 use spavn::tools::{AccessMode, ToolContext};

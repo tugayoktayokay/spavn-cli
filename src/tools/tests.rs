@@ -1425,11 +1425,17 @@ mod harness_intelligence_tests {
 
         // Subdir-relative path (`worker.py`) also resolves cleanly.
         let out_sub_rel = exec_read(&mut c, &json!({ "path": "worker.py" }));
-        assert!(out_sub_rel.contains("def run"), "sub-rel read: {out_sub_rel}");
+        assert!(
+            out_sub_rel.contains("def run"),
+            "sub-rel read: {out_sub_rel}"
+        );
 
         // Sibling directory (`deploy/gate.py`) remains readable inside workspace root.
         let out_sibling = exec_read(&mut c, &json!({ "path": "deploy/gate.py" }));
-        assert!(out_sibling.contains("GATE = True"), "sibling read: {out_sibling}");
+        assert!(
+            out_sibling.contains("GATE = True"),
+            "sibling read: {out_sibling}"
+        );
 
         assert_eq!(
             c.effective_workspace_cwd().canonicalize().unwrap(),
@@ -2009,11 +2015,19 @@ mod harness_intelligence_tests {
             Some("image/webp")
         );
         assert_eq!(
-            super::super::read::detect_image_mime("application/octet-stream", "https://x/img", b"\x89PNG\r\n\x1a\nxxxx"),
+            super::super::read::detect_image_mime(
+                "application/octet-stream",
+                "https://x/img",
+                b"\x89PNG\r\n\x1a\nxxxx"
+            ),
             Some("image/png")
         );
         assert_eq!(
-            super::super::read::detect_image_mime("text/html", "https://x/page.html", b"<html></html>"),
+            super::super::read::detect_image_mime(
+                "text/html",
+                "https://x/page.html",
+                b"<html></html>"
+            ),
             None
         );
         // Loopback URL read must be refused by SSRF egress policy
@@ -2025,7 +2039,10 @@ mod harness_intelligence_tests {
             AgentPhase::Code,
         );
         let blocked = exec_read(&mut c, &json!({ "path": "http://127.0.0.1:9/secret.png" }));
-        assert!(blocked.to_lowercase().contains("egress policy"), "{blocked}");
+        assert!(
+            blocked.to_lowercase().contains("egress policy"),
+            "{blocked}"
+        );
 
         // Non-code prompts should not receive a CODER role preamble
         assert_eq!(

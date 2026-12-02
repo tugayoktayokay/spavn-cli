@@ -467,7 +467,11 @@ pub(crate) fn content_snapshot_tag(content: &str) -> String {
     format!("{:04X}", ((h >> 16) ^ (h & 0xFFFF)) & 0xFFFF)
 }
 
-pub(crate) fn detect_image_mime(content_type: &str, url: &str, bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn detect_image_mime(
+    content_type: &str,
+    url: &str,
+    bytes: &[u8],
+) -> Option<&'static str> {
     let ct = content_type
         .split(';')
         .next()
@@ -493,7 +497,11 @@ pub(crate) fn detect_image_mime(content_type: &str, url: &str, bytes: &[u8]) -> 
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return Some("image/gif");
     }
-    let clean_url = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    let clean_url = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
     if clean_url.ends_with(".png") {
         Some("image/png")
     } else if clean_url.ends_with(".jpg") || clean_url.ends_with(".jpeg") {
@@ -568,7 +576,11 @@ fn exec_read_url(url: &str, start_line: Option<usize>, end_line: Option<usize>) 
             }
         }
         Ok((status, _, bytes)) => {
-            let preview: String = String::from_utf8_lossy(&bytes).trim().chars().take(300).collect();
+            let preview: String = String::from_utf8_lossy(&bytes)
+                .trim()
+                .chars()
+                .take(300)
+                .collect();
             format!("Read URL failed ({}): HTTP {} — {}", url, status, preview)
         }
         Err(e) => format!("Read URL error ({}): {}", url, e),

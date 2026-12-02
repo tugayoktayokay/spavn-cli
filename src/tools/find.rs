@@ -234,14 +234,20 @@ pub(crate) fn exec_find(ctx: &mut ToolContext, args: &Value) -> String {
         ctx.resolve_local_path(raw_path)
     };
     if !search_root.exists() {
-        return format!("find error: path '{}' does not exist.", search_root.display());
+        return format!(
+            "find error: path '{}' does not exist.",
+            search_root.display()
+        );
     }
 
     let ws_root = ctx.effective_workspace_cwd();
     let mut files = Vec::new();
     collect_files(&search_root, &mut files);
     if files.is_empty() {
-        return format!("find: no searchable source files under {}.", search_root.display());
+        return format!(
+            "find: no searchable source files under {}.",
+            search_root.display()
+        );
     }
 
     let total_terms = (query_terms.len() + keywords.len()).max(1) as f32;
@@ -326,11 +332,7 @@ pub(crate) fn exec_find(ctx: &mut ToolContext, args: &Value) -> String {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .unwrap_or(best_start);
-        let snippet: String = lines[anchor_idx]
-            .trim()
-            .chars()
-            .take(120)
-            .collect();
+        let snippet: String = lines[anchor_idx].trim().chars().take(120).collect();
 
         hits.push(FindHit {
             rel_path: rel,
@@ -376,8 +378,8 @@ pub(crate) fn exec_find(ctx: &mut ToolContext, args: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::AccessMode;
     use crate::spavn_engine::AgentPhase;
+    use crate::tools::AccessMode;
     use serde_json::json;
 
     #[test]

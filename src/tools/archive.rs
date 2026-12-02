@@ -384,11 +384,17 @@ fn op_transcript(dir: &Path, session_id: &str, budget: usize, args: &Value) -> S
             .find(|f| f.id == needle || f.id.starts_with(needle) || f.id.contains(needle))
     };
     let Some(sf) = chosen else {
-        return format!("archive transcript error: session '{}' not found.", session_id);
+        return format!(
+            "archive transcript error: session '{}' not found.",
+            session_id
+        );
     };
 
     let recs = parse_jsonl_records(&sf.path);
-    let last_n = args.get("last_turns").and_then(|v| v.as_u64()).map(|v| v as usize);
+    let last_n = args
+        .get("last_turns")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
 
     // Group into turns anchored at each `user` record
     let mut turns: Vec<Vec<&Value>> = Vec::new();
@@ -485,7 +491,11 @@ fn op_transcript(dir: &Path, session_id: &str, budget: usize, args: &Value) -> S
     let header = format!(
         "Transcript: {} | model={} | {} | turns={}\n",
         sf.id,
-        if sf.model.is_empty() { "unknown" } else { &sf.model },
+        if sf.model.is_empty() {
+            "unknown"
+        } else {
+            &sf.model
+        },
         format_age(sf.mtime),
         total_turns
     );
@@ -502,7 +512,10 @@ fn op_transcript(dir: &Path, session_id: &str, budget: usize, args: &Value) -> S
     let omitted = rendered_turns.len().saturating_sub(kept.len());
     let mut out = header;
     if omitted > 0 {
-        out.push_str(&format!("[… {} earlier turn(s) omitted to fit {} char budget]\n", omitted, budget));
+        out.push_str(&format!(
+            "[… {} earlier turn(s) omitted to fit {} char budget]\n",
+            omitted, budget
+        ));
     }
     for b in kept {
         out.push_str(b);
@@ -625,7 +638,10 @@ mod tests {
         assert!(found.contains("session-1001"), "found: {found}");
         assert!(found.contains("multi-band CTD header"), "found: {found}");
 
-        let tr = exec_archive_in(&td, &json!({"op": "transcript", "session_id": "session-1001"}));
+        let tr = exec_archive_in(
+            &td,
+            &json!({"op": "transcript", "session_id": "session-1001"}),
+        );
         assert!(tr.contains("Turn #1"), "tr: {tr}");
         assert!(tr.contains("edit ×1 (1 err)"), "tr: {tr}");
         assert!(tr.contains("Fixed multi-band CTD header"), "tr: {tr}");
@@ -639,10 +655,8 @@ mod tests {
 
     #[test]
     fn archive_search_handles_turkish_capital_i_and_em_dash_offsets() {
-        let td = std::env::temp_dir().join(format!(
-            "spavn-archive-unicode-test-{}",
-            std::process::id()
-        ));
+        let td =
+            std::env::temp_dir().join(format!("spavn-archive-unicode-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&td);
         fs::create_dir_all(&td).unwrap();
 

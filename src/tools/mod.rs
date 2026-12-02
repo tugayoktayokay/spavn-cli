@@ -1,8 +1,8 @@
 pub mod archive;
 pub mod browser;
+pub mod edit;
 pub mod eval;
 pub mod find;
-pub mod edit;
 pub mod lsp;
 pub mod mcp_subagent;
 pub mod read;
@@ -17,14 +17,14 @@ pub mod web_search;
 
 pub(crate) use archive::*;
 pub(crate) use browser::*;
-pub(crate) use eval::*;
 pub(crate) use edit::*;
-pub(crate) use find::*;
 pub use edit::{
     build_live_project_signatures, check_unfinished_placeholders, find_manifest_dir_for_gate,
     has_compiler_or_test_error_signature, is_verification_shell_command,
     run_project_verification_gate,
 };
+pub(crate) use eval::*;
+pub(crate) use find::*;
 pub(crate) use mcp_subagent::*;
 pub(crate) use read::*;
 pub use schema::{tool_definitions, tool_definitions_for_phase, tool_definitions_for_turn};

@@ -46,11 +46,7 @@ pub const HIGH_CONTEXT_TURN_SHAKE_TOKENS: usize = 96_000;
 /// - Free-tier endpoints use `32k` to respect tight TPM/RPM limits.
 /// - All paid cloud models (regardless of name: Flash, Pro, Neon, Claude, GLM) scale purely by
 ///   their actual `max_ctx_tokens`: `96k` for >=500k windows, `48k` otherwise.
-pub fn turn_start_shake_threshold(
-    is_local: bool,
-    is_free: bool,
-    max_ctx_tokens: usize,
-) -> usize {
+pub fn turn_start_shake_threshold(is_local: bool, is_free: bool, max_ctx_tokens: usize) -> usize {
     if is_local {
         if max_ctx_tokens == 0 {
             FIRST_TURN_SHAKE_TOKENS
@@ -1525,14 +1521,8 @@ mod tests {
             turn_start_shake_threshold(true, false, 16_384),
             LOCAL_SHAKE_MIN_TOKENS
         );
-        assert_eq!(
-            turn_start_shake_threshold(true, false, 32_768),
-            18_022
-        );
-        assert_eq!(
-            turn_start_shake_threshold(true, false, 65_536),
-            36_044
-        );
+        assert_eq!(turn_start_shake_threshold(true, false, 32_768), 18_022);
+        assert_eq!(turn_start_shake_threshold(true, false, 65_536), 36_044);
         assert_eq!(
             turn_start_shake_threshold(true, false, 131_072),
             LOCAL_SHAKE_MAX_TOKENS

@@ -55,9 +55,17 @@ pub fn new_session_path() -> PathBuf {
     // never share a file. `create_new` fails if the file already exists.
     // NOTE: `create_new` requires write (or append) access; without `.write(true)`
     // it always returns `Err(InvalidInput)` and the file is never created.
-    if fs::OpenOptions::new().write(true).create_new(true).open(&path).is_err() {
+    if fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .is_err()
+    {
         path = dir.join(format!("session-{}-{}.jsonl", ts, dur.subsec_millis()));
-        let _ = fs::OpenOptions::new().write(true).create_new(true).open(&path);
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path);
     }
     secure_file(&path);
     path
@@ -210,11 +218,8 @@ pub fn fork_session(messages: &[ChatMessage]) -> PathBuf {
     let ts = dur.as_secs();
     // Include subsec_millis so two forks in the same second don't collide:
     // `rewrite_session` truncates, so a same-second fork would clobber the first.
-    let forked_path = sessions_dir().join(format!(
-        "session-{}-{}-fork.jsonl",
-        ts,
-        dur.subsec_millis()
-    ));
+    let forked_path =
+        sessions_dir().join(format!("session-{}-{}-fork.jsonl", ts, dur.subsec_millis()));
     rewrite_session(&forked_path, messages);
     forked_path
 }
@@ -1174,7 +1179,6 @@ pub fn perform_manual_compact(
     );
 }
 
-
 pub fn should_use_llm_compact(endpoint: &ModelEndpoint, focus: Option<&str>) -> bool {
     focus.is_some() || (!endpoint.is_local() && !endpoint.model.contains("free"))
 }
@@ -1261,7 +1265,8 @@ mod tests {
         // it always returns `Err(InvalidInput)` and the file is never created.
         // This test locks in both the on-disk file creation and the
         // same-second collision guard (two sessions never share a file).
-        let home = std::env::temp_dir().join(format!("spavn-new-session-test-{}", std::process::id()));
+        let home =
+            std::env::temp_dir().join(format!("spavn-new-session-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&home);
 
         with_spavn_home(&home, || {
@@ -1269,11 +1274,22 @@ mod tests {
             let p2 = new_session_path();
 
             // The returned path must actually exist on disk (not just be a name).
-            assert!(p1.exists(), "new_session_path must create the file on disk: {:?}", p1);
-            assert!(p2.exists(), "new_session_path must create the file on disk: {:?}", p2);
+            assert!(
+                p1.exists(),
+                "new_session_path must create the file on disk: {:?}",
+                p1
+            );
+            assert!(
+                p2.exists(),
+                "new_session_path must create the file on disk: {:?}",
+                p2
+            );
 
             // Two calls in the same second must never resolve to the same file.
-            assert_ne!(p1, p2, "two sessions in the same second must get distinct paths");
+            assert_ne!(
+                p1, p2,
+                "two sessions in the same second must get distinct paths"
+            );
         });
 
         let _ = fs::remove_dir_all(&home);
@@ -1887,7 +1903,13 @@ mod tests {
             handoff.contains("older assistant summaries omitted"),
             "expected omission marker, got:\n{handoff}"
         );
-        assert!(handoff.contains("Step 30 completed"), "newest summaries must remain");
-        assert!(!handoff.contains("Step 0 completed"), "oldest summaries must be trimmed");
+        assert!(
+            handoff.contains("Step 30 completed"),
+            "newest summaries must remain"
+        );
+        assert!(
+            !handoff.contains("Step 0 completed"),
+            "oldest summaries must be trimmed"
+        );
     }
 }

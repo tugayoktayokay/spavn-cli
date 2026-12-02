@@ -1603,7 +1603,10 @@ fn collect_user_turn_indices(messages: &[ChatMessage]) -> Vec<usize> {
         .collect()
 }
 
-fn slice_messages_through_user_turn(messages: &[ChatMessage], turn_1based: usize) -> Option<Vec<ChatMessage>> {
+fn slice_messages_through_user_turn(
+    messages: &[ChatMessage],
+    turn_1based: usize,
+) -> Option<Vec<ChatMessage>> {
     let user_idxs = collect_user_turn_indices(messages);
     if turn_1based == 0 || turn_1based > user_idxs.len() {
         return None;
