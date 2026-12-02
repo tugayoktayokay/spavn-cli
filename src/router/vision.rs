@@ -97,7 +97,9 @@ pub(crate) fn extract_dragged_images_raw(text: &str) -> Vec<DraggedImage> {
         (".webp", "image/webp"),
         (".gif", "image/gif"),
     ];
-    let lower = text.to_lowercase();
+    // ASCII-only lowercase keeps byte offsets identical to `text` (Unicode
+    // lowercasing can change lengths, e.g. 'İ' -> "i̇", breaking char boundaries).
+    let lower = text.to_ascii_lowercase();
     for (ext, mime) in exts {
         let mut search_from = 0usize;
         while let Some(pos) = lower[search_from..].find(ext) {
