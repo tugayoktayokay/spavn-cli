@@ -735,8 +735,10 @@ pub(crate) fn spinner_print_locked(state: &mut SpinnerScreenState, text: &str) {
                     (ch == ' ' && vw >= max_w.saturating_sub(8)) || vw >= max_w
                 };
                 if should_wrap {
-                    let pfx_len = if state.thinking_box_open {
-                        state.partial_prefix.len().min(state.partial_line.len())
+                    let pfx_len = if state.thinking_box_open
+                        && state.partial_line.starts_with(&state.partial_prefix)
+                    {
+                        state.partial_prefix.len()
                     } else {
                         0
                     };

@@ -61,7 +61,7 @@ fn list_session_files_in(dir: &Path) -> Vec<SessionFileMeta> {
             model,
         });
     }
-    out.sort_by(|a, b| b.mtime.cmp(&a.mtime));
+    out.sort_by_key(|a| std::cmp::Reverse(a.mtime));
     out
 }
 
@@ -292,10 +292,13 @@ fn op_search(dir: &Path, query: &str, limit: usize) -> String {
             }
             let low = content.to_lowercase();
             if terms.iter().all(|t| low.contains(t.as_str())) {
-                // Build snippet around first term hit
-                let pos = low.find(&terms[0]).unwrap_or(0);
+                // Map the first term back to a byte offset in `content` directly (Unicode
+                // `to_lowercase()` can expand chars like 'İ' from 2 to 3 bytes, shifting offsets).
+                let pos = find_case_insensitive_byte_pos(content, &terms[0]).unwrap_or(0);
                 let byte_start = floor_char_boundary(content, pos.saturating_sub(60));
-                let byte_end = ceil_char_boundary(content, (pos + 160).min(content.len()));
+                let byte_end =
+                    ceil_char_boundary(content, pos.saturating_add(160).min(content.len()))
+                        .max(byte_start);
                 let snippet = collapse_ws(&content[byte_start..byte_end]);
                 let name_suffix = r
                     .get("name")
@@ -323,6 +326,32 @@ fn op_search(dir: &Path, query: &str, limit: usize) -> String {
         hits.len(),
         hits.join("\n")
     )
+}
+
+fn find_case_insensitive_byte_pos(haystack: &str, needle_lower: &str) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    if needle_lower.is_ascii() {
+        if let Some(pos) = haystack.to_ascii_lowercase().find(needle_lower) {
+            return Some(pos);
+        }
+    }
+    // Unicode fallback: track the original `haystack` byte offset for each lowered char
+    // so byte indices never drift when `to_lowercase()` changes UTF-8 length (e.g. 'İ').
+    let mut lowered = String::with_capacity(haystack.len());
+    let mut byte_map: Vec<usize> = Vec::with_capacity(haystack.len());
+    for (orig_idx, ch) in haystack.char_indices() {
+        for lc in ch.to_lowercase() {
+            let start = lowered.len();
+            lowered.push(lc);
+            for _ in start..lowered.len() {
+                byte_map.push(orig_idx);
+            }
+        }
+    }
+    let pos = lowered.find(needle_lower)?;
+    byte_map.get(pos).copied()
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -520,15 +549,13 @@ fn op_stats(dir: &Path, limit: usize) -> String {
                         *tool_calls.entry(name).or_insert(0) += 1;
                     }
                 }
-            } else if role == "tool" {
-                if looks_like_tool_error(content) {
-                    let name = r
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tool")
-                        .to_string();
-                    *tool_errors.entry(name).or_insert(0) += 1;
-                }
+            } else if role == "tool" && looks_like_tool_error(content) {
+                let name = r
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool")
+                    .to_string();
+                *tool_errors.entry(name).or_insert(0) += 1;
             }
         }
     }
@@ -606,6 +633,33 @@ mod tests {
         let st = exec_archive_in(&td, &json!({"op": "stats"}));
         assert!(st.contains("read"), "st: {st}");
         assert!(st.contains("artifact_injections=1"), "st: {st}");
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn archive_search_handles_turkish_capital_i_and_em_dash_offsets() {
+        let td = std::env::temp_dir().join(format!(
+            "spavn-archive-unicode-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+
+        let prefix = "İstanbul — ".repeat(80);
+        let msg = format!("{prefix}hedef_anahtar_kelime — sonuç");
+        let s1 = td.join("session-unicode.jsonl");
+        let body = serde_json::to_string(&json!({"role": "user", "content": msg})).unwrap();
+        fs::write(&s1, body).unwrap();
+
+        let found = exec_archive_in(
+            &td,
+            &json!({"op": "search", "query": "hedef_anahtar_kelime"}),
+        );
+        assert!(
+            found.contains("hedef_anahtar_kelime"),
+            "snippet should stay centered on original offset despite 'İ' expansion: {found}"
+        );
 
         let _ = fs::remove_dir_all(&td);
     }

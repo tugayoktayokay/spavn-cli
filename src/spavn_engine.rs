@@ -613,7 +613,7 @@ pub fn render_audit_panel(file_filter: Option<&str>) {
         );
     } else {
         for r in records {
-            let short_hash = &r.hash[..8.min(r.hash.len())];
+            let short_hash: String = r.hash.chars().take(8).collect();
             println!(
                 "{}│{} {}[{}]{} {} · 🧠 {}{}{} · 📄 {}{}{} ({}+{}{}/{}-{}{})",
                 CYAN,

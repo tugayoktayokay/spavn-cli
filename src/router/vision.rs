@@ -342,3 +342,35 @@ pub(crate) fn serialize_messages_with_vision(messages: &[ChatMessage]) -> Vec<Va
     }
     out_vals
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_dragged_images_raw_handles_turkish_capital_i_and_em_dash() {
+        // Previously `text.to_lowercase()` expanded 'İ' (2 bytes -> 3 bytes), shifting byte
+        // offsets so slicing `&text[..end_idx]` landed inside '—' and panicked.
+        let no_file_text = "İstanbul — İkinci rapor — /olmayan/görsel.png ve ekler.PNG";
+        assert!(extract_dragged_images_raw(no_file_text).is_empty());
+
+        let dir = std::env::temp_dir().join(format!("spavn-vision-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png_path = dir.join("ekran_goruntusu.PNG");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let prompt = format!(
+            "İstanbul — İncele lütfen — {} — teşekkürler",
+            png_path.display()
+        );
+        let found = extract_dragged_images_raw(&prompt);
+        assert_eq!(found.len(), 1, "expected 1 extracted image, got: {found:?}");
+        assert_eq!(found[0].mime, "image/png");
+        assert_eq!(found[0].filename, "ekran_goruntusu.PNG");
+        assert_eq!(found[0].path, png_path.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

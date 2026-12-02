@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.32 (2026-12-03) — UTF-8 Char-Boundary Safety Sweep & Vision Regression Tests
+
+### UTF-8 & Char-Boundary Hardening (`src/router/vision.rs`, `src/tools/web_search.rs`, `src/tools/archive.rs`, `src/hud/mod.rs`, `src/spavn_engine.rs`)
+- **Fix, HTML entity decoder 12-byte slice panic (`src/tools/web_search.rs`)**: Replaced raw `&tail[..tail.len().min(12)]` in `decode_entities` with ASCII byte search (`tail.as_bytes().iter().take(12).position(|&b| b == b';')`) so multi-byte characters (`—`, `İ`, etc.) crossing byte 12 after `&` never panic.
+- **Fix, Unicode lowercase offset drift in `archive` search (`src/tools/archive.rs`)**: Added `find_case_insensitive_byte_pos` to map case-insensitive matches back to original `content` byte offsets instead of slicing `content` with byte positions computed on `content.to_lowercase()` (where Turkish `İ` expands from 2 to 3 bytes), and guaranteed `byte_end >= byte_start`.
+- **Fix, thinking-box prefix slice & trace hash slicing (`src/hud/mod.rs`, `src/spavn_engine.rs`)**: Guarded `state.partial_line[pfx_len..]` with `starts_with(&state.partial_prefix)` and replaced raw `&r.hash[..8.min(r.hash.len())]` with `r.hash.chars().take(8).collect()`.
+- **Tests, Turkish `İ` & em-dash `—` regressions (`src/router/vision.rs`, `src/tools/web_search.rs`, `src/tools/archive.rs`)**: Added regression tests covering `extract_dragged_images_raw`, `decode_entities`, and `archive` search with Turkish `İ` and `—` characters.
+
 ## v0.2.31 (2026-12-01) — Adaptive Local & Pure Context-Window Auto-Compact Thresholds
 
 ### Context Budget Calibration (`src/harness.rs`, `src/router/mod.rs`, `src/turn.rs`)

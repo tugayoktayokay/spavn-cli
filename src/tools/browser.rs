@@ -90,19 +90,15 @@ pub(crate) fn validate_browser_url(url: &str) -> Result<(), String> {
 }
 
 fn find_js_runtime() -> Option<&'static str> {
-    for bin in ["node", "bun"] {
-        if Command::new(bin)
+    ["node", "bun"].into_iter().find(|&bin| {
+        Command::new(bin)
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
-        {
-            return Some(bin);
-        }
-    }
-    None
+    })
 }
 
 /// Persistent CDP bridge: spawns one Chrome instance and serves newline-delimited JSON commands

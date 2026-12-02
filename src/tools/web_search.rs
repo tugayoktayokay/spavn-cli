@@ -1114,7 +1114,7 @@ fn decode_entities(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp..];
-        let Some(semi) = tail[..tail.len().min(12)].find(';') else {
+        let Some(semi) = tail.as_bytes().iter().take(12).position(|&b| b == b';') else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -1442,5 +1442,16 @@ mod tests {
         assert_eq!(clamp_limit(None), DEFAULT_LIMIT);
         assert_eq!(clamp_limit(Some(500)), MAX_LIMIT);
         assert_eq!(clamp_limit(Some(0)), 1);
+    }
+
+    #[test]
+    fn decode_entities_handles_multibyte_chars_crossing_12_byte_window() {
+        // 11 ASCII bytes ("&aaaaaaaaaa") + 3-byte '—' puts byte 12 inside '—';
+        // raw `&tail[..12]` used to panic with "not a char boundary".
+        let s = "&aaaaaaaaaa—İstanbul &amp; &bbbbbbbbbbİ &mdash; ok";
+        assert_eq!(
+            decode_entities(s),
+            "&aaaaaaaaaa—İstanbul & &bbbbbbbbbbİ — ok"
+        );
     }
 }
