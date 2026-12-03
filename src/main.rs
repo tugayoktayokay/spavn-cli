@@ -4,7 +4,7 @@ use turn::*;
 use spavn::config::{load_user_config, tr_en};
 use spavn::hud;
 use spavn::hud::{
-    draw_bottom_dock, fetch_quick_quota_line, interactive_select_session,
+    draw_bottom_dock, interactive_select_session,
     interactive_select_slash_command, read_bottom_dock_input, render_welcome_header,
     reset_scroll_region, setup_scroll_region, PromptEvent,
 };
@@ -636,6 +636,7 @@ fn main() {
     let known_update = spavn::update::cached_notice();
     spavn::update::spawn_background_check();
     spavn::router::spawn_background_provider_discovery();
+    spavn::tools::mcp_subagent::spawn_background_mcp_discovery();
     render_welcome_header(
         &endpoint,
         ctx.access,
@@ -675,7 +676,7 @@ fn main() {
         }
     }
 
-    let mut quota_badge = fetch_quick_quota_line();
+    let mut quota_badge = hud::fetch_quick_quota_line_nonblocking();
     let mut cmd_history: Vec<String> = Vec::new();
     let mut active_role = AgentRoleKey::Auto;
     let mut prefill_input: Option<String> = None;
@@ -724,6 +725,9 @@ fn main() {
     }
 
     loop {
+        if let Some(fresh) = hud::take_updated_quota_line() {
+            quota_badge = fresh;
+        }
         let max_win = endpoint.context_window_tokens();
         let cur_view = compact_messages_for_model(&messages, endpoint.is_local(), max_win);
         hud::set_context_window_usage(hud::estimate_messages_tokens(&cur_view), max_win);

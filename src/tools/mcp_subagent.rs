@@ -288,7 +288,7 @@ pub(crate) fn is_mutating_mcp_tool(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DiscoveredMcpTool {
     pub qualified_name: String,
     /// Configured `mcpServers` key and the server's own tool name; `qualified_name` is a
@@ -435,32 +435,45 @@ fn fetch_raw_mcp_probe(srv: &crate::config::McpServerConfig) -> McpServerProbeRe
                 "capabilities": {},
                 "clientInfo": { "name": "spavn", "version": env!("CARGO_PKG_VERSION") }
             }
-        });
-        let instructions = crate::http::post_json(url, &init_body.to_string(), &headers, 2)
-            .ok()
-            .and_then(|(status, body)| {
-                if (200..=299).contains(&status) {
-                    extract_mcp_instructions_json(&body)
-                } else {
-                    None
-                }
-            });
+        })
+        .to_string();
         let req_body = json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/list",
             "params": {}
+        })
+        .to_string();
+        let (instructions, tools_raw) = std::thread::scope(|s| {
+            let init_handle = s.spawn(|| {
+                crate::http::post_json(url, &init_body, &headers, 2)
+                    .ok()
+                    .and_then(|(status, body)| {
+                        if (200..=299).contains(&status) {
+                            extract_mcp_instructions_json(&body)
+                        } else {
+                            None
+                        }
+                    })
+            });
+            let list_handle = s.spawn(|| {
+                crate::http::post_json(url, &req_body, &headers, 4)
+                    .ok()
+                    .and_then(|(status, body)| {
+                        if (200..=299).contains(&status) {
+                            Some(body)
+                        } else {
+                            None
+                        }
+                    })
+            });
+            (
+                init_handle.join().ok().flatten(),
+                list_handle.join().ok().flatten(),
+            )
         });
-        if let Ok((200..=299, body)) =
-            crate::http::post_json(url, &req_body.to_string(), &headers, 4)
-        {
-            return McpServerProbeResult {
-                tools_raw: Some(body),
-                instructions,
-            };
-        }
         return McpServerProbeResult {
-            tools_raw: None,
+            tools_raw,
             instructions,
         };
     }
@@ -575,80 +588,348 @@ fn fetch_raw_mcp_probe(srv: &crate::config::McpServerConfig) -> McpServerProbeRe
     received
 }
 
+const MCP_DISCOVERY_TTL_SECS: u64 = 6 * 3600;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct McpDiscoveryCache {
+    #[serde(default)]
+    config_fingerprint: String,
+    #[serde(default)]
+    updated_at_epoch: u64,
+    #[serde(default)]
     tools: Vec<DiscoveredMcpTool>,
+    #[serde(default)]
     instructions: Vec<(String, String)>,
 }
 
-fn discover_configured_mcp_cache() -> &'static McpDiscoveryCache {
-    static CACHE: std::sync::LazyLock<McpDiscoveryCache> = std::sync::LazyLock::new(|| {
-        let cfg = crate::config::load_user_config();
-        let mut servers: Vec<(String, crate::config::McpServerConfig)> = cfg
-            .mcp_servers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        servers.sort_by(|a, b| a.0.cmp(&b.0));
-        let per_server: Vec<(String, Vec<DiscoveredMcpTool>, Option<String>)> =
-            std::thread::scope(|s| {
-                let handles: Vec<_> = servers
-                    .iter()
-                    .map(|(name, srv)| {
-                        s.spawn(move || {
-                            let probe = fetch_raw_mcp_probe(srv);
-                            let tools = probe
-                                .tools_raw
-                                .map(|raw| parse_mcp_tool_list_json(name, srv.read_only, &raw))
-                                .unwrap_or_default();
-                            (name.clone(), tools, probe.instructions)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|h| h.join().ok())
-                    .collect()
-            });
-        let mut all_tools = Vec::new();
-        let mut all_instructions = Vec::new();
-        for (name, tools, instr) in per_server {
-            if let Some(text) = instr {
-                all_instructions.push((name, text));
-            }
-            if tools.len() > MCP_FIRST_CLASS_PER_SERVER
-                || all_tools.len() + tools.len() > MCP_FIRST_CLASS_TOTAL
-            {
-                continue;
-            }
-            all_tools.extend(tools);
-        }
-        McpDiscoveryCache {
-            tools: all_tools,
-            instructions: all_instructions,
-        }
-    });
-    &CACHE
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
-/// First-class MCP tools for the schema, discovered once per process.
-///
-/// Servers are probed in parallel (stdio 5s / HTTP 4s each), so startup pays the slowest server,
-/// not their sum. Oversized servers are skipped whole rather than truncated, so the model never
-/// sees half a toolset. Skipped in tests so they never spawn the user's configured servers.
-pub(crate) fn discover_configured_mcp_tools() -> &'static [DiscoveredMcpTool] {
-    if cfg!(test) {
-        return &[];
+fn mcp_discovery_cache_path() -> std::path::PathBuf {
+    crate::config::spavn_dir().join("mcp_discovery_cache.json")
+}
+
+pub(crate) fn mcp_servers_fingerprint(
+    servers: &[(String, crate::config::McpServerConfig)],
+) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    };
+    for (name, srv) in servers {
+        feed(name.as_bytes());
+        feed(srv.command.as_deref().unwrap_or("").as_bytes());
+        for arg in &srv.args {
+            feed(arg.as_bytes());
+        }
+        feed(srv.url.as_deref().unwrap_or("").as_bytes());
+        feed(if srv.read_only { b"ro:1" } else { b"ro:0" });
+        let mut env_pairs: Vec<_> = srv.env.iter().collect();
+        env_pairs.sort_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in env_pairs {
+            feed(k.as_bytes());
+            feed(v.as_bytes());
+        }
+        let mut header_pairs: Vec<_> = srv.headers.iter().collect();
+        header_pairs.sort_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in header_pairs {
+            feed(k.as_bytes());
+            feed(v.as_bytes());
+        }
     }
-    &discover_configured_mcp_cache().tools
+    format!("{:016x}", hash)
+}
+
+fn configured_mcp_servers_sorted() -> Vec<(String, crate::config::McpServerConfig)> {
+    let cfg = crate::config::load_user_config();
+    let mut servers: Vec<(String, crate::config::McpServerConfig)> = cfg
+        .mcp_servers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    servers.sort_by(|a, b| a.0.cmp(&b.0));
+    servers
+}
+
+fn read_mcp_disk_cache(
+    path: &std::path::Path,
+    expected_fp: &str,
+    now_secs: u64,
+) -> Option<(McpDiscoveryCache, bool)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let cache: McpDiscoveryCache = serde_json::from_str(&raw).ok()?;
+    if cache.config_fingerprint != expected_fp {
+        return None;
+    }
+    let is_fresh = now_secs.saturating_sub(cache.updated_at_epoch) < MCP_DISCOVERY_TTL_SECS;
+    Some((cache, is_fresh))
+}
+
+fn write_mcp_disk_cache(path: &std::path::Path, cache: &McpDiscoveryCache) {
+    if let Ok(json) = serde_json::to_string_pretty(cache) {
+        let _ = crate::config::write_atomic(path, &json);
+    }
+}
+
+fn probe_all_mcp_servers(
+    servers: &[(String, crate::config::McpServerConfig)],
+    fp: String,
+) -> McpDiscoveryCache {
+    if servers.is_empty() {
+        return McpDiscoveryCache {
+            config_fingerprint: fp,
+            updated_at_epoch: unix_now_secs(),
+            tools: Vec::new(),
+            instructions: Vec::new(),
+        };
+    }
+    let per_server: Vec<(String, Vec<DiscoveredMcpTool>, Option<String>)> =
+        std::thread::scope(|s| {
+            let handles: Vec<_> = servers
+                .iter()
+                .map(|(name, srv)| {
+                    s.spawn(move || {
+                        let probe = fetch_raw_mcp_probe(srv);
+                        let tools = probe
+                            .tools_raw
+                            .map(|raw| parse_mcp_tool_list_json(name, srv.read_only, &raw))
+                            .unwrap_or_default();
+                        (name.clone(), tools, probe.instructions)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+    let mut all_tools = Vec::new();
+    let mut all_instructions = Vec::new();
+    for (name, tools, instr) in per_server {
+        if let Some(text) = instr {
+            all_instructions.push((name, text));
+        }
+        if tools.len() > MCP_FIRST_CLASS_PER_SERVER
+            || all_tools.len() + tools.len() > MCP_FIRST_CLASS_TOTAL
+        {
+            continue;
+        }
+        all_tools.extend(tools);
+    }
+    McpDiscoveryCache {
+        config_fingerprint: fp,
+        updated_at_epoch: unix_now_secs(),
+        tools: all_tools,
+        instructions: all_instructions,
+    }
+}
+
+struct McpRuntimeState {
+    cache: Option<std::sync::Arc<McpDiscoveryCache>>,
+    in_flight: bool,
+}
+
+fn mcp_runtime() -> &'static (std::sync::Mutex<McpRuntimeState>, std::sync::Condvar) {
+    static STATE: std::sync::OnceLock<(std::sync::Mutex<McpRuntimeState>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        (
+            std::sync::Mutex::new(McpRuntimeState {
+                cache: None,
+                in_flight: false,
+            }),
+            std::sync::Condvar::new(),
+        )
+    })
+}
+
+fn spawn_background_mcp_refresh(force: bool) {
+    if cfg!(test) {
+        return;
+    }
+    let (lock, cvar) = mcp_runtime();
+    {
+        let mut st = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if st.in_flight || (!force && st.cache.is_some()) {
+            return;
+        }
+        st.in_flight = true;
+    }
+    let _ = std::thread::Builder::new()
+        .name("spavn-mcp-discover".to_string())
+        .spawn(move || {
+            let servers = configured_mcp_servers_sorted();
+            let fp = mcp_servers_fingerprint(&servers);
+            let probed = probe_all_mcp_servers(&servers, fp);
+            // Avoid poisoning the disk cache when every configured server failed transiently.
+            if servers.is_empty() || !probed.tools.is_empty() || !probed.instructions.is_empty() {
+                write_mcp_disk_cache(&mcp_discovery_cache_path(), &probed);
+            }
+            let has_instructions = !probed.instructions.is_empty();
+            let arc = std::sync::Arc::new(probed);
+            {
+                let mut st = match lock.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                st.cache = Some(arc);
+                st.in_flight = false;
+                cvar.notify_all();
+            }
+            if has_instructions {
+                crate::memory::invalidate_system_prompt_cache();
+            }
+        });
+}
+
+fn load_or_hydrate_mcp_cache(blocking: bool) -> Option<std::sync::Arc<McpDiscoveryCache>> {
+    if cfg!(test) {
+        return None;
+    }
+    let (lock, cvar) = mcp_runtime();
+    {
+        let st = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(hit) = st.cache.as_ref() {
+            return Some(std::sync::Arc::clone(hit));
+        }
+    }
+
+    let servers = configured_mcp_servers_sorted();
+    let fp = mcp_servers_fingerprint(&servers);
+    if servers.is_empty() {
+        let empty = std::sync::Arc::new(McpDiscoveryCache {
+            config_fingerprint: fp,
+            updated_at_epoch: unix_now_secs(),
+            tools: Vec::new(),
+            instructions: Vec::new(),
+        });
+        let mut st = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        st.cache = Some(std::sync::Arc::clone(&empty));
+        return Some(empty);
+    }
+
+    // Fast path (<1ms): hydrate from disk cache if config fingerprint matches.
+    if let Some((disk_cache, is_fresh)) =
+        read_mcp_disk_cache(&mcp_discovery_cache_path(), &fp, unix_now_secs())
+    {
+        let arc = std::sync::Arc::new(disk_cache);
+        {
+            let mut st = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if st.cache.is_none() {
+                st.cache = Some(std::sync::Arc::clone(&arc));
+            }
+        }
+        if !is_fresh {
+            spawn_background_mcp_refresh(true);
+        }
+        return Some(arc);
+    }
+
+    if !blocking {
+        spawn_background_mcp_refresh(false);
+        return None;
+    }
+
+    // Blocking path (first turn on cold cache): join in-flight probe or run once.
+    let mut st = match lock.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    while st.in_flight && st.cache.is_none() {
+        st = match cvar.wait(st) {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+    }
+    if let Some(hit) = st.cache.as_ref() {
+        return Some(std::sync::Arc::clone(hit));
+    }
+    st.in_flight = true;
+    drop(st);
+
+    let probed = probe_all_mcp_servers(&servers, fp);
+    if !probed.tools.is_empty() || !probed.instructions.is_empty() {
+        write_mcp_disk_cache(&mcp_discovery_cache_path(), &probed);
+    }
+    let arc = std::sync::Arc::new(probed);
+    let mut st = match lock.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    st.cache = Some(std::sync::Arc::clone(&arc));
+    st.in_flight = false;
+    cvar.notify_all();
+    Some(arc)
+}
+
+/// Non-blocking startup warmup: hydrates from disk cache if fresh, otherwise refreshes
+/// configured MCP servers on a background thread so TUI startup never blocks.
+pub fn spawn_background_mcp_discovery() {
+    if cfg!(test) {
+        return;
+    }
+    if load_or_hydrate_mcp_cache(false).is_none() {
+        spawn_background_mcp_refresh(false);
+    }
+}
+
+/// Clears in-memory and on-disk MCP discovery caches so `/reload` re-probes servers.
+pub fn invalidate_mcp_discovery_cache() {
+    let (lock, _) = mcp_runtime();
+    if let Ok(mut st) = lock.lock() {
+        st.cache = None;
+    }
+    let _ = std::fs::remove_file(mcp_discovery_cache_path());
+    crate::tools::schema::invalidate_tool_schema_cache();
+}
+
+/// Non-blocking read of MCP instructions for startup system-prompt construction.
+/// Returns disk/memory cached instructions in <1ms, or empty while background warmup runs.
+pub(crate) fn try_cached_mcp_instructions() -> Vec<(String, String)> {
+    load_or_hydrate_mcp_cache(false)
+        .map(|c| c.instructions.clone())
+        .unwrap_or_default()
+}
+
+/// First-class MCP tools for the schema, hydrated from disk cache (<1ms) or probed once.
+///
+/// Servers are probed in parallel (stdio 5s / HTTP 4s each), so cold discovery pays the slowest
+/// server, not their sum. Oversized servers are skipped whole rather than truncated, so the model
+/// never sees half a toolset. Skipped in tests so they never spawn the user's configured servers.
+pub(crate) fn discover_configured_mcp_tools() -> Vec<DiscoveredMcpTool> {
+    load_or_hydrate_mcp_cache(true)
+        .map(|c| c.tools.clone())
+        .unwrap_or_default()
 }
 
 /// Server-level `instructions` returned by configured MCP servers during `initialize`.
+/// Waits for an in-flight background probe if cold cache is still warming up.
 /// Empty in tests so unit tests never spawn configured servers.
-pub(crate) fn discover_configured_mcp_instructions() -> &'static [(String, String)] {
-    if cfg!(test) {
-        return &[];
-    }
-    &discover_configured_mcp_cache().instructions
+pub(crate) fn discover_configured_mcp_instructions() -> Vec<(String, String)> {
+    load_or_hydrate_mcp_cache(true)
+        .map(|c| c.instructions.clone())
+        .unwrap_or_default()
 }
 
 /// Runs a first-class `mcp__<server>__<tool>` call through the same phase/approval gates as
@@ -659,7 +940,7 @@ pub(crate) fn exec_mcp_direct(
     mcp_args: &Value,
 ) -> String {
     let Some(tool) = discover_configured_mcp_tools()
-        .iter()
+        .into_iter()
         .find(|t| t.qualified_name == qualified_name)
     else {
         return format!(
@@ -802,5 +1083,81 @@ mod tests {
         );
         let extracted = extract_mcp_instructions_json(&long_json).expect("capped string");
         assert_eq!(extracted.chars().count(), 1200);
+    }
+
+    #[test]
+    fn mcp_disk_cache_respects_fingerprint_and_ttl() {
+        use super::{
+            mcp_servers_fingerprint, read_mcp_disk_cache, write_mcp_disk_cache,
+            DiscoveredMcpTool, McpDiscoveryCache, MCP_DISCOVERY_TTL_SECS,
+        };
+        use crate::config::McpServerConfig;
+        use std::collections::HashMap;
+
+        let srv_a = McpServerConfig {
+            command: Some("python3".to_string()),
+            args: vec!["server.py".to_string()],
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            url: None,
+            read_only: false,
+        };
+        let srv_b = McpServerConfig {
+            command: Some("node".to_string()),
+            args: vec!["server.js".to_string()],
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            url: None,
+            read_only: false,
+        };
+
+        let fp_a1 = mcp_servers_fingerprint(&[("demo".to_string(), srv_a.clone())]);
+        let fp_a2 = mcp_servers_fingerprint(&[("demo".to_string(), srv_a)]);
+        let fp_b = mcp_servers_fingerprint(&[("demo".to_string(), srv_b)]);
+        assert_eq!(fp_a1, fp_a2);
+        assert_ne!(fp_a1, fp_b);
+
+        let dir = std::env::temp_dir().join(format!(
+            "spavn-mcp-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cache_path = dir.join("mcp_discovery_cache.json");
+
+        let sample = McpDiscoveryCache {
+            config_fingerprint: fp_a1.clone(),
+            updated_at_epoch: 1_000_000,
+            tools: vec![DiscoveredMcpTool {
+                qualified_name: "mcp__demo__ping".to_string(),
+                server: "demo".to_string(),
+                remote_name: "ping".to_string(),
+                description: "[MCP demo] ping".to_string(),
+                input_schema: serde_json::json!({"type": "object"}),
+                mutating: false,
+            }],
+            instructions: vec![("demo".to_string(), "Use ping first.".to_string())],
+        };
+        write_mcp_disk_cache(&cache_path, &sample);
+
+        // Fresh hit with matching fingerprint
+        let (loaded, fresh) =
+            read_mcp_disk_cache(&cache_path, &fp_a1, 1_000_060).expect("cache hit");
+        assert!(fresh);
+        assert_eq!(loaded.tools.len(), 1);
+        assert_eq!(loaded.instructions.len(), 1);
+
+        // Stale hit past TTL
+        let (_, stale_fresh) = read_mcp_disk_cache(
+            &cache_path,
+            &fp_a1,
+            1_000_000 + MCP_DISCOVERY_TTL_SECS + 10,
+        )
+        .expect("stale cache still readable for SWR");
+        assert!(!stale_fresh);
+
+        // Config fingerprint mismatch invalidates cache
+        assert!(read_mcp_disk_cache(&cache_path, &fp_b, 1_000_060).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

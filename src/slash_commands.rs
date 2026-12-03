@@ -254,6 +254,8 @@ fn cmd_reload(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
     let session_file = &mut *c.session_file;
     let messages = &mut *c.messages;
     if input == "/reload" || input == "/r" || input == "/reload bin" || input == "/rb" {
+        crate::tools::mcp_subagent::invalidate_mcp_discovery_cache();
+        crate::memory::invalidate_system_prompt_cache();
         if !messages.is_empty() {
             messages.retain(|m| {
                 !(m.role == "assistant"

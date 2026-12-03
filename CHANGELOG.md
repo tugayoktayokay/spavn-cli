@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.34 (2026-12-03) — Instant TUI Startup, Disk-Cached MCP Discovery & Non-Blocking Quota
+
+### Startup Performance & MCP Discovery (`src/tools/mcp_subagent.rs`, `src/memory.rs`, `src/turn.rs`, `src/main.rs`)
+- **Fix, synchronous startup stall (~1.9s → ~59ms)**: Moved MCP `initialize` + `tools/list` probing off the interactive startup path into a background warmup (`spawn_background_mcp_discovery()`) backed by a config-fingerprinted 6-hour TTL disk cache (`~/.spavn/mcp_discovery_cache.json`, stale-while-revalidate).
+- **Perf, parallel HTTP MCP probe & in-flight deduplication (`src/tools/mcp_subagent.rs`)**: Replaced the one-shot `LazyLock` with a refreshable `Mutex + Condvar` cache, parallelized HTTP `initialize` and `tools/list` probes via `std::thread::scope`, avoided caching all-failed probes, and wired `/reload` to invalidate MCP, tool-schema, and system-prompt caches.
+- **Fix, KV-cache-safe turn-start prompt sync (`src/memory.rs`, `src/turn.rs`)**: Startup `cached_system_prompt()` uses non-blocking cached MCP instructions; `run_agent_turn()` finalizes `messages[0]` via `cached_system_prompt_ready()` before the first API request so prompt prefixes remain byte-identical across turns.
+
+### Non-Blocking Quota Hook (`src/hud/cards.rs`, `src/main.rs`)
+- **Fix, unbounded `quota-quick.mjs` hang & 100ms startup block**: Added a 2-second hard timeout to `fetch_quick_quota_line()` and switched startup to `fetch_quick_quota_line_nonblocking()` (reads `~/.spavn/quota_quick_cache.txt` immediately and refreshes in the background).
+
 ## v0.2.33 (2026-12-03) — Terminal HUD Overhaul & Standard MCP Instructions
 
 ### Terminal UI, HUD & Markdown Fixes (`src/turn.rs`, `src/state.rs`, `src/ansi.rs`, `src/markdown.rs`, `src/hud/`)

@@ -63,6 +63,12 @@ pub enum PromptEvent {
     Exit,
 }
 
+static BG_QUOTA_LINE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn quota_quick_cache_path() -> std::path::PathBuf {
+    crate::config::spavn_dir().join("quota_quick_cache.txt")
+}
+
 pub fn fetch_quick_quota_line() -> String {
     let cfg = load_user_config();
     if let Some(ref script_raw) = cfg.quota_quick_script {
@@ -73,18 +79,83 @@ pub fn fetch_quick_quota_line() -> String {
             } else {
                 "node"
             };
-            if let Ok(out) = Command::new(node_bin)
+            if let Ok(mut child) = Command::new(node_bin)
                 .arg(script_path.to_string_lossy().to_string())
-                .output()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
             {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return s;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            if let Ok(out) = child.wait_with_output() {
+                                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                if !s.is_empty() {
+                                    let _ = crate::config::write_atomic(
+                                        &quota_quick_cache_path(),
+                                        &s,
+                                    );
+                                    return s;
+                                }
+                            }
+                            break;
+                        }
+                        Ok(None) => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                        }
+                        Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
     tr_en("BYOK & Yerel Hazır (/byok)", "BYOK & Local Ready (/byok)").to_string()
+}
+
+/// Non-blocking startup quota reader: returns the last cached quota line in <1ms
+/// and refreshes `quota_quick_script` on a background thread (with a 2s hard timeout).
+pub fn fetch_quick_quota_line_nonblocking() -> String {
+    let cfg = load_user_config();
+    let has_script = cfg
+        .quota_quick_script
+        .as_deref()
+        .map(|s| expand_user_path(s).exists())
+        .unwrap_or(false);
+    if !has_script {
+        return tr_en("BYOK & Yerel Hazır (/byok)", "BYOK & Local Ready (/byok)").to_string();
+    }
+    let cached = std::fs::read_to_string(quota_quick_cache_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            tr_en("BYOK & Yerel Hazır (/byok)", "BYOK & Local Ready (/byok)").to_string()
+        });
+    let _ = std::thread::Builder::new()
+        .name("spavn-quota-quick".to_string())
+        .spawn(|| {
+            let fresh = fetch_quick_quota_line();
+            if let Ok(mut slot) = BG_QUOTA_LINE.lock() {
+                *slot = Some(fresh);
+            }
+        });
+    cached
+}
+
+/// Takes a freshly computed background quota line if ready.
+pub fn take_updated_quota_line() -> Option<String> {
+    BG_QUOTA_LINE.lock().ok().and_then(|mut s| s.take())
 }
 
 pub fn render_welcome_header(

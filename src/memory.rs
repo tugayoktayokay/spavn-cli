@@ -273,6 +273,32 @@ pub fn cached_system_prompt(cwd: &str, compact: bool) -> String {
     cached_system_prompt_for_lang(cwd, compact, crate::config::is_en())
 }
 
+/// Ensures MCP discovery has completed (joining any in-flight startup warmup) and returns
+/// the finalized system prompt with full MCP server instructions before the first model turn.
+pub fn cached_system_prompt_ready(cwd: &str, compact: bool) -> String {
+    let en = crate::config::is_en();
+    let mcp_instructions = crate::tools::mcp_subagent::discover_configured_mcp_instructions();
+    let mut slot = match SYSTEM_PROMPT_CACHE.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let today = crate::spavn_engine::today_ymd();
+    if let Some((cached_cwd, cached_compact, cached_en, cached_today, text)) = slot.as_ref() {
+        let missing_mcp = !mcp_instructions.is_empty() && !text.contains("# MCP Server Instructions");
+        if !missing_mcp
+            && cached_cwd == cwd
+            && *cached_compact == compact
+            && *cached_en == en
+            && cached_today == &today
+        {
+            return text.clone();
+        }
+    }
+    let built = build_prompt_with_mcp(cwd, compact, en, &mcp_instructions);
+    *slot = Some((cwd.to_string(), compact, en, today, built.clone()));
+    built
+}
+
 pub(crate) fn cached_system_prompt_for_lang(cwd: &str, compact: bool, en: bool) -> String {
     let mut slot = match SYSTEM_PROMPT_CACHE.lock() {
         Ok(g) => g,
@@ -307,7 +333,18 @@ pub fn build_system_prompt(cwd: &str, compact: bool) -> String {
 }
 
 /// Builds the prompt for an explicit language, so the bytes are a pure function of the inputs.
+/// Uses non-blocking cached MCP instructions so TUI startup never stalls on cold MCP discovery.
 fn build_prompt(cwd: &str, compact: bool, en: bool) -> String {
+    let mcp_instructions = crate::tools::mcp_subagent::try_cached_mcp_instructions();
+    build_prompt_with_mcp(cwd, compact, en, &mcp_instructions)
+}
+
+fn build_prompt_with_mcp(
+    cwd: &str,
+    compact: bool,
+    en: bool,
+    mcp_instructions: &[(String, String)],
+) -> String {
     let repo_map = build_workspace_repo_map(cwd, compact);
     let profile_budget = if compact {
         PROFILE_BUDGET_COMPACT
@@ -332,7 +369,6 @@ fn build_prompt(cwd: &str, compact: bool, en: bool) -> String {
     } else {
         FULL_CONSTITUTION
     };
-    let mcp_instructions = crate::tools::mcp_subagent::discover_configured_mcp_instructions();
     let mcp_instructions_block = if mcp_instructions.is_empty() {
         String::new()
     } else {

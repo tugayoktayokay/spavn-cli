@@ -400,12 +400,20 @@ pub fn tool_definitions() -> Value {
     val
 }
 
+static TOOL_DEFS_CACHE: std::sync::Mutex<[Option<Value>; 2]> =
+    std::sync::Mutex::new([None, None]);
+
+pub(crate) fn invalidate_tool_schema_cache() {
+    if let Ok(mut slot) = TOOL_DEFS_CACHE.lock() {
+        *slot = [None, None];
+    }
+}
+
 pub fn tool_definitions_for_phase(phase: crate::spavn_engine::AgentPhase) -> Value {
     // The schema shape only changes with the phase, so build it once per phase instead of
     // re-serializing 6.7 KB of JSON on every model request.
-    static CACHE: std::sync::Mutex<[Option<Value>; 2]> = std::sync::Mutex::new([None, None]);
     let idx = usize::from(phase == crate::spavn_engine::AgentPhase::Plan);
-    if let Ok(mut slot) = CACHE.lock() {
+    if let Ok(mut slot) = TOOL_DEFS_CACHE.lock() {
         if let Some(hit) = slot[idx].as_ref() {
             return hit.clone();
         }

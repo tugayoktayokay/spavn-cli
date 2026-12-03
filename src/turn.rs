@@ -647,6 +647,19 @@ pub(crate) fn run_agent_turn(
         &ctx.default_host,
         quota_badge.unwrap_or("aktif"),
     );
+    // Finalize the system prompt with MCP server instructions before the first turn goes out
+    // (0ms when hydrated from disk cache or background warmup already completed).
+    if messages.len() <= 2 {
+        if let Some(first) = messages.first_mut().filter(|m| m.role == "system") {
+            let ready = spavn::memory::cached_system_prompt_ready(
+                &ctx.policy.cwd.to_string_lossy(),
+                endpoint.wants_compact_prompt(),
+            );
+            if first.content.as_deref() != Some(ready.as_str()) {
+                *first = ChatMessage::system(ready);
+            }
+        }
+    }
     let turn_prompt = messages
         .iter()
         .rev()
