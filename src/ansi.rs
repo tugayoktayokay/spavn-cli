@@ -16,8 +16,22 @@ pub const RESET: &str = "\x1b[0m";
 /// Terminal cell width of a single char: 0 for combining/zero-width, 2 for CJK/emoji, else 1.
 pub fn char_display_width(ch: char) -> usize {
     let u = ch as u32;
-    if u == 0xFE0F || u == 0x200D || u < 32 {
+    if u == 0xFE0F
+        || u == 0x200D
+        || u < 32
+        || (0x0300..=0x036F).contains(&u)
+        || (0x1AB0..=0x1AFF).contains(&u)
+        || (0x20D0..=0x20FF).contains(&u)
+        || (0xFE20..=0xFE2F).contains(&u)
+    {
         return 0;
+    }
+    // Common single-cell UI dingbats inside 0x2600..=0x27BF (rendered 1-col in terminals).
+    if matches!(
+        u,
+        0x2713..=0x2718 | 0x276E | 0x276F
+    ) {
+        return 1;
     }
     if (0x1F300..=0x1FAFF).contains(&u)
         || (0x2600..=0x27BF).contains(&u)
@@ -161,6 +175,7 @@ pub fn truncate_ansi_to_width(s: &str, max_cols: usize) -> (String, usize) {
             }
             continue;
         }
+        let ch = if ch == '\n' || ch == '\r' { ' ' } else { ch };
         let w = char_display_width(ch);
         if used + w > max_cols {
             break;
@@ -322,7 +337,7 @@ pub fn wrap_input_lines_with_cursor(
             cur_w = 0;
             continue;
         }
-        let w = char_display_width(ch).max(1);
+        let w = char_display_width(ch);
         if cur_w + w > cap && !cur_line.is_empty() {
             if in_sel {
                 cur_line.push_str("\x1b[27m");

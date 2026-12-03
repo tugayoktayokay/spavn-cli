@@ -12,11 +12,14 @@
 use crate::hud;
 use crate::router::{ChatMessage, ModelEndpoint};
 use crate::session::safe_utf8_prefix;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// One attempt per process: the first prompt titles the session, everything after is sticky.
 static TITLING: AtomicBool = AtomicBool::new(false);
+/// Generation counter bumped on session switch so an in-flight title request from an older
+/// session cannot overwrite the new session's title.
+static TITLE_GEN: AtomicU64 = AtomicU64::new(0);
 static SESSION_TITLE: Mutex<Option<String>> = Mutex::new(None);
 
 /// Longest title accepted from the model ([`hud`] clamps harder).
@@ -31,7 +34,8 @@ pub fn session_title() -> Option<String> {
 
 /// Clears the sticky title when switching to a different session (`/new`, `/resume`).
 pub fn reset_session_title() {
-    TITLING.store(false, Ordering::Relaxed);
+    TITLE_GEN.fetch_add(1, Ordering::SeqCst);
+    TITLING.store(false, Ordering::SeqCst);
     if let Ok(mut slot) = SESSION_TITLE.lock() {
         *slot = None;
     }
@@ -102,6 +106,7 @@ pub fn spawn_auto_title(endpoint: &ModelEndpoint, request: &str) {
     {
         return;
     }
+    let gen = TITLE_GEN.load(Ordering::SeqCst);
     let endpoint = endpoint.clone();
     let request = safe_utf8_prefix(request, REQUEST_BUDGET_BYTES).to_string();
     std::thread::spawn(move || {
@@ -133,6 +138,9 @@ pub fn spawn_auto_title(endpoint: &ModelEndpoint, request: &str) {
         let Some(clean) = clean_model_title(&title) else {
             return;
         };
+        if TITLE_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
         if let Ok(mut slot) = SESSION_TITLE.lock() {
             *slot = Some(clean.clone());
         }

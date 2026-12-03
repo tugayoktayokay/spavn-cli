@@ -547,8 +547,8 @@ fn cmd_skills(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
                 append_message(session_file, &skill_msg);
                 messages.push(skill_msg);
                 println!(
-                    "\n{}🧩 Skill loaded into active session: @{}{} ({})",
-                    GREEN, BOLD, entry.name, entry.summary
+                    "\n{}🧩 Skill loaded into active session: @{}{}{} ({})",
+                    GREEN, BOLD, entry.name, RESET, entry.summary
                 );
             }
         } else {
@@ -1544,7 +1544,10 @@ fn cmd_resume(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
                         *endpoint = resolve_endpoint(&key);
                     }
                 }
+                crate::clear_live_tasks();
+                crate::clear_queued_messages();
                 crate::session_title::reset_session_title();
+                hud::clear_window_topic();
                 let topic = messages
                     .iter()
                     .rev()
@@ -1572,7 +1575,7 @@ fn cmd_new(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
         crate::clear_live_tasks();
         crate::clear_queued_messages();
         crate::session_title::reset_session_title();
-        hud::set_window_topic("");
+        hud::clear_window_topic();
         *session_file = new_session_path();
         *session_name = session_file
             .file_name()
@@ -1946,6 +1949,10 @@ fn cmd_clear(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
     let session_name = &mut *c.session_name;
     let messages = &mut *c.messages;
     if input == "/clear" {
+        crate::clear_live_tasks();
+        crate::clear_queued_messages();
+        crate::session_title::reset_session_title();
+        hud::clear_window_topic();
         crate::memory::invalidate_system_prompt_cache();
         let sys = ChatMessage::system(cached_system_prompt(cwd, endpoint.wants_compact_prompt()));
         *messages = vec![sys];

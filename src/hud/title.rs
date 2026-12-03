@@ -64,6 +64,14 @@ pub fn set_window_topic(topic: &str) {
     refresh();
 }
 
+/// Explicitly clears the session topic on `/new`, `/clear`, or empty `/resume`.
+pub fn clear_window_topic() {
+    if let Ok(mut slot) = TOPIC.lock() {
+        *slot = None;
+    }
+    refresh();
+}
+
 pub fn set_title_state(state: TitleState) {
     STATE.store(
         match state {

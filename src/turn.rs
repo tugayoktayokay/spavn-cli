@@ -1056,7 +1056,13 @@ pub(crate) fn run_agent_turn(
 
         let mut assistant_msg = result.message;
         if let Some(ref c_text) = assistant_msg.content {
-            sync_live_tasks_from_text(c_text);
+            let has_tool_calls = assistant_msg
+                .tool_calls
+                .as_ref()
+                .is_some_and(|tc| !tc.is_empty());
+            if has_tool_calls || !spavn::state::list_live_tasks().is_empty() {
+                sync_live_tasks_from_text(c_text);
+            }
         }
         append_message(session_file, &assistant_msg);
         messages.push(assistant_msg.clone());

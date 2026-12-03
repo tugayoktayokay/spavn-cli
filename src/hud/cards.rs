@@ -165,18 +165,22 @@ pub fn render_welcome_header(
     let supports_osc1337 =
         term_prog == "iTerm.app" || term_prog == "WezTerm" || lc_term == "iTerm2";
 
+    let (_, cols) = term_size();
     println!();
     if supports_osc1337 {
         const LOGO_PNG_B64: &str = include_str!("logo_b64.txt");
+        let info_w = cols.saturating_sub(11).max(20);
+        let (r1, _) = truncate_ansi_to_width(&row1_info, info_w);
+        let (r2, _) = truncate_ansi_to_width(&row2_info, info_w);
+        let (r3, _) = truncate_ansi_to_width(&row3_info, info_w);
         print!(
             "  \x1b]1337;File=inline=1;size=3660;width=6;height=3;preserveAspectRatio=1:{}\x07\x1b[2A\x1b[10G{}\r\n\x1b[10G{}\r\n\x1b[10G{}\r\n",
             LOGO_PNG_B64.trim(),
-            row1_info,
-            row2_info,
-            row3_info
+            r1,
+            r2,
+            r3
         );
     } else {
-        let (_, cols) = term_size();
         let max_w = cols.saturating_sub(1).max(20);
         for raw_line in [
             format!("  {}   {}", logo_r1, row1_info),
@@ -262,13 +266,23 @@ pub fn redraw_full_viewport(
 /// unconditionally. The wording carries the exact command for the channel this binary was
 /// installed from, so the user never has to look it up.
 pub fn render_update_notice(info: &crate::update::UpdateInfo) {
-    let width = info.url.chars().count().max(info.command.chars().count()) + 12;
-    let rule = "─".repeat(width.min(72));
+    let (_, cols) = term_size();
+    let max_w = cols.saturating_sub(2).max(30);
     let title = tr_en("YENİ SÜRÜM VAR", "NEW VERSION AVAILABLE");
-    println!("\n{}╭─ ⬆️  {} {}{}", YELLOW, title, rule, RESET);
+    let top_rule_w = max_w.saturating_sub(visible_width(title) + 8).min(52);
+    let bot_rule_w = (info.url.chars().count().max(info.command.chars().count()) + 12)
+        .min(max_w.saturating_sub(2))
+        .min(72);
     println!(
-        "{}│{}  {}v{} → {}{}v{}{}",
-        YELLOW, RESET, DIM, info.current, BOLD, RESET, info.latest, RESET
+        "\n{}╭─ ⬆️  {} {}{}",
+        YELLOW,
+        title,
+        "─".repeat(top_rule_w),
+        RESET
+    );
+    println!(
+        "{}│{}  {}v{} → {}{}{}v{}{}",
+        YELLOW, RESET, DIM, info.current, RESET, BOLD, GREEN, info.latest, RESET
     );
     println!(
         "{}│{}  {}: {}{}{}",
@@ -282,7 +296,7 @@ pub fn render_update_notice(info: &crate::update::UpdateInfo) {
     if !info.url.is_empty() {
         println!("{}│{}  {}{}{}", YELLOW, RESET, DIM, info.url, RESET);
     }
-    println!("{}╰{}{}", YELLOW, rule, RESET);
+    println!("{}╰{}{}", YELLOW, "─".repeat(bot_rule_w), RESET);
 }
 
 pub(crate) fn bar_for_pct(pct: f64) -> String {
@@ -425,7 +439,7 @@ pub fn render_fleet_radar() {
         let status = if ok {
             format!("{}🟢 ONLINE ({:>3}ms){}", GREEN, ms, RESET)
         } else {
-            format!("{}🔴 OFFLINE{}", RED, RESET)
+            format!("{}🔴 OFFLINE        {}", RED, RESET)
         };
         println!(
             "{}│{} {:<17} │ {} │ {}{}{}",
@@ -452,8 +466,8 @@ pub fn render_inline_image_preview(img: &crate::router::DraggedImage) {
     let kb = (img.size_bytes as f64 / 1024.0).max(0.1);
     let label = tr_en("Görsel Eklendi: ", "Image added: ");
     println!(
-        "{}│{} {}🖼️  [{}{}{} {}({:.1} KB)]{}",
-        CYAN, RESET, GREEN, BOLD, label, img.filename, RESET, kb, RESET
+        "{}│{} {}🖼️  [{}{}{} {}({:.1} KB){}{}]{}",
+        CYAN, RESET, GREEN, BOLD, label, img.filename, DIM, kb, RESET, GREEN, RESET
     );
     let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default();

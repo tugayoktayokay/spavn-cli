@@ -7,11 +7,8 @@ const RESET: &str = "\x1b[0m";
 
 fn parse_table_row_cells(line: &str) -> Vec<String> {
     let trimmed = line.trim();
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
     let mut cells = Vec::new();
     let mut cur = String::new();
     let mut in_code = false;
@@ -173,7 +170,7 @@ fn parse_cell_styled_chars(raw: &str, is_header: bool) -> Vec<(char, &'static st
 fn styled_visual_width(styled: &[(char, &'static str)]) -> usize {
     styled
         .iter()
-        .map(|(ch, _)| char_display_width(*ch).max(1))
+        .map(|(ch, _)| char_display_width(*ch))
         .sum()
 }
 
@@ -185,7 +182,7 @@ fn styled_max_word_width(styled: &[(char, &'static str)]) -> usize {
             max_w = max_w.max(cur_w);
             cur_w = 0;
         } else {
-            cur_w += char_display_width(ch).max(1);
+            cur_w += char_display_width(ch);
         }
     }
     max_w.max(cur_w)
@@ -196,7 +193,7 @@ fn render_styled_slice_padded(slice: &[(char, &'static str)], target_width: usiz
     let mut cur_style = "";
     let mut used_w = 0usize;
     for &(ch, style) in slice {
-        let w = char_display_width(ch).max(1);
+        let w = char_display_width(ch);
         if used_w + w > target_width {
             break;
         }
@@ -239,7 +236,7 @@ fn wrap_styled_cell(styled: &[(char, &'static str)], col_width: usize) -> Vec<St
         let word_start = idx;
         let mut word_w = 0usize;
         while idx < styled.len() && !styled[idx].0.is_whitespace() {
-            word_w += char_display_width(styled[idx].0).max(1);
+            word_w += char_display_width(styled[idx].0);
             idx += 1;
         }
         let word = &styled[word_start..idx];
@@ -253,7 +250,7 @@ fn wrap_styled_cell(styled: &[(char, &'static str)], col_width: usize) -> Vec<St
         }
 
         for &(ch, st) in word {
-            let cw = char_display_width(ch).max(1);
+            let cw = char_display_width(ch);
             if cur_w + cw > width && !cur_line.is_empty() {
                 lines.push(std::mem::take(&mut cur_line));
                 cur_w = 0;
@@ -1022,22 +1019,24 @@ impl MarkdownStreamRenderer {
             return;
         }
 
-        if ch == '*' {
-            self.star_count += 1;
-            if self.star_count == 2 {
-                self.flush_stars(false);
+        if !self.in_inline_code {
+            if ch == '*' {
+                self.star_count += 1;
+                if self.star_count == 2 {
+                    self.flush_stars(false);
+                }
+                self.last_word = false;
+                return;
             }
-            self.last_word = false;
-            return;
-        }
 
-        if self.star_count == 1 && ch == ' ' {
-            self.star_count = 0;
-            self.out_buf.push_str("* ");
-            self.last_word = false;
-            return;
+            if self.star_count == 1 && ch == ' ' {
+                self.star_count = 0;
+                self.out_buf.push_str("* ");
+                self.last_word = false;
+                return;
+            }
+            self.flush_stars(false);
         }
-        self.flush_stars(false);
 
         if ch == '_' && !self.in_inline_code {
             if self.pending_underscore {

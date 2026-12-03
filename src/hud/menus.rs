@@ -216,8 +216,8 @@ pub fn select_interactive_menu(
                     let (trunc_empty, used_empty) = truncate_ansi_to_width(&empty_row, inner_w);
                     let empty_pad = " ".repeat(inner_w.saturating_sub(used_empty));
                     out.push_str(&format!(
-                        "{}│{}{}{}│{}\n",
-                        CYAN, RESET, trunc_empty, empty_pad, RESET
+                        "{}│{}{}{}{}│{}\n",
+                        CYAN, RESET, trunc_empty, empty_pad, CYAN, RESET
                     ));
                     continue;
                 };
@@ -234,7 +234,7 @@ pub fn select_interactive_menu(
                     let (d_str, _) = truncate_ansi_to_width(&item.desc, desc_budget);
                     if is_selected {
                         format!(
-                            " \x1b[1;36m❯\x1b[0m \x1b[1;7;36m {}{} \x1b[0m {}│{} {}{} {}│{} {}{}{}",
+                            "\x1b[1;36m❯\x1b[0m \x1b[1;7;36m {}{} \x1b[0m {}│{} {}{} {}│{} {}{}{}",
                             k_str, k_pad, DIM, RESET, b_str, b_pad, DIM, RESET, BOLD, d_str, RESET
                         )
                     } else {
@@ -245,7 +245,7 @@ pub fn select_interactive_menu(
                     }
                 } else if is_selected {
                     format!(
-                        " \x1b[1;36m❯\x1b[0m \x1b[1;7;36m {}{} \x1b[0m {}│{} {}{}",
+                        "\x1b[1;36m❯\x1b[0m \x1b[1;7;36m {}{} \x1b[0m {}│{} {}{}",
                         k_str, k_pad, DIM, RESET, b_str, b_pad
                     )
                 } else {
@@ -1005,12 +1005,14 @@ pub fn interactive_select_model(current_key: &str, local_first: bool) -> Option<
                 )
                 .to_string()
             };
+            let (l_hdr_trunc, l_hdr_used) = truncate_ansi_to_width(&left_hdr_style, 28);
+            let l_hdr_pad = " ".repeat(28usize.saturating_sub(l_hdr_used));
             let (r_hdr_trunc, r_hdr_used) =
                 truncate_ansi_to_width(&right_hdr_style, right_inner_w.saturating_sub(1));
             let r_hdr_pad = " ".repeat(right_inner_w.saturating_sub(r_hdr_used + 1));
             let col_hdr = format!(
-                "{}│{} {} {}│{} {}{}{}│{}",
-                CYAN, RESET, left_hdr_style, CYAN, RESET, r_hdr_trunc, r_hdr_pad, CYAN, RESET
+                "{}│{} {}{} {}│{} {}{}{}│{}",
+                CYAN, RESET, l_hdr_trunc, l_hdr_pad, CYAN, RESET, r_hdr_trunc, r_hdr_pad, CYAN, RESET
             );
             out.push_str(&format!("{}\n", col_hdr));
 

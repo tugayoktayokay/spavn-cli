@@ -1158,7 +1158,8 @@ pub fn interactive_queue_manager() -> QueueAction {
         ];
 
         for (i, msg) in queued.iter().enumerate() {
-            let short: String = msg.chars().take(52).collect();
+            let collapsed = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+            let short: String = collapsed.chars().take(52).collect();
             items.push(MenuItem {
                 key: format!("item:{}", i),
                 badge: format!(

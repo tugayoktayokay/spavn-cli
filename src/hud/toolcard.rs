@@ -476,7 +476,7 @@ fn push_hunk(rows: &mut Vec<String>, old_text: &str, new_text: &str, keep: usize
     if old_rows.len() > shown_old {
         rows.push(format!("- {}", hidden_marker(old_rows.len() - shown_old)));
     }
-    if !old_rows.is_empty() {
+    if !old_rows.is_empty() && !new_rows.is_empty() {
         rows.push("  ⋯".to_string());
     }
     for r in &new_rows[..shown_new] {
@@ -563,8 +563,8 @@ pub fn style_body_row(row: &str) -> String {
         format!("{}{}{}", RED, row, RESET)
     } else if trimmed.starts_with("+ ") {
         format!("{}{}{}", GREEN, row, RESET)
-    } else if trimmed.starts_with("  ⋯") || trimmed.starts_with("… (") {
-        format!("{}{}", DIM, row)
+    } else if trimmed.starts_with("⋯") || trimmed.starts_with("… (") {
+        format!("{}{}{}", DIM, row, RESET)
     } else {
         row.to_string()
     }

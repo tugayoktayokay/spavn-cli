@@ -723,7 +723,8 @@ pub(crate) fn render_inline_dock(
             .enumerate()
             .skip(total_p.saturating_sub(2))
         {
-            let short_p: String = pending_txt
+            let collapsed_p = pending_txt.split_whitespace().collect::<Vec<_>>().join(" ");
+            let short_p: String = collapsed_p
                 .chars()
                 .take(full_w.saturating_sub(42).max(16))
                 .collect();
@@ -859,15 +860,18 @@ pub(crate) fn render_inline_dock(
         if !input_chars.is_empty() {
             if let Some((s, e)) = sel_range {
                 if s < e {
-                    h_items.push(format!(
-                        "{}{}{}",
-                        YELLOW,
-                        tr_en(
-                            &format!("Seçili: {} krk (Backspace: Sil)", e - s),
-                            &format!("Selected: {} chars (Backspace: Delete)", e - s)
+                    h_items.insert(
+                        0,
+                        format!(
+                            "{}{}{}",
+                            YELLOW,
+                            tr_en(
+                                &format!("Seçili: {} krk (Backspace: Sil)", e - s),
+                                &format!("Selected: {} chars (Backspace: Delete)", e - s)
+                            ),
+                            RESET
                         ),
-                        RESET
-                    ));
+                    );
                 }
             } else {
                 h_items.push(format!(
@@ -885,8 +889,11 @@ pub(crate) fn render_inline_dock(
         let sel = selected_idx
             .unwrap_or(0)
             .min(suggestions.len().saturating_sub(1));
-        h_items.push(format!("{}{}/{}{}", DIM, sel + 1, suggestions.len(), RESET));
-        h_items.push(format!("{}(↑/↓ · Tab · Enter · Esc){}", YELLOW, RESET));
+        h_items.insert(
+            0,
+            format!("{}(↑/↓ · Tab · Enter · Esc){}", YELLOW, RESET),
+        );
+        h_items.insert(0, format!("{}{}/{}{}", DIM, sel + 1, suggestions.len(), RESET));
     }
 
     // Single-row hint bar. It is truncated (never wrapped) and the popup below always
@@ -924,13 +931,16 @@ pub(crate) fn render_inline_dock(
 
     let bottom_count = bottom_lines.len().max(1);
     let bottom_joined = bottom_lines.join("\n");
+    let total_rows = top_count + input_line_count + bottom_count;
 
-    // If the suggestion popup just closed (shrinking rows below the cursor), clear from the
-    // old top anchor and re-pin the dock flush to the bottom terminal row (`\x1b[999B`).
-    let prev_bottom_count = PREV_DOCK_BOTTOM_COUNT.swap(bottom_count, Ordering::SeqCst);
-    if prev_top_w.is_some() && bottom_count < prev_bottom_count {
+    // If the dock shrank (recap dismissed, multi-line input deleted, or suggestion popup closed),
+    // clear from the old top anchor and re-pin flush to the bottom inside the same synchronized
+    // update (`\x1b[?2026h...\x1b[?2026l`) so the dock never floats or flickers.
+    let prev_total_rows = PREV_DOCK_BOTTOM_COUNT.swap(total_rows, Ordering::SeqCst);
+    let mut shrink_clear = String::new();
+    if prev_top_w.is_some() && total_rows < prev_total_rows {
         if let Some(prev) = *prev_top_w {
-            print!("\x1b[{}A\r\x1b[J\x1b[999B", prev.max(1));
+            shrink_clear = format!("\x1b[{}A\r\x1b[J\x1b[999B", prev.max(1));
         }
         *prev_top_w = None;
     }
@@ -942,14 +952,15 @@ pub(crate) fn render_inline_dock(
         bottom_count,
         visible_cursor_row,
     );
-    let pin_bottom = if prev_top_w.is_none() {
+    let pin_bottom = if prev_top_w.is_none() && shrink_clear.is_empty() {
         "\x1b[999B"
     } else {
         ""
     };
     let cursor_col = (5 + cursor_col_offset).min(full_w);
     print!(
-        "\x1b[?2026h\x1b[?25l\x1b[?7l{}\x1b[{}A\r\x1b[J{}\n{}\n{}\x1b[?7h\x1b[{}A\r\x1b[{}G\x1b[?2026l",
+        "\x1b[?2026h\x1b[?25l\x1b[?7l{}{}\x1b[{}A\r\x1b[J{}\n{}\n{}\x1b[?7h\x1b[{}A\r\x1b[{}G\x1b[?2026l",
+        shrink_clear,
         pin_bottom,
         geometry.up_to_start,
         top_joined,

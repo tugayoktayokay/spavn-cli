@@ -26,7 +26,8 @@ pub use cards::*;
 pub use dock::*;
 pub use pickers::*;
 pub use title::{
-    restore_window_title, set_title_state, set_window_topic, TitleState, WorkingGuard,
+    clear_window_topic, restore_window_title, set_title_state, set_window_topic, TitleState,
+    WorkingGuard,
 };
 
 pub use input::{read_bottom_dock_input, LiveSpinner};
@@ -425,7 +426,8 @@ pub(crate) fn rebuild_spinner_dock_lines(
         let show_slice = &pending_list[total_p.saturating_sub(2)..];
         for (idx_in_slice, (is_steer, pending_txt)) in show_slice.iter().enumerate() {
             let abs_idx = total_p.saturating_sub(show_slice.len()) + idx_in_slice + 1;
-            let short_p: String = pending_txt
+            let collapsed_p = pending_txt.split_whitespace().collect::<Vec<_>>().join(" ");
+            let short_p: String = collapsed_p
                 .chars()
                 .take(max_w.saturating_sub(42).max(16))
                 .collect();

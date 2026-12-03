@@ -302,12 +302,31 @@ pub fn toggle_live_task(idx_1based: usize) -> bool {
     false
 }
 
+fn clean_live_task_title(raw: &str) -> String {
+    let stripped = raw
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .trim_matches(|c: char| matches!(c, '*' | '_' | '`' | ' '))
+        .to_string()
+}
+
 /// Zero-roundtrip task extractor: parses markdown checkboxes (`- [ ]`, `- [x]`) or
 /// updates active task progress based on assistant output and tool calls without extra LLM turns.
 pub fn sync_live_tasks_from_text(text: &str) {
     let mut parsed = Vec::new();
+    let mut in_fence = false;
     for line in text.lines() {
         let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
         let rest = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -326,10 +345,10 @@ pub fn sync_live_tasks_from_text(text: &str) {
         if let Some(r) = rest {
             let r = r.trim_start();
             if let Some(title) = r.strip_prefix("[ ] ").or_else(|| r.strip_prefix("[] ")) {
-                let clean = title.trim().trim_matches('*').trim_matches('`').trim();
+                let clean = clean_live_task_title(title);
                 if !clean.is_empty() && clean.len() <= 120 {
                     parsed.push(LiveTaskItem {
-                        title: clean.to_string(),
+                        title: clean,
                         status: LiveTaskStatus::Pending,
                     });
                 }
@@ -338,18 +357,18 @@ pub fn sync_live_tasks_from_text(text: &str) {
                 .or_else(|| r.strip_prefix("[X] "))
                 .or_else(|| r.strip_prefix("[✓] "))
             {
-                let clean = title.trim().trim_matches('*').trim_matches('`').trim();
+                let clean = clean_live_task_title(title);
                 if !clean.is_empty() && clean.len() <= 120 {
                     parsed.push(LiveTaskItem {
-                        title: clean.to_string(),
+                        title: clean,
                         status: LiveTaskStatus::Done,
                     });
                 }
             } else if let Some(title) = r.strip_prefix("[~] ").or_else(|| r.strip_prefix("[>] ")) {
-                let clean = title.trim().trim_matches('*').trim_matches('`').trim();
+                let clean = clean_live_task_title(title);
                 if !clean.is_empty() && clean.len() <= 120 {
                     parsed.push(LiveTaskItem {
-                        title: clean.to_string(),
+                        title: clean,
                         status: LiveTaskStatus::InProgress,
                     });
                 }
@@ -470,11 +489,19 @@ pub fn format_live_tasks_compact_bar(max_w: usize) -> Option<String> {
         .iter()
         .filter(|t| t.status == LiveTaskStatus::Done)
         .count();
-    let mut parts = Vec::with_capacity(tasks.len().min(4));
-    for item in tasks.iter().take(4) {
+    let mut parts = Vec::with_capacity(tasks.len().min(3));
+    let shown = tasks.len().min(3);
+    let item_budget = if shown == 1 {
+        48
+    } else if shown == 2 {
+        36
+    } else {
+        30
+    };
+    for item in tasks.iter().take(shown) {
         // Budget is display cells, not chars: a CJK or emoji title is twice as wide as its
         // `chars()` count, which overflowed the dock and desynchronised the erase geometry.
-        let (cut, _) = hud::truncate_ansi_to_width(&item.title, 26);
+        let (cut, _) = hud::truncate_ansi_to_width_ellipsis(&item.title, item_budget);
         let short_t = cut.trim_end_matches(RESET);
         let s_str = match item.status {
             LiveTaskStatus::Done => format!("{}✓ {}{}", GREEN, short_t, RESET),
@@ -483,8 +510,8 @@ pub fn format_live_tasks_compact_bar(max_w: usize) -> Option<String> {
         };
         parts.push(s_str);
     }
-    if total > 4 {
-        parts.push(format!("{}+{}{}", DIM, total - 4, RESET));
+    if total > shown {
+        parts.push(format!("{}+{}{}", DIM, total - shown, RESET));
     }
     let bar_color = if done == total { GREEN } else { YELLOW };
     let raw = format!(
@@ -646,6 +673,18 @@ mod tests {
         advance_live_tasks_on_tool("edit", "config.rs");
         sync_live_tasks_from_text("- [ ] Run cargo test");
         assert_eq!(titles().len(), 1);
+        clear_live_tasks();
+    }
+
+    #[test]
+    fn fenced_blocks_are_ignored_and_inline_markdown_is_stripped() {
+        let _g = locked();
+        clear_live_tasks();
+        sync_live_tasks_from_text(
+            "```markdown\n- [ ] Should be ignored\n```\n- [ ] **GPU-Z doğrulaması:** `Chip` kontrolü\n- [ ] OCCT VRAM testi",
+        );
+        let now: Vec<String> = titles().into_iter().map(|(t, _)| t).collect();
+        assert_eq!(now, vec!["GPU-Z doğrulaması: Chip kontrolü", "OCCT VRAM testi"]);
         clear_live_tasks();
     }
 
