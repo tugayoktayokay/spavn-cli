@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.33 (2026-12-03) — Terminal HUD Overhaul & Standard MCP Instructions
+
+### Terminal UI, HUD & Markdown Fixes (`src/turn.rs`, `src/state.rs`, `src/ansi.rs`, `src/markdown.rs`, `src/hud/`)
+- **Fix, `LIVE_TASKS` false-positive hijacking & raw Markdown leak (`src/turn.rs`, `src/state.rs`)**: Stopped tool-less final responses from populating the live task dock with user-facing checklists; skipped fenced code blocks, stripped inline Markdown (`**`/`__`/`` ` ``), and truncated dock entries dynamically with `…`.
+- **Fix, display width, multi-line queue & Markdown tables (`src/ansi.rs`, `src/markdown.rs`, `src/hud/dock.rs`, `src/hud/pickers.rs`)**: Fixed 1-cell symbol/combining-mark width accounting, collapsed newlines in queue/steer badges, prevented inline-code `*` from opening bold/italic spans, and fixed table column alignment when trailing `|` is omitted.
+- **Fix, dock shrink flicker, menu borders & clean session resets (`src/hud/dock.rs`, `src/hud/menus.rs`, `src/hud/title.rs`, `src/session_title.rs`, `src/slash_commands.rs`)**: Synchronized dock shrink redraws inside `\x1b[?2026h...\x1b[?2026l`, fixed menu/model-picker border alignment, prioritized dynamic hint badges, and added `TITLE_GEN` + `clear_window_topic()` for `/new`, `/clear`, and `/resume`.
+- **Fix, cards & toolcard formatting (`src/hud/cards.rs`, `src/hud/toolcard.rs`)**: Fixed update banner width/styling, OSC1337 long-path truncation, `fleet_radar` `OFFLINE` alignment, pure-deletion diff markers, and missing `RESET` sequences.
+
+### MCP & Cross-Platform CI (`src/tools/mcp_subagent.rs`, `src/memory.rs`)
+- **New, standard MCP `InitializeResult.instructions` support**: Captures and injects MCP `2024-11-05` server-advertised `instructions` into the system prompt across both stdio and HTTP transports.
+- **Fix, non-Unix CI builds**: Resolved unused `bridge_socket` / `--bridge` warnings on non-Unix targets and isolated subdir CWD read-dedup test state.
+
 ## v0.2.32 (2026-12-03) — UTF-8 Char-Boundary Safety Sweep & Vision Regression Tests
 
 ### UTF-8 & Char-Boundary Hardening (`src/router/vision.rs`, `src/tools/web_search.rs`, `src/tools/archive.rs`, `src/hud/mod.rs`, `src/spavn_engine.rs`)
