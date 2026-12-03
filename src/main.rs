@@ -66,7 +66,6 @@ fn main() {
     let mut sandbox_mode = std::env::var("SPAVN_SANDBOX")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);
-    #[cfg_attr(not(unix), allow(unused_variables, unused_assignments))]
     let mut bridge_socket: Option<String> = None;
     let mut max_cost_usd: Option<f64> = std::env::var("SPAVN_MAX_COST")
         .ok()
@@ -471,6 +470,10 @@ fn main() {
         if !force_interactive {
             return;
         }
+    }
+    #[cfg(not(unix))]
+    if bridge_socket.is_some() {
+        eprintln!("--bridge is only supported on Unix; ignoring.");
     }
     #[cfg(unix)]
     if let Some(sock) = &bridge_socket {
