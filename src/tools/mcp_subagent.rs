@@ -385,27 +385,91 @@ pub(crate) fn parse_mcp_tool_list_json(
     out
 }
 
-fn fetch_raw_mcp_tool_list(srv: &crate::config::McpServerConfig) -> Option<String> {
+struct McpServerProbeResult {
+    tools_raw: Option<String>,
+    instructions: Option<String>,
+}
+
+pub(crate) fn extract_mcp_instructions_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let candidate = if trimmed.starts_with('{') {
+        trimmed.to_string()
+    } else {
+        trimmed
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("data:"))
+            .map(|d| d.trim())
+            .find(|d| d.starts_with('{'))
+            .unwrap_or("")
+            .to_string()
+    };
+    if candidate.is_empty() {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&candidate).ok()?;
+    let instr = v
+        .get("result")
+        .and_then(|r| r.get("instructions"))
+        .and_then(|s| s.as_str())?
+        .trim();
+    if instr.is_empty() {
+        return None;
+    }
+    const PER_SERVER_INSTRUCTION_CAP: usize = 1200;
+    Some(instr.chars().take(PER_SERVER_INSTRUCTION_CAP).collect())
+}
+
+fn fetch_raw_mcp_probe(srv: &crate::config::McpServerConfig) -> McpServerProbeResult {
     if let Some(url) = &srv.url {
-        let req_body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/list",
-            "params": {}
-        });
         let mut headers: Vec<(&str, &str)> =
             vec![("Accept", "application/json, text/event-stream")];
         for (k, v) in &srv.headers {
             headers.push((k.as_str(), v.as_str()));
         }
+        let init_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "spavn", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        let instructions = crate::http::post_json(url, &init_body.to_string(), &headers, 2)
+            .ok()
+            .and_then(|(status, body)| {
+                if (200..=299).contains(&status) {
+                    extract_mcp_instructions_json(&body)
+                } else {
+                    None
+                }
+            });
+        let req_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        });
         if let Ok((200..=299, body)) =
             crate::http::post_json(url, &req_body.to_string(), &headers, 4)
         {
-            return Some(body);
+            return McpServerProbeResult {
+                tools_raw: Some(body),
+                instructions,
+            };
         }
-        return None;
+        return McpServerProbeResult {
+            tools_raw: None,
+            instructions,
+        };
     }
-    let cmd_bin = srv.command.as_ref()?;
+    let Some(cmd_bin) = srv.command.as_ref() else {
+        return McpServerProbeResult {
+            tools_raw: None,
+            instructions: None,
+        };
+    };
     let expanded_bin = crate::config::expand_user_path(cmd_bin);
     let expanded_args: Vec<String> = srv
         .args
@@ -431,7 +495,7 @@ fn fetch_raw_mcp_tool_list(srv: &crate::config::McpServerConfig) -> Option<Strin
             (k.clone(), value)
         })
         .collect();
-    let mut child = Command::new(&expanded_bin)
+    let Ok(mut child) = Command::new(&expanded_bin)
         .args(&expanded_args)
         .env_clear()
         .env("PATH", inherited_path)
@@ -441,7 +505,12 @@ fn fetch_raw_mcp_tool_list(srv: &crate::config::McpServerConfig) -> Option<Strin
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .ok()?;
+    else {
+        return McpServerProbeResult {
+            tools_raw: None,
+            instructions: None,
+        };
+    };
     let init_msg = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -461,28 +530,104 @@ fn fetch_raw_mcp_tool_list(srv: &crate::config::McpServerConfig) -> Option<Strin
         );
         let _ = writeln!(stdin, "{}", list_msg);
     }
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let (tx, rx) = std::sync::mpsc::channel::<McpServerProbeResult>();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
             use std::io::BufRead;
             let reader = std::io::BufReader::new(stdout);
+            let mut instructions: Option<String> = None;
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
                 if trimmed.starts_with('{') {
                     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                        if v.get("id").and_then(|id| id.as_i64()) == Some(2) {
-                            let _ = tx.send(trimmed.to_string());
-                            return;
+                        match v.get("id").and_then(|id| id.as_i64()) {
+                            Some(1) => {
+                                instructions = extract_mcp_instructions_json(trimmed);
+                            }
+                            Some(2) => {
+                                let _ = tx.send(McpServerProbeResult {
+                                    tools_raw: Some(trimmed.to_string()),
+                                    instructions,
+                                });
+                                return;
+                            }
+                            _ => {}
                         }
                     }
                 }
             }
+            if instructions.is_some() {
+                let _ = tx.send(McpServerProbeResult {
+                    tools_raw: None,
+                    instructions,
+                });
+            }
         });
     }
-    let received = rx.recv_timeout(std::time::Duration::from_secs(5)).ok();
+    let received = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or(McpServerProbeResult {
+            tools_raw: None,
+            instructions: None,
+        });
     let _ = child.kill();
     let _ = child.wait();
     received
+}
+
+struct McpDiscoveryCache {
+    tools: Vec<DiscoveredMcpTool>,
+    instructions: Vec<(String, String)>,
+}
+
+fn discover_configured_mcp_cache() -> &'static McpDiscoveryCache {
+    static CACHE: std::sync::LazyLock<McpDiscoveryCache> = std::sync::LazyLock::new(|| {
+        let cfg = crate::config::load_user_config();
+        let mut servers: Vec<(String, crate::config::McpServerConfig)> = cfg
+            .mcp_servers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        servers.sort_by(|a, b| a.0.cmp(&b.0));
+        let per_server: Vec<(String, Vec<DiscoveredMcpTool>, Option<String>)> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = servers
+                    .iter()
+                    .map(|(name, srv)| {
+                        s.spawn(move || {
+                            let probe = fetch_raw_mcp_probe(srv);
+                            let tools = probe
+                                .tools_raw
+                                .map(|raw| parse_mcp_tool_list_json(name, srv.read_only, &raw))
+                                .unwrap_or_default();
+                            (name.clone(), tools, probe.instructions)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .collect()
+            });
+        let mut all_tools = Vec::new();
+        let mut all_instructions = Vec::new();
+        for (name, tools, instr) in per_server {
+            if let Some(text) = instr {
+                all_instructions.push((name, text));
+            }
+            if tools.len() > MCP_FIRST_CLASS_PER_SERVER
+                || all_tools.len() + tools.len() > MCP_FIRST_CLASS_TOTAL
+            {
+                continue;
+            }
+            all_tools.extend(tools);
+        }
+        McpDiscoveryCache {
+            tools: all_tools,
+            instructions: all_instructions,
+        }
+    });
+    &CACHE
 }
 
 /// First-class MCP tools for the schema, discovered once per process.
@@ -494,42 +639,16 @@ pub(crate) fn discover_configured_mcp_tools() -> &'static [DiscoveredMcpTool] {
     if cfg!(test) {
         return &[];
     }
-    static CACHE: std::sync::LazyLock<Vec<DiscoveredMcpTool>> = std::sync::LazyLock::new(|| {
-        let cfg = crate::config::load_user_config();
-        let mut servers: Vec<(String, crate::config::McpServerConfig)> = cfg
-            .mcp_servers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        servers.sort_by(|a, b| a.0.cmp(&b.0));
-        let per_server: Vec<Vec<DiscoveredMcpTool>> = std::thread::scope(|s| {
-            let handles: Vec<_> = servers
-                .iter()
-                .map(|(name, srv)| {
-                    s.spawn(move || {
-                        fetch_raw_mcp_tool_list(srv)
-                            .map(|raw| parse_mcp_tool_list_json(name, srv.read_only, &raw))
-                            .unwrap_or_default()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
-        let mut all = Vec::new();
-        for tools in per_server {
-            if tools.len() > MCP_FIRST_CLASS_PER_SERVER
-                || all.len() + tools.len() > MCP_FIRST_CLASS_TOTAL
-            {
-                continue;
-            }
-            all.extend(tools);
-        }
-        all
-    });
-    &CACHE
+    &discover_configured_mcp_cache().tools
+}
+
+/// Server-level `instructions` returned by configured MCP servers during `initialize`.
+/// Empty in tests so unit tests never spawn configured servers.
+pub(crate) fn discover_configured_mcp_instructions() -> &'static [(String, String)] {
+    if cfg!(test) {
+        return &[];
+    }
+    &discover_configured_mcp_cache().instructions
 }
 
 /// Runs a first-class `mcp__<server>__<tool>` call through the same phase/approval gates as
@@ -653,4 +772,35 @@ pub(crate) fn exec_lsp_and_mcp(ctx: &mut ToolContext, args: &Value) -> String {
     }
 
     crate::tools::lsp::exec_lsp(ctx, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_mcp_instructions_json;
+
+    #[test]
+    fn extract_mcp_instructions_handles_json_sse_empty_and_cap() {
+        let plain = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","instructions":"  Always recall first.  "}}"#;
+        assert_eq!(
+            extract_mcp_instructions_json(plain).as_deref(),
+            Some("Always recall first.")
+        );
+
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"instructions\":\"HTTP rule\"}}\n\n";
+        assert_eq!(
+            extract_mcp_instructions_json(sse).as_deref(),
+            Some("HTTP rule")
+        );
+
+        let empty = r#"{"jsonrpc":"2.0","id":1,"result":{"instructions":"   "}}"#;
+        assert_eq!(extract_mcp_instructions_json(empty), None);
+
+        let long_text = "x".repeat(2000);
+        let long_json = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"instructions":"{}"}}}}"#,
+            long_text
+        );
+        let extracted = extract_mcp_instructions_json(&long_json).expect("capped string");
+        assert_eq!(extracted.chars().count(), 1200);
+    }
 }

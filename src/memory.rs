@@ -332,6 +332,24 @@ fn build_prompt(cwd: &str, compact: bool, en: bool) -> String {
     } else {
         FULL_CONSTITUTION
     };
+    let mcp_instructions = crate::tools::mcp_subagent::discover_configured_mcp_instructions();
+    let mcp_instructions_block = if mcp_instructions.is_empty() {
+        String::new()
+    } else {
+        let mut block = String::from("\n# MCP Server Instructions\n");
+        let mut used = 0usize;
+        const TOTAL_MCP_INSTR_BUDGET: usize = 2400;
+        for (server, instr) in mcp_instructions {
+            let remaining = TOTAL_MCP_INSTR_BUDGET.saturating_sub(used);
+            if remaining < 64 {
+                break;
+            }
+            let clipped: String = instr.chars().take(remaining).collect();
+            used += clipped.len();
+            block.push_str(&format!("## [MCP: {server}]\n{clipped}\n"));
+        }
+        block
+    };
     format!(
         r#"# Identity & Role
 You are **SPAVN** (`spavn.dev`), an elite autonomous software engineering agent.
@@ -339,7 +357,7 @@ You are **SPAVN** (`spavn.dev`), an elite autonomous software engineering agent.
 - Presentation: Use clean Markdown (`### Heading`, `- **Key**: detail`), fenced code blocks, and tables for comparisons.
 - Current Date: `{today}`
 - Working Directory: `{cwd}`
-{user_profile_block}{repo_map}
+{user_profile_block}{mcp_instructions_block}{repo_map}
 {constitution}"#
     )
 }
