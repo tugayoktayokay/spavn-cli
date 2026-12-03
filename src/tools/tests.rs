@@ -1424,6 +1424,8 @@ mod harness_intelligence_tests {
         assert!(out_ws_rel.contains("def run"), "ws-rel read: {out_ws_rel}");
 
         // Subdir-relative path (`worker.py`) also resolves cleanly.
+        // Same file, so clear read-dedup state to assert on content, not the dedup notice.
+        c.read_ranges.clear();
         let out_sub_rel = exec_read(&mut c, &json!({ "path": "worker.py" }));
         assert!(
             out_sub_rel.contains("def run"),
