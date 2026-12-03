@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 380" width="1200" height="380" fill="none">
+  <defs>
+    <!-- Deep obsidian-indigo background -->
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090b14"/>
+      <stop offset="48%" stop-color="#111328"/>
+      <stop offset="100%" stop-color="#080a12"/>
+    </linearGradient>
+
+    <!-- Ambient brand glows -->
+    <radialGradient id="glowPurple" cx="16%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#9333ea" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowCyan" cx="84%" cy="28%" r="40%">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.24"/>
+      <stop offset="60%" stop-color="#3b82f6" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="iconHalo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.45"/>
+      <stop offset="65%" stop-color="#06b6d4" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Logo gradients (from SPAVN brand mark) -->
+    <linearGradient id="spavnBorder" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#c084fc"/>
+      <stop offset="50%" stop-color="#7c6cff"/>
+      <stop offset="100%" stop-color="#67e8f9"/>
+    </linearGradient>
+    <linearGradient id="spavnBase" x1="24" y1="24" x2="232" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c066ff"/>
+      <stop offset="52%" stop-color="#8b63ff"/>
+      <stop offset="100%" stop-color="#6366ff"/>
+    </linearGradient>
+    <radialGradient id="spavnCore" cx="128" cy="128" r="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#84f2ff" stop-opacity="0.98"/>
+      <stop offset="48%" stop-color="#76c8ff" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#8b63ff" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Glass card & pill fills -->
+    <linearGradient id="pillBg" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="badgeGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#9333ea" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#06b6d4" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="termBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0d1020" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#090b15" stop-opacity="0.96"/>
+    </linearGradient>
+    <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#c084fc" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#a855f7" stop-opacity="0.75"/>
+      <stop offset="75%" stop-color="#22d3ee" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer card -->
+  <rect width="1200" height="380" rx="24" fill="url(#bg)"/>
+  <rect width="1200" height="380" rx="24" fill="url(#glowPurple)"/>
+  <rect width="1200" height="380" rx="24" fill="url(#glowCyan)"/>
+  <rect x="1" y="1" width="1198" height="378" rx="23" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1.5"/>
+
+  <!-- Top subtle luminous accent line -->
+  <rect x="140" y="1" width="920" height="2" rx="1" fill="url(#accentLine)"/>
+
+  <!-- Subtle architectural dot matrix (right backdrop) -->
+  <g fill="#ffffff" fill-opacity="0.055">
+    <circle cx="850" cy="48" r="1.8"/><circle cx="886" cy="48" r="1.8"/><circle cx="922" cy="48" r="1.8"/><circle cx="958" cy="48" r="1.8"/><circle cx="994" cy="48" r="1.8"/><circle cx="1030" cy="48" r="1.8"/><circle cx="1066" cy="48" r="1.8"/><circle cx="1102" cy="48" r="1.8"/><circle cx="1138" cy="48" r="1.8"/>
+    <circle cx="850" cy="84" r="1.8"/><circle cx="886" cy="84" r="1.8"/><circle cx="922" cy="84" r="1.8"/><circle cx="958" cy="84" r="1.8"/><circle cx="994" cy="84" r="1.8"/><circle cx="1030" cy="84" r="1.8"/><circle cx="1066" cy="84" r="1.8"/><circle cx="1102" cy="84" r="1.8"/><circle cx="1138" cy="84" r="1.8"/>
+    <circle cx="850" cy="304" r="1.8"/><circle cx="886" cy="304" r="1.8"/><circle cx="922" cy="304" r="1.8"/><circle cx="958" cy="304" r="1.8"/><circle cx="994" cy="304" r="1.8"/><circle cx="1030" cy="304" r="1.8"/><circle cx="1066" cy="304" r="1.8"/><circle cx="1102" cy="304" r="1.8"/><circle cx="1138" cy="304" r="1.8"/>
+    <circle cx="850" cy="340" r="1.8"/><circle cx="886" cy="340" r="1.8"/><circle cx="922" cy="340" r="1.8"/><circle cx="958" cy="340" r="1.8"/><circle cx="994" cy="340" r="1.8"/><circle cx="1030" cy="340" r="1.8"/><circle cx="1066" cy="340" r="1.8"/><circle cx="1102" cy="340" r="1.8"/><circle cx="1138" cy="340" r="1.8"/>
+  </g>
+
+  <!-- Brand Icon Halo -->
+  <circle cx="144" cy="190" r="118" fill="url(#iconHalo)"/>
+
+  <!-- SPAVN Vector App Icon (148x148) -->
+  <g transform="translate(70, 116) scale(0.578125)">
+    <rect width="256" height="256" rx="58" fill="#0d0f1c"/>
+    <rect x="4" y="4" width="248" height="248" rx="54" stroke="url(#spavnBorder)" stroke-opacity="0.55" stroke-width="5"/>
+    <rect x="12" y="12" width="232" height="232" rx="46" stroke="#ffffff" stroke-opacity="0.06" stroke-width="2"/>
+    <g fill="url(#spavnBase)">
+      <path d="M24 24H87L151 88L178 61H191V75L151 115L80 44H44V78L73 107L59 121L24 86Z"/>
+      <path d="M232 24V87L168 151L195 178V191H181L141 151L212 80V44H178L149 73L135 59L170 24Z"/>
+      <path d="M232 232H169L105 168L78 195H65V181L105 141L176 212H212V178L183 149L197 135L232 170Z"/>
+      <path d="M24 232V169L88 105L61 78V65H75L115 105L44 176V212H78L107 183L121 197L86 232Z"/>
+    </g>
+    <g fill="url(#spavnCore)">
+      <path d="M24 24H87L151 88L178 61H191V75L151 115L80 44H44V78L73 107L59 121L24 86Z"/>
+      <path d="M232 24V87L168 151L195 178V191H181L141 151L212 80V44H178L149 73L135 59L170 24Z"/>
+      <path d="M232 232H169L105 168L78 195H65V181L105 141L176 212H212V178L183 149L197 135L232 170Z"/>
+      <path d="M24 232V169L88 105L61 78V65H75L115 105L44 176V212H78L107 183L121 197L86 232Z"/>
+    </g>
+    <path d="M128 104C131.5 119.5 136.5 124.5 152 128C136.5 131.5 131.5 136.5 128 152C124.5 136.5 119.5 131.5 104 128C119.5 124.5 124.5 119.5 128 104Z" fill="#84f4ff"/>
+  </g>
+
+  <!-- Title, Tagline & Feature Pills -->
+  <g transform="translate(242, 134)">
+    <!-- Wordmark + Rust Badge -->
+    <text x="0" y="0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="64" font-weight="800" fill="#ffffff" letter-spacing="-2">SPAVN</text>
+
+    <g transform="translate(216, -42)">
+      <rect width="126" height="32" rx="16" fill="url(#badgeGrad)" stroke="url(#spavnBorder)" stroke-opacity="0.55" stroke-width="1.2"/>
+      <text x="63" y="21" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700" fill="#e0f2fe" letter-spacing="0.4">PURE RUST</text>
+    </g>
+
+    <!-- Subtitle -->
+    <text x="2" y="40" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19.5" font-weight="500" fill="#e2e8f0">
+      Terminal-native coding agent in one Rust binary.
+    </text>
+    <text x="2" y="68" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#94a3b8">
+      No async runtime · No Electron · 3 direct crates · 59 ms startup
+    </text>
+
+    <!-- Feature Pills -->
+    <g transform="translate(0, 100)">
+      <rect x="0" y="0" width="134" height="34" rx="17" fill="url(#pillBg)" stroke="#ffffff" stroke-opacity="0.14"/>
+      <text x="67" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600" fill="#e2e8f0">Local + 30 Cloud</text>
+
+      <rect x="146" y="0" width="114" height="34" rx="17" fill="url(#pillBg)" stroke="#ffffff" stroke-opacity="0.14"/>
+      <text x="203" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600" fill="#e2e8f0">MCP + LSP</text>
+
+      <rect x="272" y="0" width="134" height="34" rx="17" fill="url(#pillBg)" stroke="#ffffff" stroke-opacity="0.14"/>
+      <text x="339" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600" fill="#e2e8f0">Compiler Gate</text>
+
+      <rect x="418" y="0" width="108" height="34" rx="17" fill="url(#pillBg)" stroke="#ffffff" stroke-opacity="0.14"/>
+      <text x="472" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600" fill="#e2e8f0">spavn.dev</text>
+    </g>
+  </g>
+
+  <!-- Right Floating Terminal Card -->
+  <g transform="translate(830, 76)">
+    <rect width="308" height="228" rx="16" fill="url(#termBg)" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1.2"/>
+    <!-- Window Chrome -->
+    <circle cx="20" cy="20" r="4.5" fill="#ff5f57"/>
+    <circle cx="35" cy="20" r="4.5" fill="#febc2e"/>
+    <circle cx="50" cy="20" r="4.5" fill="#28c840"/>
+    <text x="154" y="24" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#64748b">spavn — zsh</text>
+    <line x1="1" y1="36" x2="307" y2="36" stroke="#ffffff" stroke-opacity="0.07"/>
+
+    <!-- Terminal Lines -->
+    <g font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12">
+      <text x="16" y="62" fill="#22d3ee">$</text>
+      <text x="29" y="62" fill="#f8fafc" font-weight="600">spavn "fix &amp; verify"</text>
+
+      <rect x="16" y="78" width="276" height="26" rx="6" fill="#1e1b4b" fill-opacity="0.55" stroke="#8b5cf6" stroke-opacity="0.32"/>
+      <text x="26" y="95" fill="#c4b5fd">⚡ read</text>
+      <text x="82" y="95" fill="#94a3b8">src/turn.rs:620-665</text>
+
+      <rect x="16" y="112" width="276" height="26" rx="6" fill="#083344" fill-opacity="0.50" stroke="#06b6d4" stroke-opacity="0.32"/>
+      <text x="26" y="129" fill="#67e8f9">✎ edit</text>
+      <text x="82" y="129" fill="#94a3b8">word-diff · +14 / -3</text>
+
+      <rect x="16" y="146" width="276" height="26" rx="6" fill="#052e16" fill-opacity="0.55" stroke="#10b981" stroke-opacity="0.35"/>
+      <text x="26" y="163" fill="#34d399">✓ gate</text>
+      <text x="82" y="163" fill="#a7f3d0">426 passed · 0 failed</text>
+
+      <!-- Mini pinned dock footer -->
+      <line x1="16" y1="188" x2="292" y2="188" stroke="#ffffff" stroke-opacity="0.08"/>
+      <circle cx="23" cy="206" r="3.5" fill="#34d399"/>
+      <text x="34" y="210" font-size="11" fill="#cbd5e1">CODE</text>
+      <text x="72" y="210" font-size="11" fill="#64748b">·</text>
+      <text x="84" y="210" font-size="11" fill="#a78bfa">59ms</text>
+      <text x="122" y="210" font-size="11" fill="#64748b">·</text>
+      <text x="134" y="210" font-size="11" fill="#38bdf8">MCP + LSP</text>
+      <text x="290" y="210" text-anchor="end" font-size="11" fill="#64748b">v0.2.34</text>
+    </g>
+  </g>
+</svg>

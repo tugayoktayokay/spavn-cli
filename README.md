@@ -1,22 +1,43 @@
 <div align="center">
 
-<img src="docs/logo.png" width="88" height="88" alt="SPAVN Logo" />
+<a href="https://spavn.dev">
+  <img src="https://raw.githubusercontent.com/tugayoktayokay/spavn-cli/main/assets/banner.svg" alt="SPAVN — Native Rust Coding Agent" width="100%" />
+</a>
 
-# spavn-cli
+<br/>
 
-**The terminal-native coding agent that ships as one Rust binary.**
+<p>
+  <a href="https://github.com/tugayoktayokay/spavn-cli/releases/latest">
+    <img src="https://img.shields.io/github/v/release/tugayoktayokay/spavn-cli?style=for-the-badge&color=7c5cff&label=Release" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Rust-1.80%2B-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.80+" />
+  <img src="https://img.shields.io/badge/Startup-59ms-06b6d4?style=for-the-badge" alt="59ms Startup" />
+  <a href="#development">
+    <img src="https://img.shields.io/badge/Tests-426%20passing-10b981?style=for-the-badge" alt="426 Passing Tests" />
+  </a>
+  <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-334155?style=for-the-badge" alt="Platforms" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-64748b?style=for-the-badge" alt="MIT License" />
+  </a>
+</p>
 
-No async runtime. No Electron. No plugin tree. Three direct dependencies, one `cargo build`.
+<h3>
+  The terminal-native coding agent that ships as one Rust binary — zero async runtime, three direct crates, instant 59 ms startup.
+</h3>
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/tugayoktayokay/spavn-cli?color=7c5cff)](https://github.com/tugayoktayokay/spavn-cli/releases)
-[![Binary](https://img.shields.io/badge/binary-5.2%20MiB%20(2.4%20MiB%20.tar.gz)-06b6d4.svg)](https://github.com/tugayoktayokay/spavn-cli/releases)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/tests-381%20passing-success.svg)](#development)
-[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#install)
-[![Docs](https://img.shields.io/badge/docs-spavn.dev%2Fdocs-black.svg)](https://spavn.dev/docs/)
+<p>
+  <a href="#-install"><b>⚡ Quick Install</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://spavn.dev/docs/"><b>📖 Docs</b></a>
+  &nbsp;·&nbsp;
+  <a href="#-screenshots">Live Demos</a>
+  &nbsp;·&nbsp;
+  <a href="#-the-tool-surface">Tools &amp; MCP</a>
+  &nbsp;·&nbsp;
+  <a href="#-architecture">Architecture</a>
+</p>
 
-```
+```bash
 $ spavn "refactor the spill module, then run the suite"
 ```
 
