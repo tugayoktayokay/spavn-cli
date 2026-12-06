@@ -40,7 +40,10 @@ pub fn strip_internal_tags_for_display(raw: &str) -> String {
                 continue;
             }
         }
-        if s.starts_with("[SPAVN ROLE:") || s.starts_with("[SPAVN PHASE:") {
+        if s.starts_with("[SPAVN ROLE:")
+            || s.starts_with("[ROLE:")
+            || s.starts_with("[SPAVN PHASE:")
+        {
             if let Some(nl) = s.find("\n\n") {
                 s = s[nl + 2..].trim();
                 continue;

@@ -159,15 +159,20 @@ struct KernelProcess {
     stdin: ChildStdin,
     rx: Receiver<Option<String>>,
     cwd: PathBuf,
+    sandbox: bool,
 }
 
 impl KernelProcess {
-    fn spawn(lang: EvalLang, cwd: &Path) -> Result<Self, String> {
+    fn spawn(lang: EvalLang, cwd: &Path, sandbox: bool) -> Result<Self, String> {
         let mut cmd = match lang {
             EvalLang::Py => {
-                let mut c = Command::new("python3");
-                c.args(["-u", "-c", PY_KERNEL_DRIVER]);
-                c
+                if sandbox {
+                    super::shell::sandboxed_command(cwd, "python3", &["-u", "-c", PY_KERNEL_DRIVER])?
+                } else {
+                    let mut c = Command::new("python3");
+                    c.args(["-u", "-c", PY_KERNEL_DRIVER]);
+                    c
+                }
             }
             EvalLang::Js => {
                 let runtime = if Command::new("node")
@@ -182,9 +187,13 @@ impl KernelProcess {
                 } else {
                     "bun"
                 };
-                let mut c = Command::new(runtime);
-                c.args(["-e", JS_KERNEL_DRIVER]);
-                c
+                if sandbox {
+                    super::shell::sandboxed_command(cwd, runtime, &["-e", JS_KERNEL_DRIVER])?
+                } else {
+                    let mut c = Command::new(runtime);
+                    c.args(["-e", JS_KERNEL_DRIVER]);
+                    c
+                }
             }
         };
         cmd.current_dir(cwd)
@@ -226,6 +235,7 @@ impl KernelProcess {
             stdin,
             rx,
             cwd: cwd.to_path_buf(),
+            sandbox,
         })
     }
 
@@ -316,7 +326,7 @@ pub(crate) fn exec_eval(ctx: &mut ToolContext, args: &Value) -> String {
 
     let target_cwd = ctx.last_cwd.clone();
     let needs_spawn = if let Some(k) = guard.as_mut() {
-        if k.is_alive() && k.cwd == target_cwd {
+        if k.is_alive() && k.cwd == target_cwd && k.sandbox == ctx.sandbox {
             false
         } else {
             if let Some(old) = guard.take() {
@@ -331,7 +341,7 @@ pub(crate) fn exec_eval(ctx: &mut ToolContext, args: &Value) -> String {
         true
     };
     if needs_spawn {
-        match KernelProcess::spawn(lang, &target_cwd) {
+        match KernelProcess::spawn(lang, &target_cwd, ctx.sandbox) {
             Ok(k) => *guard = Some(k),
             Err(e) => return format!("Eval error: {}", e),
         }

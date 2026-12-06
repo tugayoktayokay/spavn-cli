@@ -637,7 +637,10 @@ pub fn strip_spavn_internal_blocks(raw: &str) -> String {
     }
     let mut trimmed = s.trim();
     loop {
-        if trimmed.starts_with("[SPAVN ROLE:") || trimmed.starts_with("[SPAVN PHASE:") {
+        if trimmed.starts_with("[SPAVN ROLE:")
+            || trimmed.starts_with("[ROLE:")
+            || trimmed.starts_with("[SPAVN PHASE:")
+        {
             if let Some(nl) = trimmed.find("\n\n") {
                 trimmed = trimmed[nl + 2..].trim();
                 continue;

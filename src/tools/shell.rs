@@ -287,6 +287,9 @@ pub(crate) fn check_bash_gate(
     cwd: Option<&str>,
 ) -> Result<(), String> {
     let mut policy = ctx.policy.clone();
+    if ctx.last_cwd.is_dir() {
+        policy.cwd = ctx.last_cwd.clone();
+    }
     if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
         policy.cwd = policy.resolve(dir);
     }
@@ -572,6 +575,33 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
     if let Err(blocked) = check_bash_gate(ctx, command, &host, cwd) {
         return blocked;
     }
+    if script_interp.is_some()
+        && ctx.access == AccessMode::Auto
+        && (command.contains("subprocess")
+            || command.contains("os.system")
+            || command.contains("os.popen")
+            || command.contains("os.exec")
+            || command.contains("os.remove")
+            || command.contains("os.unlink")
+            || command.contains("os.rmdir")
+            || command.contains("shutil.rmtree")
+            || command.contains("child_process")
+            || command.contains("execSync")
+            || command.contains("spawnSync")
+            || command.contains("rmSync")
+            || command.contains("unlinkSync")
+            || command.contains("rmdirSync")
+            || command.contains("fs.rm(")
+            || command.contains("fs.unlink(")
+            || command.contains("fs.rmdir("))
+        && !prompt_user_approval(
+            ctx,
+            &format!("Sensitive Script ({}) [{}]", lang, host),
+            &command.chars().take(300).collect::<String>(),
+        )
+    {
+        return "User declined sensitive script execution in AUTO mode.".to_string();
+    }
     if let Some(intercept_msg) = intercept_shell_anti_pattern(command) {
         return intercept_msg;
     }
@@ -600,6 +630,10 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
     let mut used_pwd_wrapper = false;
 
     let mut cmd_obj = if host != "local" && !host.is_empty() {
+        if ctx.sandbox {
+            return "Sandbox error: remote SSH host execution is blocked under --sandbox."
+                .to_string();
+        }
         let ssh_target = resolve_ssh_target(&host);
         let remote_cmd = if let Some(dir) = cwd {
             format!("cd {} && {}", shell_quote_remote_path(dir), command)

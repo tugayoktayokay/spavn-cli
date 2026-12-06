@@ -751,7 +751,17 @@ pub(crate) fn exec_read(ctx: &mut ToolContext, args: &Value) -> String {
                 .trim_start_matches('/');
             let sql_cmd = if q.is_empty() {
                 "SELECT name, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name;".to_string()
-            } else if q.to_ascii_uppercase().starts_with("SELECT ") || q.starts_with('.') {
+            } else if q.starts_with('.') {
+                let dot_cmd = q.split_whitespace().next().unwrap_or("");
+                if matches!(dot_cmd, ".tables" | ".schema") && !q.contains('\n') && !q.contains('\r') {
+                    q.to_string()
+                } else {
+                    return format!(
+                        "Read blocked: sqlite dot-command `{}` is not allowed (only `.tables` and `.schema` are permitted in read-only mode).",
+                        dot_cmd
+                    );
+                }
+            } else if q.to_ascii_uppercase().starts_with("SELECT ") {
                 q.to_string()
             } else {
                 let safe_tbl: String = q
@@ -764,7 +774,13 @@ pub(crate) fn exec_read(ctx: &mut ToolContext, args: &Value) -> String {
                 )
             };
             if let Ok(out) = Command::new("sqlite3")
-                .args(["-header", "-box", path.to_string_lossy().as_ref(), &sql_cmd])
+                .args([
+                    "-readonly",
+                    "-header",
+                    "-box",
+                    path.to_string_lossy().as_ref(),
+                    &sql_cmd,
+                ])
                 .output()
             {
                 if out.status.success() {

@@ -73,7 +73,8 @@ pub(crate) fn validate_browser_url(url: &str) -> Result<(), String> {
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
         .unwrap_or("");
-    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
     let host = if let Some(b) = host_port.strip_prefix('[') {
         b.split(']').next().unwrap_or("")
     } else {

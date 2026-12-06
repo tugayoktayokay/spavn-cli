@@ -1525,6 +1525,9 @@ pub fn exec_lsp(ctx: &mut ToolContext, args: &Value) -> String {
         });
 
     let target_path = normalize_path(&ctx.resolve_local_path(raw_path));
+    if let Err(e) = ctx.enforce_path(raw_path, false, "inspect via LSP") {
+        return e;
+    }
     let workspace_root = normalize_path(&detect_workspace_root(&target_path));
 
     let ext = if target_path.is_file() {

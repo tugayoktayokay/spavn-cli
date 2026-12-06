@@ -855,7 +855,6 @@ fn main() {
         } else {
             Some(active_role)
         };
-        let dispatched_role = optional_role.unwrap_or(AgentRoleKey::Coder);
         if !endpoint.is_local() {
             let relevant_artifacts = retrieve_relevant_artifacts(&cwd, &input, 2);
             if !relevant_artifacts.is_empty() {
@@ -895,7 +894,9 @@ fn main() {
         let user_header_badge = if active_phase == AgentPhase::Plan {
             active_phase.badge()
         } else {
-            dispatched_role.badge()
+            optional_role
+                .map(|r| r.badge())
+                .unwrap_or_else(|| active_role.badge())
         };
         let dragged_imgs = spavn::router::extract_dragged_images_info(&input);
         let mut display_input = input.clone();

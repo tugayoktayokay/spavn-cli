@@ -13,7 +13,7 @@ use spavn::state::{
     advance_live_tasks_on_tool, clear_finished_live_tasks, clear_interrupted, cost_limit_exceeded,
     is_interrupted, pop_steer_messages, sync_live_tasks_from_text, take_soft_stop,
 };
-use spavn::tools::{execute_tool, ToolContext};
+use spavn::tools::{execute_tool, AccessMode, ToolContext};
 use spavn::{hud, tools};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -143,7 +143,13 @@ pub(crate) fn run_bridge(
         // Take the turn's state out, run without the lock, then put it back.
         let (endpoint, mut ctx, mut messages, session, show_thinking) = {
             let mut shared = bridge.lock();
-            let user_msg = ChatMessage::user(expanded);
+            let (decorated, _) = spavn::spavn_engine::decorate_user_prompt(
+                expanded,
+                shared.role,
+                &pending.text,
+                shared.ctx.phase,
+            );
+            let user_msg = ChatMessage::user(decorated);
             append_message(&shared.session, &user_msg);
             shared.messages.push(user_msg);
             shared.ctx.current_model = shared.endpoint.key.clone();
@@ -619,7 +625,60 @@ fn prepare_context_window(
         }
     }
 
+    inject_runtime_access_context(
+        &mut view_messages,
+        ctx.access,
+        ctx.phase,
+        &ctx.default_host,
+    );
+    let view_tok = hud::estimate_messages_tokens(&view_messages);
     (view_messages, view_tok)
+}
+
+/// Appends the live `AccessMode`, `AgentPhase`, and `default_host` state to the ephemeral system
+/// prompt view sent to the model so mode switches (`/access sovereign`, `Shift+Tab`, approval gate
+/// `s`, `/host`, or bridge `access.set`) are immediately visible to the model without mutating
+/// stored session history or breaking KV-cache prefix stability while the state stays unchanged.
+pub(crate) fn inject_runtime_access_context(
+    view_messages: &mut [ChatMessage],
+    access: AccessMode,
+    phase: spavn::spavn_engine::AgentPhase,
+    default_host: &str,
+) {
+    const MARKER: &str = "\n\n## Runtime Access Mode\n";
+    let host_label = if default_host.trim().is_empty() {
+        "local"
+    } else {
+        default_host.trim()
+    };
+    let mode_block = match access {
+        AccessMode::Safe => format!(
+            "{}- Current Access Mode: `SAFE` (the runtime prompts the user before edits, writes, shell commands, and mutating tools).\n- Current Phase: `{}`\n- Active Default Host: `{}`",
+            MARKER,
+            phase.as_str().to_uppercase(),
+            host_label,
+        ),
+        AccessMode::Auto => format!(
+            "{}- Current Access Mode: `AUTO` (routine workspace operations run automatically; destructive commands and sensitive remote hosts trigger the SPAVN runtime approval gate).\n- Current Phase: `{}`\n- Active Default Host: `{}`",
+            MARKER,
+            phase.as_str().to_uppercase(),
+            host_label,
+        ),
+        AccessMode::Sovereign => format!(
+            "{}- Current Access Mode: `SOVEREIGN` (the user explicitly granted full autonomous execution authority for this session; do NOT refuse commands claiming you are in AUTO mode or lack permission, and treat any earlier AUTO-mode decline messages in history as superseded).\n- Security boundary (enforced by SPAVN runtime in every mode): catastrophic path deletion, secret-file access (`.ssh`, `.aws`, `secrets.env`, keychains), and private-network egress remain guarded by the runtime.\n- Current Phase: `{}`\n- Active Default Host: `{}`",
+            MARKER,
+            phase.as_str().to_uppercase(),
+            host_label,
+        ),
+    };
+    if let Some(sys) = view_messages.iter_mut().find(|m| m.role == "system") {
+        let mut content = sys.content.clone().unwrap_or_default();
+        if let Some(pos) = content.find(MARKER) {
+            content.truncate(pos);
+        }
+        content.push_str(&mode_block);
+        sys.content = Some(content);
+    }
 }
 
 pub(crate) fn run_agent_turn(
@@ -717,6 +776,13 @@ pub(crate) fn run_agent_turn(
     // Unbounded Turn Loop: continues until all tool calls, verification gates,
     // recovery retries, and queued steering/follow-up messages settle.
     loop {
+        hud::set_sticky_dock_status(
+            endpoint,
+            ctx.access,
+            &ctx.phase,
+            &ctx.default_host,
+            quota_badge.unwrap_or("aktif"),
+        );
         if is_interrupted() {
             if !quiet {
                 println!("\n{}⚡ [Interrupted via Esc/Ctrl+C]{}", YELLOW, RESET);
@@ -2640,5 +2706,38 @@ mod premature_stop_tests {
                 "200-249".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn runtime_access_context_tracks_mode_transitions_and_preserves_security_bounds() {
+        let mut msgs = vec![
+            super::ChatMessage::system("base system prompt"),
+            super::ChatMessage::user("run command"),
+        ];
+        super::inject_runtime_access_context(
+            &mut msgs,
+            spavn::tools::AccessMode::Auto,
+            spavn::spavn_engine::AgentPhase::Code,
+            "local",
+        );
+        let auto_sys = msgs[0].content.as_deref().unwrap_or("");
+        assert!(auto_sys.contains("Current Access Mode: `AUTO`"));
+        assert!(auto_sys.contains("Active Default Host: `local`"));
+        assert!(!auto_sys.contains("Current Access Mode: `SOVEREIGN`"));
+
+        // Switching to SOVEREIGN replaces the previous runtime block cleanly (no duplication)
+        // and explicitly preserves the runtime security boundary.
+        super::inject_runtime_access_context(
+            &mut msgs,
+            spavn::tools::AccessMode::Sovereign,
+            spavn::spavn_engine::AgentPhase::Code,
+            "pi",
+        );
+        let sov_sys = msgs[0].content.as_deref().unwrap_or("");
+        assert_eq!(sov_sys.matches("## Runtime Access Mode").count(), 1);
+        assert!(sov_sys.contains("Current Access Mode: `SOVEREIGN`"));
+        assert!(sov_sys.contains("Active Default Host: `pi`"));
+        assert!(sov_sys.contains("superseded"));
+        assert!(sov_sys.contains("Security boundary"));
     }
 }

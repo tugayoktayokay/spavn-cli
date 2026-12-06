@@ -890,6 +890,9 @@ pub(crate) fn prompt_user_approval(
     action_title: &str,
     detail: &str,
 ) -> bool {
+    if !ctx.can_prompt {
+        return false;
+    }
     match ctx.approver.ask(action_title, detail, ctx.access) {
         ApprovalAnswer::Approve => true,
         ApprovalAnswer::Deny => false,

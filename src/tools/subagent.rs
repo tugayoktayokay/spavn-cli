@@ -663,6 +663,7 @@ pub fn run_single_subagent(
     );
     sub_ctx.policy.protected = parent_ctx.policy.protected.clone();
     sub_ctx.policy.home = parent_ctx.policy.home.clone();
+    sub_ctx.sandbox = parent_ctx.sandbox;
     sub_ctx.can_prompt = false;
     sub_ctx.current_model = resolved_model.clone();
     // Filter tools for this agent kind
@@ -1073,6 +1074,15 @@ pub fn exec_subagent(ctx: &mut ToolContext, args: &Value) -> String {
         Ok(t) => t,
         Err(e) => return e,
     };
+    if ctx.phase == crate::spavn_engine::AgentPhase::Plan
+        && tasks.iter().any(|t| t.kind == AgentKind::Worker)
+    {
+        return crate::config::tr_en(
+            "subagent: worker ajanları PLAN (salt-okunur) fazında çalışamaz. Uygulama fazına geçin (/plan) veya kind=scout kullanın.",
+            "subagent: worker agents cannot run in PLAN (read-only) phase. Switch to CODE phase (/plan) or use kind=scout.",
+        )
+        .to_string();
+    }
     if ctx.access == AccessMode::Safe && tasks.iter().any(|t| t.kind == AgentKind::Worker) {
         return crate::config::tr_en(
             "subagent: worker ajanları SAFE modda çalışamaz (arka plandaki ajan onay isteyemez). Erişimi AUTO/SOVEREIGN yapın veya kind=scout kullanın.",
@@ -1399,7 +1409,7 @@ mod tests {
             AccessMode::Auto,
             "local".to_string(),
             temp_dir.clone(),
-            crate::spavn_engine::AgentPhase::Plan,
+            crate::spavn_engine::AgentPhase::Code,
         );
 
         let args = json!({
@@ -1414,6 +1424,20 @@ mod tests {
             out.contains("multiple worker tasks in a non-git workspace are not supported"),
             "Expected refusal for multi-worker in non-git workspace, got: {}",
             out
+        );
+
+        // PLAN phase must refuse worker tasks regardless of access mode.
+        let mut plan_ctx = ToolContext::new(
+            AccessMode::Sovereign,
+            "local".to_string(),
+            temp_dir.clone(),
+            crate::spavn_engine::AgentPhase::Plan,
+        );
+        let plan_out = exec_subagent(&mut plan_ctx, &args);
+        assert!(
+            plan_out.contains("PLAN"),
+            "Expected PLAN phase refusal for worker tasks, got: {}",
+            plan_out
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);

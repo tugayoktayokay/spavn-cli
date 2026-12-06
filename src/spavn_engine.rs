@@ -251,39 +251,18 @@ fn starts_a_word(text: &str, kw: &str) -> bool {
 /// product research, bare URLs), so callers avoid injecting `[SPAVN ROLE: CODER]` into non-coding turns.
 pub fn dispatch_optional_role_from_prompt(prompt: &str) -> Option<AgentRoleKey> {
     // URLs carry file names and query strings (`Test%20Bulgular.xlsx`), not intent.
+    // Normalize Turkish dotted capital 'İ' (which Rust lowers to "i\u{307}") before keyword matching.
     let lower = prompt
+        .replace('İ', "i")
         .to_lowercase()
+        .replace('\u{307}', "")
         .split_whitespace()
         .filter(|w| !w.contains("://") && !w.starts_with("www."))
         .collect::<Vec<_>>()
         .join(" ");
+    // Security and Reviewer take priority over Coder on 1-1 ties (e.g. "fix security bug"),
+    // while Coder precedes Test/Docs/Refactor so combined "fix and add test" routes to Coder.
     let rules: &[(AgentRoleKey, &[&str])] = &[
-        (
-            AgentRoleKey::Coder,
-            &[
-                "düzelt",
-                "kodla",
-                "uygula",
-                "çöz",
-                "geliştir",
-                "implement",
-                "fix",
-                "patch",
-                "build",
-            ],
-        ),
-        (
-            AgentRoleKey::Reviewer,
-            &[
-                "review",
-                "incele",
-                "denetle",
-                "audit",
-                "gözden geçir",
-                "kontrol et",
-                "değerlendir",
-            ],
-        ),
         (
             AgentRoleKey::Security,
             &[
@@ -299,6 +278,32 @@ pub fn dispatch_optional_role_from_prompt(prompt: &str) -> Option<AgentRoleKey> 
                 "csrf",
                 "yetki",
                 "auth",
+            ],
+        ),
+        (
+            AgentRoleKey::Reviewer,
+            &[
+                "review",
+                "incele",
+                "denetle",
+                "audit",
+                "gözden geçir",
+                "kontrol et",
+                "değerlendir",
+            ],
+        ),
+        (
+            AgentRoleKey::Coder,
+            &[
+                "düzelt",
+                "kodla",
+                "uygula",
+                "çöz",
+                "geliştir",
+                "implement",
+                "fix",
+                "patch",
+                "build",
             ],
         ),
         (
@@ -346,6 +351,41 @@ pub fn dispatch_optional_role_from_prompt(prompt: &str) -> Option<AgentRoleKey> 
         }
     }
     best
+}
+
+/// Applies active phase and role preamble prefixes to a user prompt consistently across CLI and Bridge.
+pub fn decorate_user_prompt(
+    expanded: String,
+    active_role: AgentRoleKey,
+    raw_prompt: &str,
+    phase: AgentPhase,
+) -> (String, Option<AgentRoleKey>) {
+    let optional_role = if active_role == AgentRoleKey::Auto {
+        dispatch_optional_role_from_prompt(raw_prompt)
+    } else {
+        Some(active_role)
+    };
+    let out = if phase == AgentPhase::Plan {
+        if let Some(phase_preamble) = phase.preamble() {
+            if let Some(r) = optional_role.filter(|r| {
+                matches!(
+                    r,
+                    AgentRoleKey::Reviewer | AgentRoleKey::Security | AgentRoleKey::Docs
+                )
+            }) {
+                format!("{}\n{}\n\n{}", phase_preamble, r.preamble(), expanded)
+            } else {
+                format!("{}\n\n{}", phase_preamble, expanded)
+            }
+        } else {
+            expanded
+        }
+    } else if let Some(r) = optional_role {
+        format!("{}\n\n{}", r.preamble(), expanded)
+    } else {
+        expanded
+    };
+    (out, optional_role)
 }
 
 pub fn dispatch_role_from_prompt(prompt: &str) -> AgentRoleKey {
@@ -1570,6 +1610,15 @@ mod engine_tests {
                 "en kritik olan 1 tanesini cerrahi olarak düzeltip testini yaz"
             ),
             AgentRoleKey::Coder
+        );
+        // Turkish capital dotted 'İ' normalizes cleanly and Security beats Coder on 1-1 ties.
+        assert_eq!(
+            dispatch_optional_role_from_prompt("İncele şu modülü"),
+            Some(AgentRoleKey::Reviewer)
+        );
+        assert_eq!(
+            dispatch_optional_role_from_prompt("şu security açığını düzelt"),
+            Some(AgentRoleKey::Security)
         );
     }
 

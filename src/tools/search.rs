@@ -864,7 +864,7 @@ pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
         cmd.args(["-g", file_glob]);
     }
     push_ignore_globs(&mut cmd);
-    cmd.arg(pattern);
+    cmd.args(["-e", pattern, "--"]);
     for p in &resolved_paths {
         cmd.arg(p.as_os_str());
     }
