@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.2.35 (2026-12-06) — Live AccessMode Sync, Tool Security Hardening & Role Dispatch
+
+### Runtime Access & Phase Sync (`src/turn.rs`)
+- **Fix, `SOVEREIGN` / `AUTO` / `SAFE` mode desync**: Injected live `AccessMode`, `AgentPhase` (`PLAN`/`CODE`), and `Active Default Host` ephemerally on every LLM turn via `inject_runtime_access_context()` so switching modes mid-session immediately updates model awareness without invalidating the KV-cache prefix.
+- **Fix, sticky dock drift & Bridge role/phase delivery**: Synchronized sticky dock status on each turn step and wired `decorate_user_prompt()` into `run_bridge()` so Desktop/Bridge sessions receive active role and phase preambles.
+
+### Tool Security Boundaries (`src/tools/`)
+- **Fix, `sqlite3` dot-command RCE (`src/tools/read.rs`)**: Restricted SQLite dot-commands to `.tables`/`.schema` and added `-readonly`.
+- **Fix, `rg` flag injection (`src/tools/search.rs`)**: Passed `-e <pattern> --` to `rg` so patterns starting with `--` cannot inject flags like `--pre=`.
+- **Fix, `browser` `userinfo@` SSRF (`src/tools/browser.rs`)**: Stripped `userinfo@` via `authority.rsplit('@').next()` before host/IP validation.
+- **Fix, sandbox & gate hardening (`src/tools/shell.rs`, `src/tools/eval.rs`, `src/tools/subagent.rs`, `src/tools/lsp.rs`, `src/tools/mod.rs`)**: Evaluated relative `check_bash_gate` paths against `ctx.last_cwd`, blocked remote SSH under `--sandbox`, honored `ctx.sandbox` in `eval` kernel spawning and `subagent` contexts, blocked `worker` subagents in `PLAN` phase, added `AUTO`-mode approval for sensitive `py`/`js` script calls, enforced `enforce_path` in `exec_lsp`, and guarded `prompt_user_approval` when `!ctx.can_prompt`.
+
+### Role Dispatch & HUD (`src/spavn_engine.rs`, `src/main.rs`, `src/session.rs`, `src/hud/cards.rs`)
+- **Fix, Turkish `İ` normalization & tie-breaking**: Normalized dotted `i\u{307}` in role dispatch, prioritized `Security`/`Reviewer` on 1–1 ties with `Coder`, aligned `AUTO` role header badges, and stripped `[ROLE:` prefixes during compaction/recap.
+
 ## v0.2.34 (2026-12-03) — Instant TUI Startup, Disk-Cached MCP Discovery & Non-Blocking Quota
 
 ### Startup Performance & MCP Discovery (`src/tools/mcp_subagent.rs`, `src/memory.rs`, `src/turn.rs`, `src/main.rs`)
