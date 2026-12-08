@@ -726,8 +726,18 @@ pub(crate) fn run_agent_turn(
         &turn_prompt,
         &mut ctx.unlocked_local_tools,
     );
+    struct TurnReasoningEffortGuard;
+    impl Drop for TurnReasoningEffortGuard {
+        fn drop(&mut self) {
+            spavn::router::set_turn_reasoning_effort(None);
+        }
+    }
+    let _reasoning_effort_guard = TurnReasoningEffortGuard;
+
     let mut last_tool_sig = String::new();
     let mut repeat_count = 0usize;
+    let mut tool_failure_streak = 0usize;
+    let mut consecutive_test_failures = 0usize;
     let mut canonical_sig_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     let mut tool_failure_counts: std::collections::HashMap<String, usize> =
@@ -858,7 +868,11 @@ pub(crate) fn run_agent_turn(
             return Ok(());
         }
 
-        let escalated_cloud = endpoint.is_local() && repeat_count >= 2;
+        let escalated_cloud = should_escalate_for_stuck_or_failures(
+            endpoint.is_local(),
+            repeat_count,
+            consecutive_test_failures,
+        );
         let step_endpoint = if escalated_cloud {
             if !quiet {
                 println!(
@@ -914,8 +928,8 @@ pub(crate) fn run_agent_turn(
         total_turn_steps += 1;
         let adaptive_effort = select_adaptive_reasoning_effort(
             failed_tests.is_open(),
-            0,
-            0,
+            tool_failure_streak,
+            repeat_count,
             turn_had_mutations,
             total_turn_steps,
         );
@@ -1536,6 +1550,7 @@ pub(crate) fn run_agent_turn(
                 if let Some(err_sig) =
                     extract_tool_error_signature(&tool_name, &tc.function.arguments, &tool_output)
                 {
+                    tool_failure_streak += 1;
                     let fc = tool_failure_counts.entry(sig_key.clone()).or_insert(0);
                     *fc += 1;
                     let err_entry = tool_failure_counts.entry(err_sig).or_insert(0);
@@ -1547,9 +1562,12 @@ pub(crate) fn run_agent_turn(
                             .or_insert(0);
                         *target_entry = (*target_entry).max(err_c);
                     }
-                } else if !target_hint.is_empty() {
-                    tool_failure_counts
-                        .remove(&format!("err_target:{}:{}", tool_name, target_hint));
+                } else {
+                    tool_failure_streak = 0;
+                    if !target_hint.is_empty() {
+                        tool_failure_counts
+                            .remove(&format!("err_target:{}:{}", tool_name, target_hint));
+                    }
                 }
                 // `ast_grep` rewrites report their files through undo snapshots, not their args.
                 if tool_name == "ast_grep" && tool_output.starts_with("Successfully ") {
@@ -1649,10 +1667,15 @@ pub(crate) fn run_agent_turn(
                         highest_verification_level = cmd_level;
                     }
                     // A failing test after an earlier green run voids that run as proof.
-                    if failed_tests.is_open()
-                        && highest_verification_level > VerificationLevel::Compile
-                    {
-                        highest_verification_level = VerificationLevel::Compile;
+                    if failed_tests.is_open() {
+                        if !succeeded {
+                            consecutive_test_failures += 1;
+                        }
+                        if highest_verification_level > VerificationLevel::Compile {
+                            highest_verification_level = VerificationLevel::Compile;
+                        }
+                    } else if succeeded && cmd_level >= VerificationLevel::Test {
+                        consecutive_test_failures = 0;
                     }
                 }
                 if guard_decision == LoopGuardDecision::Warn

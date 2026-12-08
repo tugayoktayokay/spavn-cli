@@ -422,6 +422,7 @@ fn language_id_for_path(path: &Path) -> &'static str {
 struct FileState {
     version: i64,
     mtime: Option<SystemTime>,
+    content_hash: u64,
 }
 
 /// In-flight request id → channel awaiting its response.
@@ -717,15 +718,17 @@ impl LspClient {
         let content = fs::read_to_string(file_path)
             .map_err(|e| format!("Failed to read {}: {}", file_path.display(), e))?;
         let mtime = fs::metadata(file_path).and_then(|m| m.modified()).ok();
+        let content_hash = super::fnv1a_hash64(content.as_bytes());
 
         let mut open_files = self
             .open_files
             .lock()
             .map_err(|_| "open_files lock poisoned")?;
         if let Some(state) = open_files.get_mut(uri) {
-            if state.mtime != mtime {
+            if state.mtime != mtime || state.content_hash != content_hash {
                 state.version += 1;
                 state.mtime = mtime;
+                state.content_hash = content_hash;
                 let version = state.version;
                 drop(open_files);
 
@@ -746,7 +749,14 @@ impl LspClient {
             }
         } else {
             let lang_id = language_id_for_path(file_path);
-            open_files.insert(uri.to_string(), FileState { version: 1, mtime });
+            open_files.insert(
+                uri.to_string(),
+                FileState {
+                    version: 1,
+                    mtime,
+                    content_hash,
+                },
+            );
             drop(open_files);
 
             self.send_notification(
@@ -1141,13 +1151,27 @@ pub(crate) fn format_warm_diagnostics(diags: &[Value], display_path: &str) -> St
     }
 }
 
-/// Zero-cold-start LSP feedback after `edit`/`write`: if a live LSP client is *already* warm in
-/// `CLIENT_CACHE` for a workspace containing `file_path`, pushes `didChange` and waits up to 600ms
-/// for fresh diagnostics. Never spawns a new language server (returns `""` in 0ms when cold).
+fn server_bin_matches_spec(cached_server_bin: &str, expected_command: &str) -> bool {
+    if cached_server_bin == expected_command {
+        return true;
+    }
+    let cached_name = Path::new(cached_server_bin).file_name();
+    let expected_name = Path::new(expected_command).file_name();
+    cached_name.is_some() && cached_name == expected_name
+}
+
+/// Zero-cold-start LSP feedback after `edit`/`write`: if a live LSP client for `file_path`'s
+/// language is *already* warm in `CLIENT_CACHE` for a workspace containing `file_path`, pushes
+/// `didChange` and waits up to 600ms for fresh diagnostics. Never spawns a new language server
+/// (returns `""` in 0ms when cold or for non-LSP files like `.md`/`.toml`/`.json`).
 pub(crate) fn quick_warm_diagnostics(file_path: &Path) -> String {
     if !file_path.is_file() {
         return String::new();
     }
+    let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let Some(spec) = get_server_spec_for_ext(ext) else {
+        return String::new();
+    };
     let norm_file = normalize_path(file_path);
     let warm_client: Option<(Arc<LspClient>, PathBuf)> = {
         let Ok(guard) = CLIENT_CACHE.lock() else {
@@ -1155,8 +1179,10 @@ pub(crate) fn quick_warm_diagnostics(file_path: &Path) -> String {
         };
         guard.as_ref().and_then(|map| {
             map.iter()
-                .filter(|((_, ws), client)| {
-                    client.is_alive() && norm_file.starts_with(normalize_path(ws))
+                .filter(|((server_bin, ws), client)| {
+                    server_bin_matches_spec(server_bin, &spec.command)
+                        && client.is_alive()
+                        && norm_file.starts_with(normalize_path(ws))
                 })
                 .max_by_key(|((_, ws), _)| ws.as_os_str().len())
                 .map(|((_, ws), client)| (Arc::clone(client), ws.clone()))
@@ -2257,5 +2283,13 @@ fn main() {
         assert!(!out.contains("info hint"));
         // Cold path returns empty immediately without spawning a server.
         assert!(quick_warm_diagnostics(Path::new("/nonexistent/file.rs")).is_empty());
+        assert!(server_bin_matches_spec(
+            "/opt/homebrew/bin/rust-analyzer",
+            "rust-analyzer"
+        ));
+        assert!(!server_bin_matches_spec(
+            "/opt/homebrew/bin/rust-analyzer",
+            "typescript-language-server"
+        ));
     }
 }

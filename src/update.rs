@@ -304,6 +304,25 @@ fn validate_tar_entries(listing: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Rejects tar archives containing symlinks, hardlinks, devices, or FIFOs before `tar -xzf`
+/// so a malicious archive cannot plant a symlink directory (`sub -> /etc`) and traverse out of
+/// the extraction root.
+fn validate_tar_verbose_listing(verbose_listing: &str) -> Result<(), String> {
+    for raw in verbose_listing.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let first = line.chars().next().unwrap_or('?');
+        if !matches!(first, '-' | 'd') {
+            return Err(format!(
+                "unsafe non-regular tar archive entry (type '{first}') rejected: {line}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_archive_checksum(archive: &std::path::Path, sidecar: Option<&str>) -> Result<(), String> {
     let Some(raw_sidecar) = sidecar else {
         return Err(tr_en(
@@ -408,6 +427,22 @@ pub fn fetch_verified_asset_binary() -> Result<PathBuf, AssetError> {
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
     if let Some(ref listing) = listing_out {
         if let Err(reason) = validate_tar_entries(listing) {
+            let _ = std::fs::remove_dir_all(&base);
+            return Err(AssetError::ChecksumMismatch(reason));
+        }
+    } else {
+        let _ = std::fs::remove_dir_all(&base);
+        return Err(AssetError::Unavailable);
+    }
+
+    let verbose_out = std::process::Command::new("tar")
+        .args(["-tvzf", tarball.to_string_lossy().as_ref()])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    if let Some(ref verbose) = verbose_out {
+        if let Err(reason) = validate_tar_verbose_listing(verbose) {
             let _ = std::fs::remove_dir_all(&base);
             return Err(AssetError::ChecksumMismatch(reason));
         }
@@ -967,6 +1002,18 @@ pkg/spavn
         assert!(validate_tar_entries(
             "/etc/passwd
 "
+        )
+        .is_err());
+        assert!(validate_tar_verbose_listing(
+            "drwxr-xr-x  0 root root      0 Dec  8 21:00 pkg/\n-rwxr-xr-x  0 root root 102400 Dec  8 21:00 pkg/spavn\n"
+        )
+        .is_ok());
+        assert!(validate_tar_verbose_listing(
+            "lrwxr-xr-x  0 root root      0 Dec  8 21:00 sub -> /etc\n"
+        )
+        .is_err());
+        assert!(validate_tar_verbose_listing(
+            "hrwxr-xr-x  0 root root      0 Dec  8 21:00 evil link to /etc/passwd\n"
         )
         .is_err());
         assert!(verify_archive_checksum(

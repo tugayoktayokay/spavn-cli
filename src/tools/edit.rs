@@ -265,9 +265,14 @@ fn rank_project_files_by_importance(root: &Path, files: &mut [PathBuf]) {
     {
         if out.status.success() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some(rel) = line.get(3..).map(str::trim) {
-                    if !rel.is_empty() {
-                        *git_scores.entry(rel.to_string()).or_insert(0) += 25;
+                if let Some(raw_rel) = line.get(3..).map(str::trim) {
+                    let target = raw_rel
+                        .split_once(" -> ")
+                        .map(|(_, dst)| dst.trim())
+                        .unwrap_or(raw_rel)
+                        .trim_matches('"');
+                    if !target.is_empty() {
+                        *git_scores.entry(target.to_string()).or_insert(0) += 25;
                     }
                 }
             }
@@ -349,14 +354,14 @@ pub fn build_live_project_signatures(cwd: &str) -> String {
     }
     let mut files: Vec<PathBuf> = Vec::new();
     fn collect_src_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-        if depth > 4 || out.len() >= 80 {
+        if depth > 4 || out.len() >= 300 {
             return;
         }
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
-            if out.len() >= 80 {
+            if out.len() >= 300 {
                 break;
             }
             let p = entry.path();
@@ -1739,8 +1744,10 @@ pub(crate) fn exec_edit(ctx: &mut ToolContext, args: &Value) -> String {
                 &ctx.current_prompt,
             );
             let mut diag = run_instant_syntax_check(&resolved_target, &working);
-            if split_remote_prefix(raw_path).is_none() {
-                diag.push_str(&super::lsp::quick_warm_diagnostics(&expand_tilde(raw_path)));
+            if split_remote_prefix(&resolved_target).is_none() {
+                diag.push_str(&super::lsp::quick_warm_diagnostics(&expand_tilde(
+                    &resolved_target,
+                )));
             }
             let stub_warn = if split_remote_prefix(raw_path).is_none() {
                 instant_stub_warning(&expand_tilde(raw_path), &working, &combined_new)
@@ -1957,8 +1964,10 @@ fn exec_edit_single_with_range(
                 &ctx.current_prompt,
             );
             let mut diag = run_instant_syntax_check(&resolved_target, &updated);
-            if split_remote_prefix(raw_path).is_none() {
-                diag.push_str(&super::lsp::quick_warm_diagnostics(&expand_tilde(raw_path)));
+            if split_remote_prefix(&resolved_target).is_none() {
+                diag.push_str(&super::lsp::quick_warm_diagnostics(&expand_tilde(
+                    &resolved_target,
+                )));
             }
             let stub_warn = if split_remote_prefix(raw_path).is_none() {
                 instant_stub_warning(&expand_tilde(raw_path), &updated, &eff_new)
@@ -2639,9 +2648,9 @@ pub(crate) fn exec_write(ctx: &mut ToolContext, args: &Value) -> String {
                 &ctx.current_prompt,
             );
             let mut diag = run_instant_syntax_check(&resolved_target, content);
-            if split_remote_prefix(&raw_path).is_none() {
+            if split_remote_prefix(&resolved_target).is_none() {
                 diag.push_str(&super::lsp::quick_warm_diagnostics(&expand_tilde(
-                    &raw_path,
+                    &resolved_target,
                 )));
             }
             let stub_warn = if split_remote_prefix(&raw_path).is_none() {

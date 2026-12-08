@@ -152,8 +152,24 @@ function isBlockedBrowserRequestUrl(raw) {
       return true;
     }
   }
-  if (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:169.254.") || h.startsWith("::ffff:10.") || h.startsWith("::ffff:192.168.")) {
-    return true;
+  if (h.includes(":")) {
+    if (h === "::" || h === "0:0:0:0:0:0:0:0") return true;
+    if (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return true;
+    const v4Hex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (v4Hex) {
+      const hi = parseInt(v4Hex[1], 16);
+      const a = (hi >> 8) & 0xff, b = hi & 0xff;
+      if (a === 0 || a === 10 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b < 128)) {
+        return true;
+      }
+    }
+    const v4Dot = h.match(/^::ffff:(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+    if (v4Dot) {
+      const [a, b] = [Number(v4Dot[1]), Number(v4Dot[2])];
+      if (a === 0 || a === 10 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b < 128)) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -756,5 +772,37 @@ mod tests {
         ));
         shutdown_browser();
         assert!(BROWSER_SESSION.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn cdp_ssrf_guard_blocks_ipv4_mapped_ipv6_and_allows_fc_fd_public_domains() {
+        let has_node = Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_node {
+            return;
+        }
+        let start = PERSISTENT_CDP_DRIVER_JS
+            .find("function isBlockedBrowserRequestUrl")
+            .expect("guard function present");
+        let end = PERSISTENT_CDP_DRIVER_JS
+            .find("async function bootChrome()")
+            .expect("bootChrome present");
+        let fn_src = &PERSISTENT_CDP_DRIVER_JS[start..end];
+        let script = format!(
+            "{fn_src}\nconst cases = [\n  ['https://fdroid.org/', false],\n  ['https://fcdn.example.com/a.js', false],\n  ['http://localhost:3000/', false],\n  ['http://[::ffff:169.254.169.254]/latest/meta-data/', true],\n  ['http://[::ffff:10.0.0.1]/', true],\n  ['http://[::ffff:172.16.0.1]/', true],\n  ['http://[::ffff:192.168.1.1]/', true],\n  ['http://[::ffff:100.64.0.1]/', true],\n  ['http://[::ffff:0.0.0.1]/', true],\n  ['http://[::]/', true],\n  ['http://[fd00::1]/', true],\n  ['http://[fe80::1]/', true],\n];\nfor (const [u, expected] of cases) {{\n  const got = isBlockedBrowserRequestUrl(u);\n  if (got !== expected) {{\n    console.error('FAIL', u, 'expected', expected, 'got', got);\n    process.exit(1);\n  }}\n}}\nconsole.log('OK');\n"
+        );
+        let out = Command::new("node")
+            .args(["-e", &script])
+            .output()
+            .expect("run node");
+        assert!(
+            out.status.success(),
+            "cdp ssrf test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
