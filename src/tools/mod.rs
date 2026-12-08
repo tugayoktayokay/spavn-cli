@@ -27,7 +27,10 @@ pub(crate) use eval::*;
 pub(crate) use find::*;
 pub(crate) use mcp_subagent::*;
 pub(crate) use read::*;
-pub use schema::{tool_definitions, tool_definitions_for_phase, tool_definitions_for_turn};
+pub use schema::{
+    tool_definitions, tool_definitions_for_phase, tool_definitions_for_turn,
+    tool_definitions_for_turn_with_session,
+};
 pub(crate) use search::*;
 pub(crate) use shell::*;
 pub use shell::{
@@ -133,6 +136,9 @@ pub struct ToolContext {
     /// When true (`--sandbox` / `SPAVN_SANDBOX=1`), local shell/script commands run inside an
     /// OS sandbox (macOS `sandbox-exec` / Linux `bwrap`) with provider API keys scrubbed from env.
     pub sandbox: bool,
+    /// Monotonic set of optional tool names unlocked for local models during this session.
+    /// Keeping unlocked tools sticky prevents KV-prefix cache invalidation between turns.
+    pub unlocked_local_tools: std::collections::BTreeSet<String>,
 }
 
 pub(crate) fn fnv1a_hash64(bytes: &[u8]) -> u64 {
@@ -169,6 +175,7 @@ impl ToolContext {
             approver: crate::approval::terminal(),
             can_prompt: true,
             sandbox: false,
+            unlocked_local_tools: std::collections::BTreeSet::new(),
         }
     }
 
@@ -1207,4 +1214,11 @@ pub fn phase_locked_tool(name: &str) -> bool {
             | "python"
             | "notebook"
     )
+}
+
+/// Cleanly shuts down persistent background tool helpers (headless browser, eval kernels)
+/// before the CLI exits so no orphan child processes or temp profile dirs remain.
+pub fn shutdown_persistent_tools() {
+    browser::shutdown_browser();
+    eval::shutdown_kernels();
 }

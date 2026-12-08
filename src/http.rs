@@ -19,6 +19,46 @@ pub fn agent_stream() -> ureq::Agent {
 /// ureq's automatic redirect following (default: 10 hops) validated nothing but the URL the
 /// caller typed, so `evil.example` could answer `302 → http://169.254.169.254/…` and the
 /// metadata service was reached on the second hop. Returns the final response.
+/// Resolves a redirect `Location` header (absolute, protocol-relative, root-relative, query-only,
+/// or path-relative) against the `base` URL so manual redirect following does not reject valid
+/// relative locations such as `Location: /docs/v2`.
+pub(crate) fn resolve_redirect_url(base: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return None;
+    }
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Some(loc.to_string());
+    }
+    let scheme_end = base.find("://")?;
+    let scheme = &base[..scheme_end];
+    if loc.starts_with("//") {
+        return Some(format!("{scheme}:{loc}"));
+    }
+    let after_scheme = &base[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let origin = &base[..scheme_end + 3 + authority_end];
+    if loc.starts_with('/') {
+        return Some(format!("{origin}{loc}"));
+    }
+    let base_no_frag = base.split('#').next().unwrap_or(base);
+    if loc.starts_with('#') {
+        return Some(format!("{base_no_frag}{loc}"));
+    }
+    let base_no_query = base_no_frag.split('?').next().unwrap_or(base_no_frag);
+    if loc.starts_with('?') {
+        return Some(format!("{base_no_query}{loc}"));
+    }
+    let path_part = &base_no_query[origin.len()..];
+    let dir = match path_part.rfind('/') {
+        Some(idx) => &path_part[..=idx],
+        None => "/",
+    };
+    Some(format!("{origin}{dir}{loc}"))
+}
+
 fn call_with_manual_redirects(
     agent: &ureq::Agent,
     mut url: String,
@@ -44,7 +84,7 @@ fn call_with_manual_redirects(
             .map(|s| s.to_string());
 
         if follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let Some(next) = location else {
+            let Some(raw_next) = location else {
                 let text = response.body_mut().read_to_string().unwrap_or_default();
                 return Ok((status, text));
             };
@@ -52,6 +92,8 @@ fn call_with_manual_redirects(
             if hops > MAX_HOPS {
                 return Err(format!("redirect limit exceeded (>{MAX_HOPS})"));
             }
+            let next = resolve_redirect_url(&url, &raw_next)
+                .ok_or_else(|| format!("redirect location could not be resolved: {raw_next}"))?;
             if crate::guard::egress_is_blocked(&next) {
                 return Err(format!(
                     "redirect to a non-public address refused: {}",
@@ -244,7 +286,7 @@ pub fn get_bytes_public(
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let Some(next) = location else {
+            let Some(raw_next) = location else {
                 let ct = response
                     .headers()
                     .get("content-type")
@@ -263,6 +305,8 @@ pub fn get_bytes_public(
             if hops > MAX_HOPS {
                 return Err(format!("redirect limit exceeded (>{MAX_HOPS})"));
             }
+            let next = resolve_redirect_url(&current, &raw_next)
+                .ok_or_else(|| format!("redirect location could not be resolved: {raw_next}"))?;
             if crate::guard::egress_is_blocked(&next) {
                 return Err(format!("redirect to a non-public address refused: {next}"));
             }
@@ -290,6 +334,32 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn resolve_redirect_url_handles_relative_and_protocol_relative_locations() {
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b?x=1", "/docs/v2").as_deref(),
+            Some("https://example.com/docs/v2")
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b", "c/d").as_deref(),
+            Some("https://example.com/a/c/d")
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b?old=1", "?new=2").as_deref(),
+            Some("https://example.com/a/b?new=2")
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a", "//cdn.example.com/x.js").as_deref(),
+            Some("https://cdn.example.com/x.js")
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a", "http://127.0.0.1/secret").as_deref(),
+            Some("http://127.0.0.1/secret")
+        );
+        let resolved = resolve_redirect_url("https://example.com/old", "/new").unwrap();
+        assert!(!crate::guard::egress_is_blocked(&resolved));
+    }
 
     #[test]
     fn an_unattended_fetch_never_reaches_loopback() {

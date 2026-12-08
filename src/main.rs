@@ -4,9 +4,9 @@ use turn::*;
 use spavn::config::{load_user_config, tr_en};
 use spavn::hud;
 use spavn::hud::{
-    draw_bottom_dock, interactive_select_session,
-    interactive_select_slash_command, read_bottom_dock_input, render_welcome_header,
-    reset_scroll_region, setup_scroll_region, PromptEvent,
+    draw_bottom_dock, interactive_select_session, interactive_select_slash_command,
+    read_bottom_dock_input, render_welcome_header, reset_scroll_region, setup_scroll_region,
+    PromptEvent,
 };
 use spavn::memory::{cached_system_prompt, current_workdir};
 use spavn::router::{resolve_endpoint, ChatMessage};
@@ -33,9 +33,18 @@ const YELLOW: &str = "\x1b[33m";
 const RED: &str = "\x1b[31m";
 const RESET: &str = "\x1b[0m";
 
+struct PersistentToolShutdownGuard;
+impl Drop for PersistentToolShutdownGuard {
+    fn drop(&mut self) {
+        spavn::tools::shutdown_persistent_tools();
+    }
+}
+
 fn main() {
+    let _tool_shutdown_guard = PersistentToolShutdownGuard;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        spavn::tools::shutdown_persistent_tools();
         reset_scroll_region();
         hud::restore_window_title();
         default_hook(info);

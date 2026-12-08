@@ -195,19 +195,45 @@ pub fn append_message(path: &PathBuf, msg: &ChatMessage) {
     }
 }
 
+static SESSION_REWRITE_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Atomically rewrites a session JSONL file via a sibling temporary file + `fs::rename`,
+/// so a crash or full disk during `/compact` never leaves a truncated or zeroed session file.
 pub fn rewrite_session(path: &PathBuf, messages: &[ChatMessage]) {
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)
-    {
-        secure_file(path);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let _ = fs::create_dir_all(parent);
+    let seq = SESSION_REWRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("session.jsonl");
+    let tmp_path = parent.join(format!(".{}.{}.{}.tmp", fname, std::process::id(), seq));
+
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         for msg in messages {
             if let Ok(line) = serde_json::to_string(msg) {
-                let _ = writeln!(file, "{}", line);
+                writeln!(file, "{}", line)?;
             }
         }
+        file.flush()?;
+        Ok(())
+    })();
+
+    if write_res.is_ok() {
+        secure_file(&tmp_path);
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_path);
     }
 }
 
@@ -1871,6 +1897,39 @@ mod tests {
         assert!(should_use_llm_compact(&local, Some("formulas")));
         assert!(!should_use_llm_compact(&free, None));
         assert!(should_use_llm_compact(&free, Some("formulas")));
+    }
+
+    #[test]
+    fn rewrite_session_is_atomic_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("spavn-sess-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let session = dir.join("session-test.jsonl");
+        let msgs = vec![
+            ChatMessage::user("first".to_string()),
+            ChatMessage::user("second".to_string()),
+        ];
+        rewrite_session(&session, &msgs);
+        let loaded = load_session(&session);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].content.as_deref(), Some("first"));
+        assert_eq!(loaded[1].content.as_deref(), Some("second"));
+
+        // No leftover .tmp files in the directory.
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&session).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "session file must be 0600, got {:o}", mode);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

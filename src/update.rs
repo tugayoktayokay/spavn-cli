@@ -280,13 +280,37 @@ fn parse_sha256_sidecar(raw: &str) -> Option<String> {
     }
 }
 
-/// Validates `archive` against an optional `.sha256` sidecar body.
+/// Validates `archive` against a required `.sha256` sidecar body (fail-closed).
 ///
-/// Matches `install.sh`: when a sidecar is present, the archive must parse and match its digest;
-/// when no sidecar was published (`None`), verification is skipped so custom mirrors still work.
+/// Missing or unreadable sidecars are rejected so a transient 404 or network downgrade cannot
+/// bypass integrity verification.
+/// Rejects tar archives containing absolute paths or parent-directory traversal (`..`) entries
+/// (tar-slip defense) before invoking `tar -xzf`.
+fn validate_tar_entries(listing: &str) -> Result<(), String> {
+    for raw in listing.lines() {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.starts_with('/') || entry.starts_with('\\') {
+            return Err(format!("unsafe absolute archive entry rejected: {entry}"));
+        }
+        if entry.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(format!(
+                "unsafe path traversal archive entry rejected: {entry}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_archive_checksum(archive: &std::path::Path, sidecar: Option<&str>) -> Result<(), String> {
     let Some(raw_sidecar) = sidecar else {
-        return Ok(());
+        return Err(tr_en(
+            "SHA-256 doğrulama dosyası (.sha256) indirilemedi; arşiv güvenlik nedeniyle reddedildi.",
+            "SHA-256 checksum sidecar (.sha256) could not be fetched; archive rejected (fail-closed).",
+        )
+        .to_string());
     };
     let Some(expected) = parse_sha256_sidecar(raw_sidecar) else {
         return Err(tr_en(
@@ -327,7 +351,16 @@ pub fn fetch_verified_asset_binary() -> Result<PathBuf, AssetError> {
     let sidecar_path = base.join("spavn.tar.gz.sha256");
 
     let downloaded = std::process::Command::new("curl")
-        .args(["-fsSL", &url, "-o", tarball.to_string_lossy().as_ref()])
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "120",
+            &url,
+            "-o",
+            tarball.to_string_lossy().as_ref(),
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -343,6 +376,10 @@ pub fn fetch_verified_asset_binary() -> Result<PathBuf, AssetError> {
     let sidecar_ok = std::process::Command::new("curl")
         .args([
             "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "20",
             &sidecar_url,
             "-o",
             sidecar_path.to_string_lossy().as_ref(),
@@ -363,6 +400,22 @@ pub fn fetch_verified_asset_binary() -> Result<PathBuf, AssetError> {
         return Err(AssetError::ChecksumMismatch(reason));
     }
 
+    let listing_out = std::process::Command::new("tar")
+        .args(["-tzf", tarball.to_string_lossy().as_ref()])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    if let Some(ref listing) = listing_out {
+        if let Err(reason) = validate_tar_entries(listing) {
+            let _ = std::fs::remove_dir_all(&base);
+            return Err(AssetError::ChecksumMismatch(reason));
+        }
+    } else {
+        let _ = std::fs::remove_dir_all(&base);
+        return Err(AssetError::Unavailable);
+    }
+
     let extracted = std::process::Command::new("tar")
         .args([
             "-xzf",
@@ -378,6 +431,15 @@ pub fn fetch_verified_asset_binary() -> Result<PathBuf, AssetError> {
 
     let bin_src = if extracted {
         if let Some(found) = find_binary(&base) {
+            let is_symlink = std::fs::symlink_metadata(&found)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+            if is_symlink {
+                let _ = std::fs::remove_dir_all(&base);
+                return Err(AssetError::ChecksumMismatch(
+                    "archive binary entry is a symlink; rejected".to_string(),
+                ));
+            }
             let staged_out = std::env::temp_dir().join(format!(
                 "spavn-update-bin-{}-{}",
                 std::process::id(),
@@ -387,6 +449,14 @@ pub fn fetch_verified_asset_binary() -> Result<PathBuf, AssetError> {
                     .as_nanos()
             ));
             if std::fs::copy(&found, &staged_out).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &staged_out,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
                 Ok(staged_out)
             } else {
                 Err(AssetError::Unavailable)
@@ -874,7 +944,31 @@ mod tests {
         let digest = sha256_hex(b"spavn archive payload");
         let sidecar = format!("{digest}  spavn-aarch64-apple-darwin.tar.gz\n");
         assert!(verify_archive_checksum(&tmp, Some(&sidecar)).is_ok());
-        assert!(verify_archive_checksum(&tmp, None).is_ok());
+        assert!(
+            verify_archive_checksum(&tmp, None).is_err(),
+            "missing .sha256 sidecar must fail closed"
+        );
+        assert!(validate_tar_entries(
+            "spavn
+pkg/spavn
+"
+        )
+        .is_ok());
+        assert!(validate_tar_entries(
+            "../evil
+"
+        )
+        .is_err());
+        assert!(validate_tar_entries(
+            "pkg/../../evil
+"
+        )
+        .is_err());
+        assert!(validate_tar_entries(
+            "/etc/passwd
+"
+        )
+        .is_err());
         assert!(verify_archive_checksum(
             &tmp,
             Some("0000000000000000000000000000000000000000000000000000000000000000  spavn.tar.gz")

@@ -135,33 +135,60 @@ function send(method, params = {}) {
   });
 }
 
+function isBlockedBrowserRequestUrl(raw) {
+  if (!raw || typeof raw !== "string") return false;
+  if (raw === "about:blank" || raw.startsWith("data:") || raw.startsWith("blob:")) return false;
+  let u;
+  try { u = new URL(raw); } catch { return true; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return true;
+  const h = u.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!h) return true;
+  if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h.endsWith(".localhost")) return false;
+  if (h === "metadata.google.internal" || h.endsWith(".internal") || h.endsWith(".corp") || h.endsWith(".lan")) return true;
+  const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 0 || a === 10 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b < 128)) {
+      return true;
+    }
+  }
+  if (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:169.254.") || h.startsWith("::ffff:10.") || h.startsWith("::ffff:192.168.")) {
+    return true;
+  }
+  return false;
+}
+
 async function bootChrome() {
-  chrome = spawn(chromePath, [
+  const chromeArgs = [
     "--headless=new",
     "--disable-gpu",
-    "--no-sandbox",
     "--disable-dev-shm-usage",
     "--remote-debugging-port=0",
     `--user-data-dir=${userDataDir}`,
     "--window-size=1280,900",
     "about:blank",
-  ], { stdio: ["ignore", "ignore", "pipe"] });
+  ];
+  if (process.platform === "linux" && (process.env.SPAVN_CHROME_NO_SANDBOX === "1" || (typeof process.getuid === "function" && process.getuid() === 0))) {
+    chromeArgs.splice(2, 0, "--no-sandbox");
+  }
+  chrome = spawn(chromePath, chromeArgs, { stdio: ["ignore", "ignore", "pipe"] });
 
   let wsUrl = null;
   const deadline = Date.now() + 15000;
   await new Promise((resolve, reject) => {
     let buf = "";
-    chrome.stderr.on("data", (chunk) => {
-      buf += chunk.toString();
-      const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (m) { wsUrl = m[1]; resolve(); }
-    });
-    chrome.on("exit", (code) => {
-      if (!wsUrl) reject(new Error(`Chrome exited early (${code}): ${buf.slice(0, 300)}`));
-    });
     const timer = setInterval(() => {
       if (Date.now() > deadline) { clearInterval(timer); reject(new Error("Timed out waiting for Chrome CDP")); }
     }, 200);
+    chrome.stderr.on("data", (chunk) => {
+      buf += chunk.toString();
+      const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) { wsUrl = m[1]; clearInterval(timer); resolve(); }
+    });
+    chrome.on("exit", (code) => {
+      clearInterval(timer);
+      if (!wsUrl) reject(new Error(`Chrome exited early (${code}): ${buf.slice(0, 300)}`));
+    });
   });
 
   const port = new URL(wsUrl).port;
@@ -175,6 +202,15 @@ async function bootChrome() {
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
   ws.onmessage = (ev) => {
     const msg = JSON.parse(typeof ev.data === "string" ? ev.data : ev.data.toString());
+    if (msg.method === "Fetch.requestPaused" && msg.params && msg.params.requestId) {
+      const reqUrl = msg.params.request && msg.params.request.url;
+      if (isBlockedBrowserRequestUrl(reqUrl)) {
+        send("Fetch.failRequest", { requestId: msg.params.requestId, errorReason: "AccessDenied" }).catch(() => {});
+      } else {
+        send("Fetch.continueRequest", { requestId: msg.params.requestId }).catch(() => {});
+      }
+      return;
+    }
     if (msg.id && pending.has(msg.id)) {
       const { res, rej } = pending.get(msg.id);
       pending.delete(msg.id);
@@ -184,6 +220,7 @@ async function bootChrome() {
   };
   await send("Page.enable");
   await send("Runtime.enable");
+  await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
 }
 
 async function handleReq(cfg) {
@@ -359,6 +396,15 @@ impl BrowserSession {
 }
 
 static BROWSER_SESSION: Mutex<Option<BrowserSession>> = Mutex::new(None);
+
+/// Terminates any persistent headless browser session cleanly on process exit.
+pub fn shutdown_browser() {
+    if let Ok(mut guard) = BROWSER_SESSION.lock() {
+        if let Some(sess) = guard.take() {
+            sess.kill();
+        }
+    }
+}
 
 fn run_chrome_direct_screenshot(
     chrome: &str,
@@ -695,5 +741,20 @@ mod tests {
         assert!(validate_browser_url("http://127.0.0.1:8080").is_ok());
         assert!(validate_browser_url("file:///etc/passwd").is_err());
         assert!(validate_browser_url("http://169.254.169.254/latest/meta-data/").is_err());
+    }
+
+    #[test]
+    fn cdp_driver_enforces_fetch_ssrf_guard_and_clears_boot_timer() {
+        assert!(PERSISTENT_CDP_DRIVER_JS.contains("Fetch.enable"));
+        assert!(PERSISTENT_CDP_DRIVER_JS.contains("Fetch.requestPaused"));
+        assert!(PERSISTENT_CDP_DRIVER_JS.contains("Fetch.failRequest"));
+        assert!(PERSISTENT_CDP_DRIVER_JS.contains("isBlockedBrowserRequestUrl"));
+        assert!(PERSISTENT_CDP_DRIVER_JS.contains("clearInterval(timer); resolve();"));
+        assert!(!PERSISTENT_CDP_DRIVER_JS.contains(
+            r#""--disable-gpu",
+    "--no-sandbox","#
+        ));
+        shutdown_browser();
+        assert!(BROWSER_SESSION.lock().unwrap().is_none());
     }
 }

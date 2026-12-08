@@ -1466,7 +1466,7 @@ mod harness_intelligence_tests {
             .collect();
         assert_eq!(
             names,
-            vec!["read", "edit", "write", "bash", "search", "glob", "memory", "web"]
+            vec!["read", "edit", "write", "bash", "search", "glob", "memory", "web", "lsp", "find"]
         );
 
         let with_mem_and_web = tool_definitions_for_turn(
@@ -1787,7 +1787,14 @@ mod harness_intelligence_tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert_eq!(req, vec!["path", "old_text", "new_text"]);
+        assert_eq!(req, vec!["path"]);
+        assert!(
+            local_edit["function"]["parameters"]["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("edits"),
+            "local edit should expose atomic multi-hunk edits array"
+        );
 
         let cloud_tools =
             tool_definitions_for_turn(AgentPhase::Code, false, "fix bug in parser.rs");

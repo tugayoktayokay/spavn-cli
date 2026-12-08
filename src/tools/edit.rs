@@ -250,6 +250,98 @@ pub(crate) fn first_n_diagnostic_lines(out: &[u8], err: &[u8], max_lines: usize)
         .join("\n")
 }
 
+/// Scores and ranks candidate source files by graph centrality (cross-file import/module
+/// references), git recency/dirty status, and entry-point role so the bounded Repo Map budget
+/// always prioritizes the most important and active files over arbitrary alphabetical order.
+fn rank_project_files_by_importance(root: &Path, files: &mut [PathBuf]) {
+    if files.len() <= 1 {
+        return;
+    }
+    let mut git_scores: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if let Ok(out) = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(rel) = line.get(3..).map(str::trim) {
+                    if !rel.is_empty() {
+                        *git_scores.entry(rel.to_string()).or_insert(0) += 25;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(out) = Command::new("git")
+        .args(["log", "-n", "20", "--name-only", "--pretty=format:"])
+        .current_dir(root)
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let rel = line.trim();
+                if !rel.is_empty() {
+                    *git_scores.entry(rel.to_string()).or_insert(0) += 3;
+                }
+            }
+        }
+    }
+
+    // Read lightweight headers (first 4KB) once to count cross-file module/import references.
+    let contents: Vec<(String, String)> = files
+        .iter()
+        .map(|f| {
+            let rel = f
+                .strip_prefix(root)
+                .unwrap_or(f)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let head = fs::read_to_string(f)
+                .map(|s| s.chars().take(4096).collect::<String>())
+                .unwrap_or_default();
+            (rel, head)
+        })
+        .collect();
+
+    let mut scores: std::collections::HashMap<PathBuf, usize> =
+        std::collections::HashMap::with_capacity(files.len());
+    for (idx, f) in files.iter().enumerate() {
+        let rel = &contents[idx].0;
+        let mut score = git_scores.get(rel).copied().unwrap_or(0);
+        let stem = f
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        if matches!(
+            stem.as_str(),
+            "main" | "lib" | "mod" | "index" | "app" | "turn" | "harness"
+        ) {
+            score += 8;
+        }
+        if is_test_or_fixture_path(f) {
+            score = score.saturating_sub(6);
+        }
+        if stem.len() >= 3 && !matches!(stem.as_str(), "mod" | "lib" | "main" | "index") {
+            let mut ref_count = 0usize;
+            for (other_idx, (_, other_head)) in contents.iter().enumerate() {
+                if other_idx != idx && other_head.contains(&stem) {
+                    ref_count += 1;
+                }
+            }
+            score += ref_count * 4;
+        }
+        scores.insert(f.clone(), score);
+    }
+
+    files.sort_by(|a, b| {
+        let sa = scores.get(a).copied().unwrap_or(0);
+        let sb = scores.get(b).copied().unwrap_or(0);
+        sb.cmp(&sa).then_with(|| a.cmp(b))
+    });
+}
+
 pub fn build_live_project_signatures(cwd: &str) -> String {
     let root = expand_tilde(cwd);
     if !root.is_dir() {
@@ -257,14 +349,14 @@ pub fn build_live_project_signatures(cwd: &str) -> String {
     }
     let mut files: Vec<PathBuf> = Vec::new();
     fn collect_src_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-        if depth > 3 || out.len() >= 24 {
+        if depth > 4 || out.len() >= 80 {
             return;
         }
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
-            if out.len() >= 24 {
+            if out.len() >= 80 {
                 break;
             }
             let p = entry.path();
@@ -288,7 +380,7 @@ pub fn build_live_project_signatures(cwd: &str) -> String {
         }
     }
     collect_src_files(&root, 0, &mut files);
-    files.sort();
+    rank_project_files_by_importance(&root, &mut files);
     let mut summary = String::new();
     let mut total_sigs = 0usize;
     for f in files {
@@ -1646,7 +1738,10 @@ pub(crate) fn exec_edit(ctx: &mut ToolContext, args: &Value) -> String {
                 combined_old.lines().count(),
                 &ctx.current_prompt,
             );
-            let diag = run_instant_syntax_check(&resolved_target, &working);
+            let mut diag = run_instant_syntax_check(&resolved_target, &working);
+            if split_remote_prefix(raw_path).is_none() {
+                diag.push_str(&super::lsp::quick_warm_diagnostics(&expand_tilde(raw_path)));
+            }
             let stub_warn = if split_remote_prefix(raw_path).is_none() {
                 instant_stub_warning(&expand_tilde(raw_path), &working, &combined_new)
             } else {
@@ -1861,7 +1956,10 @@ fn exec_edit_single_with_range(
                 eff_old.lines().count(),
                 &ctx.current_prompt,
             );
-            let diag = run_instant_syntax_check(&resolved_target, &updated);
+            let mut diag = run_instant_syntax_check(&resolved_target, &updated);
+            if split_remote_prefix(raw_path).is_none() {
+                diag.push_str(&super::lsp::quick_warm_diagnostics(&expand_tilde(raw_path)));
+            }
             let stub_warn = if split_remote_prefix(raw_path).is_none() {
                 instant_stub_warning(&expand_tilde(raw_path), &updated, &eff_new)
             } else {
@@ -2540,7 +2638,12 @@ pub(crate) fn exec_write(ctx: &mut ToolContext, args: &Value) -> String {
                 prev_lines,
                 &ctx.current_prompt,
             );
-            let diag = run_instant_syntax_check(&resolved_target, content);
+            let mut diag = run_instant_syntax_check(&resolved_target, content);
+            if split_remote_prefix(&raw_path).is_none() {
+                diag.push_str(&super::lsp::quick_warm_diagnostics(&expand_tilde(
+                    &raw_path,
+                )));
+            }
             let stub_warn = if split_remote_prefix(&raw_path).is_none() {
                 instant_stub_warning(&expand_tilde(&raw_path), content, content)
             } else {
@@ -2951,5 +3054,50 @@ replace example.com/auth => ./services/auth
             "got: {}",
             err
         );
+    }
+
+    #[test]
+    fn repo_map_prioritizes_referenced_core_files() {
+        let dir = std::env::temp_dir().join(format!("spavn-repomap-rank-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        // Alphabetically early unrelated files that reference `z_core_engine`.
+        fs::write(
+            dir.join("src/a_one.rs"),
+            "use crate::z_core_engine;
+pub fn a_one() {}
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/a_two.rs"),
+            "use crate::z_core_engine;
+pub fn a_two() {}
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/a_three.rs"),
+            "use crate::z_core_engine;
+pub fn a_three() {}
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/z_core_engine.rs"),
+            "pub fn run_core_engine() {}
+",
+        )
+        .unwrap();
+
+        let map = build_live_project_signatures(dir.to_str().unwrap());
+        let pos_core = map.find("z_core_engine.rs").expect("core file present");
+        let pos_a = map.find("a_one.rs").expect("caller file present");
+        assert!(
+            pos_core < pos_a,
+            "heavily referenced core file must rank ahead of alphabetical callers:
+{map}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -32,6 +32,49 @@ pub(crate) fn is_retryable_upstream_error(err: &str) -> bool {
         || err.contains("overloaded_error")
 }
 
+thread_local! {
+    static TURN_REASONING_EFFORT: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Sets the adaptive `reasoning_effort` tier for the current turn's LLM call (thread-local).
+pub fn set_turn_reasoning_effort(effort: Option<&'static str>) {
+    TURN_REASONING_EFFORT.with(|c| c.set(effort));
+}
+
+pub(crate) fn current_turn_reasoning_effort() -> Option<&'static str> {
+    TURN_REASONING_EFFORT.with(|c| c.get())
+}
+
+/// Applies `reasoning_effort` strictly on cloud OpenAI-compatible reasoning endpoints.
+/// Never touches local `llama-server` endpoints (where some Jinja templates reject `medium`).
+pub(crate) fn apply_adaptive_reasoning_effort(
+    payload: &mut Value,
+    endpoint: &ModelEndpoint,
+    effort: &str,
+) {
+    if endpoint.is_local() || !matches!(effort, "low" | "medium" | "high") {
+        return;
+    }
+    if std::env::var("SPAVN_ADAPTIVE_REASONING")
+        .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let m = endpoint.model.to_lowercase();
+    let supports_effort = m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.contains("gpt-5")
+        || m.contains("deepseek-r1")
+        || m.contains("qwq")
+        || m.contains("reasoning");
+    if supports_effort {
+        payload["reasoning_effort"] = json!(effort);
+    }
+}
+
 pub fn stream_chat_completion<FThink, FContent>(
     endpoint: &ModelEndpoint,
     messages: &[ChatMessage],
@@ -122,6 +165,11 @@ where
     }
     if endpoint.base_url.contains("minimax") {
         payload["reasoning_split"] = json!(true);
+    }
+    if let Ok(effort) = std::env::var("SPAVN_REASONING_EFFORT") {
+        apply_adaptive_reasoning_effort(&mut payload, endpoint, effort.trim());
+    } else if let Some(effort) = current_turn_reasoning_effort() {
+        apply_adaptive_reasoning_effort(&mut payload, endpoint, effort);
     }
 
     if let Some(arr) = tools.as_array() {
@@ -1032,3 +1080,39 @@ pub(crate) fn parse_kimi_tool_calls(text: &str, valid_names: &[&str]) -> Vec<Too
 // ─────────────────────────────────────────────────────────────────────────────
 // Native Anthropic Messages API (/v1/messages)
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod adaptive_reasoning_tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_reasoning_effort_skips_local_endpoints() {
+        let local_ep = ModelEndpoint {
+            key: "local".to_string(),
+            model: "o3-local-sim".to_string(),
+            base_url: "http://127.0.0.1:8000/v1".to_string(),
+            api_key: String::new(),
+            label: "local".to_string(),
+            is_local_flag: true,
+            has_quota_pool: false,
+            configured_context_window: Some(32768),
+        };
+        let mut p_local = json!({});
+        apply_adaptive_reasoning_effort(&mut p_local, &local_ep, "medium");
+        assert!(p_local.get("reasoning_effort").is_none());
+
+        let cloud_ep = ModelEndpoint {
+            key: "cloud".to_string(),
+            model: "o3-mini".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            api_key: "sk-test".to_string(),
+            label: "cloud".to_string(),
+            is_local_flag: false,
+            has_quota_pool: false,
+            configured_context_window: Some(128000),
+        };
+        let mut p_cloud = json!({});
+        apply_adaptive_reasoning_effort(&mut p_cloud, &cloud_ep, "high");
+        assert_eq!(p_cloud["reasoning_effort"], "high");
+    }
+}

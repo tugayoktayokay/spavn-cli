@@ -707,10 +707,7 @@ fn probe_all_mcp_servers(
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect()
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
     let mut all_tools = Vec::new();
     let mut all_instructions = Vec::new();
@@ -1088,8 +1085,8 @@ mod tests {
     #[test]
     fn mcp_disk_cache_respects_fingerprint_and_ttl() {
         use super::{
-            mcp_servers_fingerprint, read_mcp_disk_cache, write_mcp_disk_cache,
-            DiscoveredMcpTool, McpDiscoveryCache, MCP_DISCOVERY_TTL_SECS,
+            mcp_servers_fingerprint, read_mcp_disk_cache, write_mcp_disk_cache, DiscoveredMcpTool,
+            McpDiscoveryCache, MCP_DISCOVERY_TTL_SECS,
         };
         use crate::config::McpServerConfig;
         use std::collections::HashMap;
@@ -1117,10 +1114,7 @@ mod tests {
         assert_eq!(fp_a1, fp_a2);
         assert_ne!(fp_a1, fp_b);
 
-        let dir = std::env::temp_dir().join(format!(
-            "spavn-mcp-cache-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("spavn-mcp-cache-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let cache_path = dir.join("mcp_discovery_cache.json");
 
@@ -1147,12 +1141,9 @@ mod tests {
         assert_eq!(loaded.instructions.len(), 1);
 
         // Stale hit past TTL
-        let (_, stale_fresh) = read_mcp_disk_cache(
-            &cache_path,
-            &fp_a1,
-            1_000_000 + MCP_DISCOVERY_TTL_SECS + 10,
-        )
-        .expect("stale cache still readable for SWR");
+        let (_, stale_fresh) =
+            read_mcp_disk_cache(&cache_path, &fp_a1, 1_000_000 + MCP_DISCOVERY_TTL_SECS + 10)
+                .expect("stale cache still readable for SWR");
         assert!(!stale_fresh);
 
         // Config fingerprint mismatch invalidates cache

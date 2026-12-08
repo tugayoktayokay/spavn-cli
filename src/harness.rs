@@ -106,6 +106,37 @@ pub fn should_escalate_to_cloud(is_local: bool, repeat_count: usize) -> bool {
     is_local && repeat_count >= MAX_REPEATS_BEFORE_ESCALATE
 }
 
+/// Extended escalation trigger: escalates local models either when stuck in a tool repeat loop
+/// or when consecutive test/verification failures reach 2+ rounds.
+pub fn should_escalate_for_stuck_or_failures(
+    is_local: bool,
+    repeat_count: usize,
+    consecutive_test_failures: usize,
+) -> bool {
+    is_local && (repeat_count >= MAX_REPEATS_BEFORE_ESCALATE || consecutive_test_failures >= 2)
+}
+
+/// Selects an adaptive `reasoning_effort` tier (`"low"`, `"medium"`, `"high"`) for cloud
+/// reasoning models based on live turn signals:
+/// - Failures, open failing tests, or tool-repeat signals -> `"high"`
+/// - Active mutation phase or deeper turns (`step >= 3`) -> `"medium"`
+/// - Early read/search reconnaissance steps -> `"low"` (faster TTFT, fewer wasted thinking tokens)
+pub fn select_adaptive_reasoning_effort(
+    has_failed_tests: bool,
+    tool_failure_streak: usize,
+    repeat_count: usize,
+    turn_had_mutations: bool,
+    step: usize,
+) -> &'static str {
+    if has_failed_tests || tool_failure_streak >= 2 || repeat_count >= 2 {
+        "high"
+    } else if turn_had_mutations || step >= 3 {
+        "medium"
+    } else {
+        "low"
+    }
+}
+
 /// Per-tier token cap for streaming/compaction decisions.
 /// Driven purely by `is_free` and actual `max_ctx_tokens` — no model-name (`flash`) discrimination.
 pub fn tier_token_cap(is_free: bool, max_ctx_tokens: usize) -> usize {
@@ -2259,5 +2290,40 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         assert!(prompt_forbids_execution("hicbir test kosma"));
         assert!(!prompt_forbids_execution("lütfen testleri çalıştır"));
         assert!(!prompt_forbids_execution("run cargo test and fix errors"));
+    }
+
+    #[test]
+    fn adaptive_reasoning_scales_from_low_to_high_on_failures() {
+        assert_eq!(
+            select_adaptive_reasoning_effort(false, 0, 0, false, 0),
+            "low"
+        );
+        assert_eq!(
+            select_adaptive_reasoning_effort(false, 0, 0, true, 1),
+            "medium"
+        );
+        assert_eq!(
+            select_adaptive_reasoning_effort(false, 0, 0, false, 3),
+            "medium"
+        );
+        assert_eq!(
+            select_adaptive_reasoning_effort(true, 0, 0, true, 1),
+            "high"
+        );
+        assert_eq!(
+            select_adaptive_reasoning_effort(false, 2, 0, false, 1),
+            "high"
+        );
+        assert_eq!(
+            select_adaptive_reasoning_effort(false, 0, 2, false, 1),
+            "high"
+        );
+    }
+
+    #[test]
+    fn escalation_triggers_on_repeated_test_failures() {
+        assert!(!should_escalate_for_stuck_or_failures(true, 0, 1));
+        assert!(should_escalate_for_stuck_or_failures(true, 0, 2));
+        assert!(!should_escalate_for_stuck_or_failures(false, 5, 5));
     }
 }

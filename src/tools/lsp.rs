@@ -1090,6 +1090,99 @@ fn wait_for_diagnostics(client: &LspClient, uri: &str, timeout: Duration) -> Vec
     Vec::new()
 }
 
+/// Formats severe LSP diagnostics (Error=1, Warning=2) into a compact inline feedback block
+/// appended to `edit`/`write` responses. Returns empty string when there are no errors/warnings.
+pub(crate) fn format_warm_diagnostics(diags: &[Value], display_path: &str) -> String {
+    let mut lines = Vec::new();
+    for d in diags {
+        let sev = d.get("severity").and_then(|v| v.as_u64()).unwrap_or(1);
+        if sev > 2 {
+            continue;
+        }
+        let label = if sev == 1 { "error" } else { "warning" };
+        let line = d
+            .pointer("/range/start/line")
+            .and_then(|v| v.as_u64())
+            .map(|l| l + 1)
+            .unwrap_or(0);
+        let col = d
+            .pointer("/range/start/character")
+            .and_then(|v| v.as_u64())
+            .map(|c| c + 1)
+            .unwrap_or(0);
+        let msg = d
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !msg.is_empty() {
+            lines.push(format!("  L{}:{}: [{}] {}", line, col, label, msg));
+            if lines.len() >= 6 {
+                break;
+            }
+        }
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "
+[LSP DIAGNOSTICS for {}]:
+{}",
+            display_path,
+            lines.join(
+                "
+"
+            )
+        )
+    }
+}
+
+/// Zero-cold-start LSP feedback after `edit`/`write`: if a live LSP client is *already* warm in
+/// `CLIENT_CACHE` for a workspace containing `file_path`, pushes `didChange` and waits up to 600ms
+/// for fresh diagnostics. Never spawns a new language server (returns `""` in 0ms when cold).
+pub(crate) fn quick_warm_diagnostics(file_path: &Path) -> String {
+    if !file_path.is_file() {
+        return String::new();
+    }
+    let norm_file = normalize_path(file_path);
+    let warm_client: Option<(Arc<LspClient>, PathBuf)> = {
+        let Ok(guard) = CLIENT_CACHE.lock() else {
+            return String::new();
+        };
+        guard.as_ref().and_then(|map| {
+            map.iter()
+                .filter(|((_, ws), client)| {
+                    client.is_alive() && norm_file.starts_with(normalize_path(ws))
+                })
+                .max_by_key(|((_, ws), _)| ws.as_os_str().len())
+                .map(|((_, ws), client)| (Arc::clone(client), ws.clone()))
+        })
+    };
+    let Some((client, ws_root)) = warm_client else {
+        return String::new();
+    };
+    let uri = path_to_uri(&norm_file);
+    let norm_uri = normalize_uri(&uri);
+    if let Ok(mut store) = client.diagnostics.lock() {
+        store.remove(&norm_uri);
+        store.remove(&uri);
+    }
+    if client.ensure_document_open(&uri, &norm_file).is_err() {
+        return String::new();
+    }
+    let diags = wait_for_diagnostics(&client, &uri, Duration::from_millis(600));
+    let rel = norm_file
+        .strip_prefix(normalize_path(&ws_root))
+        .unwrap_or(&norm_file)
+        .to_string_lossy()
+        .to_string();
+    format_warm_diagnostics(&diags, &rel)
+}
+
 fn format_diagnostics(diags: &[Value], uri: &str, workspace_root: &Path) -> String {
     let norm_workspace = normalize_path(workspace_root);
     let rel_path = uri_to_path(uri)
@@ -2142,5 +2235,27 @@ fn main() {
             "Diagnostics result should contain relative path src/harness.rs, got: {}",
             diag_res
         );
+    }
+
+    #[test]
+    fn format_warm_diagnostics_filters_errors_and_warnings() {
+        let diags = vec![
+            json!({
+                "severity": 1,
+                "range": { "start": { "line": 9, "character": 4 } },
+                "message": "mismatched types: expected u32, found &str"
+            }),
+            json!({
+                "severity": 3,
+                "range": { "start": { "line": 1, "character": 0 } },
+                "message": "info hint should be ignored"
+            }),
+        ];
+        let out = format_warm_diagnostics(&diags, "src/lib.rs");
+        assert!(out.contains("[LSP DIAGNOSTICS for src/lib.rs]:"));
+        assert!(out.contains("L10:5: [error] mismatched types"));
+        assert!(!out.contains("info hint"));
+        // Cold path returns empty immediately without spawning a server.
+        assert!(quick_warm_diagnostics(Path::new("/nonexistent/file.rs")).is_empty());
     }
 }

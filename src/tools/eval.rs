@@ -163,11 +163,22 @@ struct KernelProcess {
 }
 
 impl KernelProcess {
-    fn spawn(lang: EvalLang, cwd: &Path, sandbox: bool) -> Result<Self, String> {
+    fn spawn(
+        lang: EvalLang,
+        sandbox_root: &Path,
+        work_dir: &Path,
+        sandbox: bool,
+    ) -> Result<Self, String> {
         let mut cmd = match lang {
             EvalLang::Py => {
                 if sandbox {
-                    super::shell::sandboxed_command(cwd, "python3", &["-u", "-c", PY_KERNEL_DRIVER])?
+                    let mut c = super::shell::sandboxed_command(
+                        sandbox_root,
+                        "python3",
+                        &["-u", "-c", PY_KERNEL_DRIVER],
+                    )?;
+                    super::shell::apply_sandbox_env(&mut c);
+                    c
                 } else {
                     let mut c = Command::new("python3");
                     c.args(["-u", "-c", PY_KERNEL_DRIVER]);
@@ -188,7 +199,13 @@ impl KernelProcess {
                     "bun"
                 };
                 if sandbox {
-                    super::shell::sandboxed_command(cwd, runtime, &["-e", JS_KERNEL_DRIVER])?
+                    let mut c = super::shell::sandboxed_command(
+                        sandbox_root,
+                        runtime,
+                        &["-e", JS_KERNEL_DRIVER],
+                    )?;
+                    super::shell::apply_sandbox_env(&mut c);
+                    c
                 } else {
                     let mut c = Command::new(runtime);
                     c.args(["-e", JS_KERNEL_DRIVER]);
@@ -196,7 +213,7 @@ impl KernelProcess {
                 }
             }
         };
-        cmd.current_dir(cwd)
+        cmd.current_dir(work_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -234,7 +251,7 @@ impl KernelProcess {
             child,
             stdin,
             rx,
-            cwd: cwd.to_path_buf(),
+            cwd: work_dir.to_path_buf(),
             sandbox,
         })
     }
@@ -256,6 +273,17 @@ fn kernel_slot(lang: EvalLang) -> &'static Mutex<Option<KernelProcess>> {
     match lang {
         EvalLang::Py => &PY_KERNEL,
         EvalLang::Js => &JS_KERNEL,
+    }
+}
+
+/// Terminates any persistent Python/JS eval kernels cleanly on process exit.
+pub fn shutdown_kernels() {
+    for slot in [&PY_KERNEL, &JS_KERNEL] {
+        if let Ok(mut guard) = slot.lock() {
+            if let Some(k) = guard.take() {
+                k.kill();
+            }
+        }
     }
 }
 
@@ -340,8 +368,9 @@ pub(crate) fn exec_eval(ctx: &mut ToolContext, args: &Value) -> String {
     } else {
         true
     };
+    let sandbox_root = ctx.effective_workspace_cwd();
     if needs_spawn {
-        match KernelProcess::spawn(lang, &target_cwd, ctx.sandbox) {
+        match KernelProcess::spawn(lang, &sandbox_root, &target_cwd, ctx.sandbox) {
             Ok(k) => *guard = Some(k),
             Err(e) => return format!("Eval error: {}", e),
         }
@@ -446,8 +475,11 @@ mod tests {
     use super::*;
     use crate::spavn_engine::AgentPhase;
 
+    static PY_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn python_kernel_persists_state_and_resets() {
+        let _serial = PY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir();
         let mut ctx =
             ToolContext::new(AccessMode::Auto, "local".to_string(), dir, AgentPhase::Code);
@@ -472,6 +504,19 @@ mod tests {
 
     #[test]
     fn js_kernel_persists_state_across_cells() {
+        let _guard = PY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let has_js_runtime = ["node", "bun"].iter().any(|bin| {
+            Command::new(bin)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
+        if !has_js_runtime {
+            return;
+        }
         let dir = std::env::temp_dir();
         let mut ctx =
             ToolContext::new(AccessMode::Auto, "local".to_string(), dir, AgentPhase::Code);
@@ -486,5 +531,41 @@ mod tests {
             &json!({ "language": "js", "code": "console.log('hi'); spavnVal + 5" }),
         );
         assert!(r2.contains("hi") && r2.contains("=> 15"), "r2={r2}");
+    }
+
+    #[test]
+    fn sandboxed_py_kernel_scrubs_secret_env_vars_and_shutdown_cleans_up() {
+        let _serial = PY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let can_sandbox = (cfg!(target_os = "macos")
+            && Path::new("/usr/bin/sandbox-exec").exists())
+            || (cfg!(target_os = "linux")
+                && (Path::new("/usr/bin/bwrap").exists() || Path::new("/bin/bwrap").exists()));
+        if !can_sandbox {
+            return;
+        }
+        let prev = std::env::var("OPENAI_API_KEY").ok();
+        std::env::set_var("OPENAI_API_KEY", "sk-spavn-test-secret-should-be-scrubbed");
+        let dir = std::env::temp_dir();
+        let mut ctx =
+            ToolContext::new(AccessMode::Auto, "local".to_string(), dir, AgentPhase::Code);
+        ctx.sandbox = true;
+        let out = exec_eval(
+            &mut ctx,
+            &json!({
+                "language": "py",
+                "code": "import os; os.environ.get('OPENAI_API_KEY', 'SCRUBBED')",
+                "reset": true
+            }),
+        );
+        shutdown_kernels();
+        match prev {
+            Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+        assert!(
+            out.contains("SCRUBBED") && !out.contains("sk-spavn-test-secret"),
+            "sandboxed eval leaked OPENAI_API_KEY: {out}"
+        );
+        assert!(PY_KERNEL.lock().unwrap().is_none());
     }
 }

@@ -363,7 +363,24 @@ pub(crate) fn check_egress_gate(
     allow_local: bool,
 ) -> Option<String> {
     use crate::guard::{classify_egress, EgressTarget};
-    match classify_egress(url)? {
+    let target = match classify_egress(url) {
+        Some(t) => t,
+        None => {
+            return Some(format!(
+                "{}: {}",
+                crate::config::tr_en(
+                    "BLOCKED by SPAVN Egress Policy",
+                    "BLOCKED by SPAVN Egress Policy"
+                ),
+                crate::config::tr_en(
+                    "{0} geçerli bir genel hedef olarak ayrıştırılamadı.",
+                    "{0} could not be parsed as a valid public target."
+                )
+                .replace("{0}", url)
+            ));
+        }
+    };
+    match target {
         EgressTarget::Private => Some(format!(
             "{}: {}",
             crate::config::tr_en(
@@ -1480,11 +1497,24 @@ pub(crate) fn apply_sandbox_env(cmd: &mut Command) {
 /// Builds a macOS Seatbelt (`sandbox-exec`) profile restricting writes to the workspace and
 /// temp directories; with `strict_secret_deny` (`--sandbox`) it also denies reading the
 /// [`SANDBOX_HIDDEN_HOME`] secret locations.
+fn escape_sbpl_string(path: &Path) -> String {
+    let mut out = String::new();
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\0' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn build_macos_sandbox_profile(
     workspace_root: &Path,
     strict_secret_deny: bool,
 ) -> String {
-    let ws = workspace_root.to_string_lossy().replace('"', "\\\"");
+    let ws = escape_sbpl_string(workspace_root);
     let mut profile = format!(
         "(version 1)(allow default)(deny file-write* (subpath \"/\"))(allow file-write* (subpath \"{}\") (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\") (literal \"/dev/null\"))",
         ws
@@ -1493,7 +1523,7 @@ pub(crate) fn build_macos_sandbox_profile(
         let home = home_dir();
         profile.push_str("(deny file-read*");
         for rel in SANDBOX_HIDDEN_HOME {
-            let p = home.join(rel).to_string_lossy().replace('"', "\\\"");
+            let p = escape_sbpl_string(&home.join(rel));
             profile.push_str(&format!(" (subpath \"{}\")", p));
         }
         profile.push(')');
@@ -1551,3 +1581,34 @@ const SANDBOX_HIDDEN_HOME: &[&str] = &[
     ".spavn/secrets.env",
     ".spavn/audit.key",
 ];
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn macos_sandbox_profile_escapes_backslashes_and_quotes() {
+        let evil = Path::new(r#"/tmp/ws\"(allow file-write* (subpath "/"))"#);
+        let profile = build_macos_sandbox_profile(evil, false);
+        assert!(
+            profile.contains(r#"(subpath "/tmp/ws\\\"(allow file-write* (subpath \"/\"))")"#),
+            "escaped path missing from SBPL profile: {profile}"
+        );
+    }
+
+    #[test]
+    fn check_egress_gate_fails_closed_on_unparseable_url() {
+        let mut ctx = ToolContext::new(
+            AccessMode::Auto,
+            "local".to_string(),
+            std::env::temp_dir(),
+            crate::spavn_engine::AgentPhase::Code,
+        );
+        let res = check_egress_gate(&mut ctx, "http:///missing-host", false);
+        assert!(
+            res.as_deref()
+                .is_some_and(|m| m.contains("BLOCKED by SPAVN Egress Policy")),
+            "unparseable URL must fail closed, got: {res:?}"
+        );
+    }
+}

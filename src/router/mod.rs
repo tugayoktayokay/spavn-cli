@@ -4,7 +4,7 @@ pub mod vision;
 
 pub use anthropic::stream_anthropic;
 pub(crate) use openai::*;
-pub use openai::{stream_chat_completion, stream_openai};
+pub use openai::{set_turn_reasoning_effort, stream_chat_completion, stream_openai};
 pub(crate) use vision::*;
 pub use vision::{
     base64_encode_bytes, collapse_pasted_image_paths, extract_dragged_images_info,

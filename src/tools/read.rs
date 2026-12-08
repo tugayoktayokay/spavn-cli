@@ -753,7 +753,10 @@ pub(crate) fn exec_read(ctx: &mut ToolContext, args: &Value) -> String {
                 "SELECT name, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name;".to_string()
             } else if q.starts_with('.') {
                 let dot_cmd = q.split_whitespace().next().unwrap_or("");
-                if matches!(dot_cmd, ".tables" | ".schema") && !q.contains('\n') && !q.contains('\r') {
+                if matches!(dot_cmd, ".tables" | ".schema")
+                    && !q.contains('\n')
+                    && !q.contains('\r')
+                {
                     q.to_string()
                 } else {
                     return format!(

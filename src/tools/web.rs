@@ -306,17 +306,25 @@ pub(crate) fn exec_web(ctx: &mut ToolContext, args: &Value) -> String {
                 Err(message) => return message,
             }
         }
-        let fetched = crate::http::get_text_public(
-            target_url,
-            &[
-                (
-                    "User-Agent",
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36",
-                ),
-                ("Accept", "text/markdown, text/plain;q=0.9, text/html;q=0.8"),
-            ],
-            12,
-        );
+        let fetch_headers = [
+            (
+                "User-Agent",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36",
+            ),
+            ("Accept", "text/markdown, text/plain;q=0.9, text/html;q=0.8"),
+        ];
+        // When `allow_local` was explicitly approved for a loopback target, bypass the
+        // public-only DNS resolver (with redirects disabled so a local service cannot bounce
+        // us to a private/metadata address).
+        let fetched = if allow_local
+            && matches!(
+                crate::guard::classify_egress(target_url),
+                Some(crate::guard::EgressTarget::Loopback)
+            ) {
+            crate::http::get_text_following(target_url, &fetch_headers, 12, false)
+        } else {
+            crate::http::get_text_public(target_url, &fetch_headers, 12)
+        };
         return match fetched {
             Ok((status, body)) if (200..300).contains(&status) => {
                 if body.contains("<html") || body.contains("<body") || body.contains("<!DOCTYPE") {
@@ -381,6 +389,52 @@ pub(crate) fn exec_web(ctx: &mut ToolContext, args: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::strip_html_to_clean_text;
+
+    #[test]
+    fn web_fetch_honours_allow_local_for_loopback_and_blocks_without_it() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK
+Content-Type: text/plain
+Content-Length: 14
+Connection: close
+
+local-ok-hello",
+                );
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/health");
+        let mut ctx = crate::tools::ToolContext::new(
+            crate::tools::AccessMode::Auto,
+            "local".to_string(),
+            std::env::temp_dir(),
+            crate::spavn_engine::AgentPhase::Code,
+        );
+        let blocked = super::exec_web(&mut ctx, &serde_json::json!({ "url": url }));
+        assert!(
+            blocked.contains("BLOCKED by SPAVN Egress Policy"),
+            "loopback without allow_local must be blocked: {blocked}"
+        );
+
+        let allowed = super::exec_web(
+            &mut ctx,
+            &serde_json::json!({ "url": url, "allow_local": true }),
+        );
+        let _ = handle.join();
+        assert!(
+            allowed.contains("local-ok-hello"),
+            "loopback with allow_local=true must succeed: {allowed}"
+        );
+    }
 
     #[test]
     fn strip_html_handles_turkish_capital_i_before_script_and_soft_g() {

@@ -625,12 +625,7 @@ fn prepare_context_window(
         }
     }
 
-    inject_runtime_access_context(
-        &mut view_messages,
-        ctx.access,
-        ctx.phase,
-        &ctx.default_host,
-    );
+    inject_runtime_access_context(&mut view_messages, ctx.access, ctx.phase, &ctx.default_host);
     let view_tok = hud::estimate_messages_tokens(&view_messages);
     (view_messages, view_tok)
 }
@@ -725,7 +720,12 @@ pub(crate) fn run_agent_turn(
         .find(|m| m.role == "user")
         .and_then(|m| m.content.clone())
         .unwrap_or_default();
-    let tools_spec = tools::tool_definitions_for_turn(ctx.phase, endpoint.is_local(), &turn_prompt);
+    let tools_spec = tools::tool_definitions_for_turn_with_session(
+        ctx.phase,
+        endpoint.is_local(),
+        &turn_prompt,
+        &mut ctx.unlocked_local_tools,
+    );
     let mut last_tool_sig = String::new();
     let mut repeat_count = 0usize;
     let mut canonical_sig_counts: std::collections::HashMap<String, usize> =
@@ -912,7 +912,14 @@ pub(crate) fn run_agent_turn(
         let partial_content = RefCell::new(String::new());
         let md_renderer = RefCell::new(MarkdownStreamRenderer::new());
         total_turn_steps += 1;
-        let _ = total_turn_steps;
+        let adaptive_effort = select_adaptive_reasoning_effort(
+            failed_tests.is_open(),
+            0,
+            0,
+            turn_had_mutations,
+            total_turn_steps,
+        );
+        spavn::router::set_turn_reasoning_effort(Some(adaptive_effort));
         let result = match stream_chat_completion(
             &step_endpoint,
             &view_messages,

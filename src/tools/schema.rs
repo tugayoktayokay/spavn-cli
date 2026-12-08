@@ -400,8 +400,7 @@ pub fn tool_definitions() -> Value {
     val
 }
 
-static TOOL_DEFS_CACHE: std::sync::Mutex<[Option<Value>; 2]> =
-    std::sync::Mutex::new([None, None]);
+static TOOL_DEFS_CACHE: std::sync::Mutex<[Option<Value>; 2]> = std::sync::Mutex::new([None, None]);
 
 pub(crate) fn invalidate_tool_schema_cache() {
     if let Ok(mut slot) = TOOL_DEFS_CACHE.lock() {
@@ -435,55 +434,84 @@ pub fn tool_definitions_for_turn(
     is_local: bool,
     user_prompt: &str,
 ) -> Value {
+    let mut ephemeral = std::collections::BTreeSet::new();
+    tool_definitions_for_turn_with_session(phase, is_local, user_prompt, &mut ephemeral)
+}
+
+/// Session-aware tool definition builder.
+///
+/// For local models (`llama-server`), mutating the `tools` array back and forth between turns
+/// invalidates the entire KV prefix cache and forces a full prompt re-prefill. To preserve KV
+/// locality while still keeping the schema compact:
+/// 1. Core coding intelligence (`find`, `lsp`) is always included so local models never fly blind.
+/// 2. Optional tools unlocked by a prompt (`browser`, `eval`, `subagent`, etc.) are recorded in
+///    `unlocked_local_tools` monotonically — once unlocked in a session, they stay present so the
+///    prefix never shrinks or churns across subsequent turns.
+/// 3. The local `edit` schema exposes atomic multi-hunk `edits: [{old_text, new_text}]` alongside
+///    single-hunk `old_text`/`new_text` (still omitting error-prone line-number spans).
+pub fn tool_definitions_for_turn_with_session(
+    phase: crate::spavn_engine::AgentPhase,
+    is_local: bool,
+    user_prompt: &str,
+    unlocked_local_tools: &mut std::collections::BTreeSet<String>,
+) -> Value {
     let base = tool_definitions_for_phase(phase);
     if !is_local {
         return base;
     }
     let lower = user_prompt.to_lowercase();
-    let want_skill = lower.contains('@') || lower.contains("skill") || lower.contains("yetenek");
-    let want_subagent = lower.contains("subagent")
+    if lower.contains('@') || lower.contains("skill") || lower.contains("yetenek") {
+        unlocked_local_tools.insert("skill".to_string());
+    }
+    if lower.contains("subagent")
         || lower.contains("alt ajan")
         || lower.contains("paralel")
         || lower.contains("worker")
         || lower.contains("scout")
-        || lower.contains("delegate");
-    let want_lsp = lower.contains("lsp")
-        || lower.contains("mcp")
-        || lower.contains("definition")
-        || lower.contains("references")
-        || lower.contains("diagnostics")
-        || lower.contains("hover")
-        || lower.contains("symbols")
-        || lower.contains("symbol");
-    let want_ast = lower.contains("ast")
+        || lower.contains("delegate")
+    {
+        unlocked_local_tools.insert("subagent".to_string());
+    }
+    if lower.contains("mcp") {
+        unlocked_local_tools.insert("mcp__".to_string());
+    }
+    if lower.contains("ast")
         || lower.contains("codemod")
         || lower.contains("refactor")
         || lower.contains("ast-grep")
-        || lower.contains("ast_grep");
-    let want_eval = lower.contains("eval")
+        || lower.contains("ast_grep")
+    {
+        unlocked_local_tools.insert("ast_grep".to_string());
+    }
+    if lower.contains("eval")
         || lower.contains("python")
         || lower.contains("hesapla")
         || lower.contains("analiz")
         || lower.contains("csv")
-        || lower.contains("repl");
-    let want_browser = lower.contains("browser")
+        || lower.contains("repl")
+    {
+        unlocked_local_tools.insert("eval".to_string());
+    }
+    if lower.contains("browser")
         || lower.contains("tarayıcı")
         || lower.contains("screenshot")
         || lower.contains("ekran görüntüsü")
         || lower.contains("localhost:")
-        || lower.contains("127.0.0.1:");
-    let want_archive = lower.contains("archive")
+        || lower.contains("127.0.0.1:")
+    {
+        unlocked_local_tools.insert("browser".to_string());
+    }
+    if lower.contains("archive")
         || lower.contains("oturum")
         || lower.contains("geçmiş")
         || lower.contains("dün")
         || lower.contains("session")
         || lower.contains("history")
-        || lower.contains("önceki");
-    let want_find = lower.contains("find")
-        || lower.contains("nerede")
-        || lower.contains("locate")
-        || lower.contains("hangi dosya")
-        || lower.contains("where");
+        || lower.contains("önceki")
+    {
+        unlocked_local_tools.insert("archive".to_string());
+    }
+
     if let Value::Array(items) = base {
         let filtered: Vec<Value> = items
             .into_iter()
@@ -494,42 +522,47 @@ pub fn tool_definitions_for_turn(
                     .and_then(|n| n.as_str())
                     .unwrap_or("");
                 let keep = match name {
-                    "read" | "edit" | "write" | "bash" | "search" | "glob" | "web" | "memory" => {
-                        true
+                    "read" | "edit" | "write" | "bash" | "search" | "glob" | "find" | "lsp"
+                    | "web" | "memory" => true,
+                    "skill" | "subagent" | "ast_grep" | "eval" | "browser" | "archive" => {
+                        unlocked_local_tools.contains(name)
                     }
-                    "skill" => want_skill,
-                    "subagent" => want_subagent,
-                    "lsp" => want_lsp,
-                    "ast_grep" => want_ast,
-                    "eval" => want_eval,
-                    "browser" => want_browser,
-                    "archive" => want_archive,
-                    "find" => want_find,
                     "ask" => false,
-                    other if other.starts_with("mcp__") => want_lsp,
+                    other if other.starts_with("mcp__") => unlocked_local_tools.contains("mcp__"),
                     _ => true,
                 };
                 if !keep {
                     return None;
                 }
                 if name == "edit" {
-                    // Small/local models miscount 1-based line spans (`start_line`..`end_line`),
-                    // causing tail duplication on repeated edits. Expose only exact anchor
-                    // replacement (`path` + `old_text` + `new_text`) so `llama-server` grammar
-                    // enforces unique anchors backed by fuzzy self-healing.
+                    // Expose anchor-based single edit AND atomic multi-hunk `edits` array
+                    // (without error-prone 1-based line ranges) so local models can update
+                    // multiple spots in one turn instead of burning 3+ round-trips.
                     return Some(json!({
                         "type": "function",
                         "function": {
                             "name": "edit",
-                            "description": "Replace exact `old_text` with `new_text` in `path`. Include 2-4 unchanged surrounding lines in `old_text` so the match is unique. Never include line-number prefixes.",
+                            "description": "Replace exact `old_text` with `new_text` in `path`, or apply multiple hunks atomically via `edits: [{old_text, new_text}]`. Include 2-4 unchanged surrounding lines in each `old_text` so the match is unique. Never include line-number prefixes.",
                             "parameters": {
                                 "type": "object",
                                 "properties": {
                                     "path": { "type": "string", "description": "File to edit (`<host>:/path` for a remote host)" },
-                                    "old_text": { "type": "string", "description": "Exact existing snippet to replace (include 2-4 unchanged context lines)" },
-                                    "new_text": { "type": "string", "description": "Replacement snippet" }
+                                    "old_text": { "type": "string", "description": "Exact existing snippet to replace (single-hunk mode)" },
+                                    "new_text": { "type": "string", "description": "Replacement snippet (single-hunk mode)" },
+                                    "edits": {
+                                        "type": "array",
+                                        "description": "Atomic multi-hunk edits applied in order (preferred when changing 2+ spots in the same file)",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "old_text": { "type": "string" },
+                                                "new_text": { "type": "string" }
+                                            },
+                                            "required": ["old_text", "new_text"]
+                                        }
+                                    }
                                 },
-                                "required": ["path", "old_text", "new_text"]
+                                "required": ["path"]
                             }
                         }
                     }));
@@ -572,5 +605,72 @@ pub(crate) fn build_tool_definitions_for_phase(phase: crate::spavn_engine::Agent
         Value::Array(filtered)
     } else {
         all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spavn_engine::AgentPhase;
+
+    #[test]
+    fn local_tool_schema_is_monotonic_for_kv_prefix_cache() {
+        let mut unlocked = std::collections::BTreeSet::new();
+        let turn1 = tool_definitions_for_turn_with_session(
+            AgentPhase::Code,
+            true,
+            "take a screenshot of localhost:3000",
+            &mut unlocked,
+        );
+        let turn2 = tool_definitions_for_turn_with_session(
+            AgentPhase::Code,
+            true,
+            "now fix the button color",
+            &mut unlocked,
+        );
+        assert_eq!(
+            turn1, turn2,
+            "subsequent turn must keep identical tools array to preserve KV prefix cache"
+        );
+        let names: Vec<&str> = turn2
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("function")?.get("name")?.as_str())
+            .collect();
+        assert!(names.contains(&"find"), "core find must be present");
+        assert!(names.contains(&"lsp"), "core lsp must be present");
+        assert!(
+            names.contains(&"browser"),
+            "unlocked browser must stay sticky"
+        );
+    }
+
+    #[test]
+    fn local_edit_schema_supports_atomic_multi_edit_without_line_ranges() {
+        let mut unlocked = std::collections::BTreeSet::new();
+        let defs = tool_definitions_for_turn_with_session(
+            AgentPhase::Code,
+            true,
+            "fix bug",
+            &mut unlocked,
+        );
+        let edit = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["function"]["name"] == "edit")
+            .expect("edit tool present");
+        let props = edit["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(
+            props.contains_key("edits"),
+            "multi-hunk edits array missing"
+        );
+        assert!(props.contains_key("old_text"));
+        assert!(props.contains_key("new_text"));
+        assert!(!props.contains_key("start_line"));
+        assert!(!props.contains_key("end_line"));
     }
 }

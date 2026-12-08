@@ -155,10 +155,8 @@ impl PathPolicy {
 
         let path = self.resolve(raw);
 
-        if under_any(&path, &self.allow) {
-            return PathRisk::Allow;
-        }
-
+        // Secret locations and system write denies always take precedence over `allowed_paths`,
+        // so adding `~` or `/` to `allowed_paths` can never silently disable secret/system guards.
         for rel in SECRET_HOME {
             let secret = self.home.join(rel);
             if path == secret || path.starts_with(&secret) {
@@ -167,20 +165,6 @@ impl PathPolicy {
                     even_sovereign: true,
                 };
             }
-        }
-
-        for rel in SENSITIVE_HOME {
-            let sensitive = self.home.join(rel);
-            if path == sensitive || path.starts_with(&sensitive) {
-                return PathRisk::Ask {
-                    reason: format!("sensitive user file ({}), approval required", rel),
-                    even_sovereign: false,
-                };
-            }
-        }
-
-        if under_any(&path, &self.workspace_roots) || is_temp_path(&path) {
-            return PathRisk::Allow;
         }
 
         if write {
@@ -197,6 +181,24 @@ impl PathPolicy {
                     reason: "root directory write is protected".to_string(),
                 };
             }
+        }
+
+        if under_any(&path, &self.allow) {
+            return PathRisk::Allow;
+        }
+
+        for rel in SENSITIVE_HOME {
+            let sensitive = self.home.join(rel);
+            if path == sensitive || path.starts_with(&sensitive) {
+                return PathRisk::Ask {
+                    reason: format!("sensitive user file ({}), approval required", rel),
+                    even_sovereign: false,
+                };
+            }
+        }
+
+        if under_any(&path, &self.workspace_roots) || is_temp_path(&path) {
+            return PathRisk::Allow;
         }
 
         PathRisk::Ask {
@@ -1572,6 +1574,43 @@ mod tests {
     }
 
     #[test]
+    fn allowed_paths_cannot_bypass_secrets_or_system_write_deny() {
+        let mut p = policy();
+        p.allow.push(p.home.clone());
+        p.allow.push(PathBuf::from("/"));
+        let ssh_key = p.home.join(".ssh/id_ed25519");
+        assert!(matches!(
+            p.check(ssh_key.to_str().unwrap(), false),
+            PathRisk::Ask {
+                even_sovereign: true,
+                ..
+            }
+        ));
+        assert!(matches!(p.check("/etc/hosts", true), PathRisk::Deny { .. }));
+    }
+
+    #[test]
+    fn egress_blocks_trailing_dot_fqdn_and_zero_network() {
+        assert_eq!(
+            classify_egress("http://localhost./api"),
+            Some(EgressTarget::Loopback)
+        );
+        assert_eq!(
+            classify_egress("http://metadata.google.internal./computeMetadata/v1/"),
+            Some(EgressTarget::Private)
+        );
+        assert_eq!(
+            classify_egress("http://nas.local./"),
+            Some(EgressTarget::Loopback)
+        );
+        assert_eq!(
+            classify_egress("http://0.0.0.1/admin"),
+            Some(EgressTarget::Private)
+        );
+        assert!(blocked_addr("0.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
     fn temp_path_allows_both_read_and_write_without_prompt() {
         let p = policy();
         assert_eq!(p.check("/tmp/wrd_p1.png", false), PathRisk::Allow);
@@ -1594,7 +1633,12 @@ pub enum EgressTarget {
 
 pub fn classify_egress(url: &str) -> Option<EgressTarget> {
     let host = crate::router::url_host(url);
-    let h = host.trim_start_matches('[').trim_end_matches(']');
+    // Strip brackets and trailing DNS root dot(s) (`localhost.`, `metadata.google.internal.`)
+    // so FQDN notation cannot bypass host-suffix classification.
+    let h = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     if h.is_empty() {
         return None;
     }
@@ -1609,6 +1653,8 @@ pub fn classify_egress(url: &str) -> Option<EgressTarget> {
                     || v4.is_unspecified()
                     || v4.is_broadcast()
                     || v4.is_documentation()
+                    // 0.0.0.0/8 ("this network") routes to loopback on Linux.
+                    || o[0] == 0
                     // 100.64.0.0/10 — carrier-grade NAT, reachable inside a VPC.
                     || (o[0] == 100 && (64..128).contains(&o[1]))
                 {
