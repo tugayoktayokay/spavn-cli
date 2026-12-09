@@ -483,9 +483,22 @@ pub fn render_fleet_radar() {
                 let start = Instant::now();
                 let res = if h.ssh_target == "local" || h.key == "local" {
                     Command::new("uptime").output()
+                } else if h.ssh_target.trim().is_empty() || h.ssh_target.trim().starts_with('-') {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid ssh target",
+                    ))
                 } else {
                     Command::new("ssh")
-                        .args(["-o", "ConnectTimeout=3", &h.ssh_target, "uptime"])
+                        .args([
+                            "-o",
+                            "ConnectTimeout=3",
+                            "-o",
+                            "BatchMode=yes",
+                            "--",
+                            h.ssh_target.trim(),
+                            "uptime",
+                        ])
                         .output()
                 };
                 let ms = start.elapsed().as_millis();

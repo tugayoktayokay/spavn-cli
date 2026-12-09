@@ -137,10 +137,31 @@ pub(crate) fn prompt_secret_line(prompt_label: &str) -> Option<String> {
     out_val
 }
 
+pub(crate) fn is_safe_browser_open_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return false;
+    }
+    if trimmed.len() > 2048 {
+        return false;
+    }
+    !trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\'' | '`' | ';' | '$'
+            )
+    })
+}
+
 pub(crate) fn open_url_in_browser(url: &str) {
+    if !is_safe_browser_open_url(url) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg(url).spawn();
+        let _ = Command::new("open").arg("--").arg(url).spawn();
     }
     #[cfg(target_os = "windows")]
     {
@@ -1732,5 +1753,25 @@ mod menu_tests {
         assert_eq!(claude.model, "claude-opus-5-5");
         assert_eq!(claude.base_url, "https://api.anthropic.com/v1");
         assert_eq!(claude.key, "anthropic:claude-opus-5-5");
+    }
+}
+
+#[cfg(test)]
+mod picker_url_tests {
+    use super::is_safe_browser_open_url;
+
+    #[test]
+    fn open_url_validator_blocks_unsafe_schemes_and_metachars() {
+        assert!(is_safe_browser_open_url(
+            "https://platform.openai.com/api-keys"
+        ));
+        assert!(is_safe_browser_open_url("http://127.0.0.1:8080/health"));
+        assert!(!is_safe_browser_open_url("file:///etc/passwd"));
+        assert!(!is_safe_browser_open_url("javascript:alert(1)"));
+        assert!(!is_safe_browser_open_url("-a Calculator"));
+        assert!(!is_safe_browser_open_url(
+            "https://example.com/?a=1&calc.exe"
+        ));
+        assert!(!is_safe_browser_open_url("https://example.com/a b"));
     }
 }

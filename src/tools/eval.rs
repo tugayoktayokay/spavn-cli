@@ -378,7 +378,9 @@ pub(crate) fn exec_eval(ctx: &mut ToolContext, args: &Value) -> String {
 
     let payload = format!("{}\n", json!({ "code": code }));
     let write_res = {
-        let k = guard.as_mut().unwrap();
+        let Some(k) = guard.as_mut() else {
+            return format!("Eval error: {} kernel unavailable", lang.label());
+        };
         k.stdin
             .write_all(payload.as_bytes())
             .and_then(|_| k.stdin.flush())
@@ -395,7 +397,9 @@ pub(crate) fn exec_eval(ctx: &mut ToolContext, args: &Value) -> String {
     }
 
     let recv = {
-        let k = guard.as_ref().unwrap();
+        let Some(k) = guard.as_ref() else {
+            return format!("Eval error: {} kernel unavailable", lang.label());
+        };
         k.rx.recv_timeout(Duration::from_secs(timeout_secs))
     };
 

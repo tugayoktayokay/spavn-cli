@@ -44,12 +44,17 @@ pub(crate) fn find_chrome_binary() -> Option<String> {
             return Some((*c).to_string());
         }
     }
-    for name in ["google-chrome", "chromium", "chromium-browser"] {
-        if let Ok(out) = Command::new("which").arg(name).output() {
-            if out.status.success() {
-                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !p.is_empty() {
-                    return Some(p);
+    if let Some(paths) = std::env::var_os("PATH") {
+        let names: &[&str] = if cfg!(windows) {
+            &["chrome.exe", "msedge.exe", "chromium.exe"]
+        } else {
+            &["google-chrome", "chromium", "chromium-browser"]
+        };
+        for dir in std::env::split_paths(&paths) {
+            for name in names {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand.to_string_lossy().into_owned());
                 }
             }
         }
@@ -617,7 +622,9 @@ pub(crate) fn exec_browser(ctx: &mut ToolContext, args: &Value) -> String {
             })
         );
         let write_res = {
-            let s = guard.as_mut().unwrap();
+            let Some(s) = guard.as_mut() else {
+                return "Browser CDP error: session unavailable".to_string();
+            };
             s.stdin
                 .write_all(payload.as_bytes())
                 .and_then(|_| s.stdin.flush())
@@ -629,7 +636,9 @@ pub(crate) fn exec_browser(ctx: &mut ToolContext, args: &Value) -> String {
             return format!("Browser CDP write error: {}", e);
         }
         let recv = {
-            let s = guard.as_ref().unwrap();
+            let Some(s) = guard.as_ref() else {
+                return "Browser CDP error: session unavailable".to_string();
+            };
             s.rx.recv_timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
         };
         return match recv {

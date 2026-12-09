@@ -965,8 +965,7 @@ pub fn save_discovered_provider_models(provider_id: &str, models: &[String]) {
     cache.insert(provider_id.to_ascii_lowercase(), deduped);
     let path = models_cache_path();
     if let Ok(json_str) = serde_json::to_string_pretty(&cache) {
-        let _ = fs::write(&path, format!("{}\n", json_str));
-        set_owner_only_mode(&path, 0o600);
+        let _ = write_atomic(&path, &format!("{}\n", json_str));
     }
 }
 
@@ -984,8 +983,7 @@ pub fn save_models_dev_cache(cache: &HashMap<String, Vec<ModelConfigEntry>>) {
     }
     let path = models_dev_cache_path();
     if let Ok(json_str) = serde_json::to_string_pretty(cache) {
-        let _ = fs::write(&path, format!("{}\n", json_str));
-        set_owner_only_mode(&path, 0o600);
+        let _ = write_atomic(&path, &format!("{}\n", json_str));
     }
 }
 

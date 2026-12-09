@@ -198,7 +198,10 @@ pub(crate) fn format_mcp_jsonrpc_response(
                         let approx_bytes = (b64.len() * 3) / 4;
                         let kb = approx_bytes as f64 / 1024.0;
                         let fname = format!("mcp-{}-{}-{}.png", server_name, tool_name, idx);
-                        let vpath = format!("/tmp/{}", fname);
+                        let vpath = std::env::temp_dir()
+                            .join(&fname)
+                            .to_string_lossy()
+                            .into_owned();
                         let drag_img = crate::router::DraggedImage {
                             raw_span: vpath.clone(),
                             path: vpath.clone(),

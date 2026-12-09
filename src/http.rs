@@ -1,3 +1,5 @@
+const MAX_HTTP_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
 use std::time::Duration;
 
 /// Agent tuned for long-lived streaming (SSE) responses.
@@ -85,7 +87,12 @@ fn call_with_manual_redirects(
 
         if follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
             let Some(raw_next) = location else {
-                let text = response.body_mut().read_to_string().unwrap_or_default();
+                let text = response
+                    .body_mut()
+                    .with_config()
+                    .limit(MAX_HTTP_BODY_BYTES)
+                    .read_to_string()
+                    .unwrap_or_default();
                 return Ok((status, text));
             };
             hops += 1;
@@ -106,6 +113,8 @@ fn call_with_manual_redirects(
 
         let text = response
             .body_mut()
+            .with_config()
+            .limit(MAX_HTTP_BODY_BYTES)
             .read_to_string()
             .map_err(|e| e.to_string())?;
         return Ok((status, text));
@@ -220,6 +229,8 @@ fn post_with(
     let status = response.status().as_u16();
     let text = response
         .body_mut()
+        .with_config()
+        .limit(MAX_HTTP_BODY_BYTES)
         .read_to_string()
         .map_err(|e| e.to_string())?;
     Ok((status, text))

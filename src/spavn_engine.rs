@@ -38,24 +38,36 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Converts Unix epoch seconds into (year, month, day, hour, minute, second) in UTC
+/// using Howard Hinnant's civil-from-days algorithm — zero forks, cross-platform.
+fn unix_to_utc_parts(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = (secs % 86_400) as u32;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32, hour, minute, second)
+}
+
 pub fn today_ymd() -> String {
-    if let Ok(out) = Command::new("/bin/date").arg("+%Y-%m-%d").output() {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !s.is_empty() {
-            return s;
-        }
-    }
-    "2026-11-09".to_string()
+    let (y, m, d, _, _, _) = unix_to_utc_parts(now_unix());
+    format!("{:04}-{:02}-{:02}", y, m, d)
 }
 
 fn now_iso_local() -> String {
-    if let Ok(out) = Command::new("/bin/date").arg("+%Y-%m-%d %H:%M:%S").output() {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !s.is_empty() {
-            return s;
-        }
-    }
-    format!("{}", now_unix())
+    let (y, m, d, hh, mm, ss) = unix_to_utc_parts(now_unix());
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}Z", y, m, d, hh, mm, ss)
 }
 
 fn audit_secret() -> &'static str {
@@ -79,13 +91,7 @@ fn audit_secret() -> &'static str {
         } else {
             format!("spavn-audit-{}-{}", now_unix(), std::process::id())
         };
-        if fs::write(&key_path, format!("{}\n", generated)).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-            }
-        }
+        let _ = crate::config::write_atomic(&key_path, &format!("{}\n", generated));
         generated
     })
 }
