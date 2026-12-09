@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.41 (2026-12-09) — Per-Ecosystem Denylist Verification Harness
+
+### Verification Harness (`src/harness.rs`)
+- **Refactor, per-ecosystem denylist normalization (`TestEcosystem`)**: Replaced the brittle global allowlist of non-narrowing test flags with an isolated per-ecosystem denylist across 10 languages (Rust, Go, Python, JS/TS, Swift, CTest, Elixir, JVM, Ruby, .NET). Only narrowing flags (`-run`, `-skip`, `-short`, `-tags`, `-p`/`--package`, `--doc`, `--ignored`, `-k`, `-m`, `-t`/`--grep`, `--filter`, etc.) and positional targets are preserved; all other current or future flags (`-race`, `-count=1`, `-v`, `-trimpath`, `--timings`, `--strict-markers`) are dropped automatically so full-suite runs cleanly clear prior failures without flag collisions (e.g. Go `-p` parallelism vs Rust `-p` `--package`).
+- **Package & file scope subsumption**: Unfiltered package/file runs now clear narrower failures in the same scope (`go test .` clears `go test -run ... .` without clearing `./...`; `pytest tests/a.py` clears `tests/a.py::test_x`; `rspec`/`mix test` file runs clear `:line` failures; Rust `--package=X` normalizes to `-p X`).
+
 ## v0.2.40 (2026-12-09) — Remote Host Runs over MCP
 
 ### Orchestration
