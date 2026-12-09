@@ -774,9 +774,10 @@ pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
     if let Some((ssh_host, remote_path)) = split_remote_prefix(raw_path) {
         let q_pat = shell_quote_remote_path(pattern);
         let q_path = shell_quote_remote_path(remote_path);
+        let grep_flags = grep_fallback_flags(context_lines, file_glob, remote_path);
         let remote_cmd = format!(
-            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; if command -v rg >/dev/null 2>&1; then rg -n --max-count 10{} -- {} {}; else grep -rnE{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n 80; fi",
-            rg_flags, q_pat, q_path, if case_sensitive { "" } else { "i" }, q_pat, q_path
+            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; if command -v rg >/dev/null 2>&1; then rg -n --max-count 10{} -- {} {}; else grep -rnE{}{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n 80; fi",
+            rg_flags, q_pat, q_path, if case_sensitive { "" } else { "i" }, grep_flags, q_pat, q_path
         );
         let out = Command::new("ssh")
             .args(["-o", "ConnectTimeout=6", &ssh_host, &remote_cmd])
@@ -806,9 +807,10 @@ pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
         let ssh_host = resolve_ssh_target(target_host);
         let q_pat = shell_quote_remote_path(pattern);
         let q_path = shell_quote_remote_path(raw_path);
+        let grep_flags = grep_fallback_flags(context_lines, file_glob, raw_path);
         let remote_cmd = format!(
-            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; if command -v rg >/dev/null 2>&1; then rg -n --max-count 10{} -- {} {}; else grep -rnE{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n 80; fi",
-            rg_flags, q_pat, q_path, if case_sensitive { "" } else { "i" }, q_pat, q_path
+            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; if command -v rg >/dev/null 2>&1; then rg -n --max-count 10{} -- {} {}; else grep -rnE{}{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n 80; fi",
+            rg_flags, q_pat, q_path, if case_sensitive { "" } else { "i" }, grep_flags, q_pat, q_path
         );
         let out = Command::new("ssh")
             .args(["-o", "ConnectTimeout=6", &ssh_host, &remote_cmd])
@@ -936,13 +938,14 @@ pub(crate) fn exec_glob(ctx: &mut ToolContext, args: &Value) -> String {
              if command -v rg >/dev/null 2>&1; then \
                  rg --files --color never {} -g {} -- {} | head -n {}; \
              else \
-                 find {} -type f {} | head -n {}; \
+                 find {} -type f {} {} | head -n {}; \
              fi",
             if hidden { "--hidden" } else { "" },
             q_pat,
             q_path,
             limit,
             q_path,
+            find_prune_expr(hidden),
             find_filter_expr(pattern),
             limit
         );
@@ -982,13 +985,14 @@ pub(crate) fn exec_glob(ctx: &mut ToolContext, args: &Value) -> String {
              if command -v rg >/dev/null 2>&1; then \
                  rg --files --color never {} -g {} -- {} | head -n {}; \
              else \
-                 find {} -type f {} | head -n {}; \
+                 find {} -type f {} {} | head -n {}; \
              fi",
             if hidden { "--hidden" } else { "" },
             q_pat,
             q_path,
             limit,
             q_path,
+            find_prune_expr(hidden),
             find_filter_expr(pattern),
             limit
         );
@@ -1374,6 +1378,38 @@ pub(crate) fn ast_grep_available() -> Option<&'static str> {
     *BIN
 }
 
+/// `find` predicates that skip VCS/dependency/build trees (and dot-paths unless `hidden`),
+/// mirroring what `rg --files` ignores so a large remote repo does not flood the result.
+pub(crate) fn find_prune_expr(hidden: bool) -> String {
+    let mut s = String::from(
+        "-not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/dist/*'",
+    );
+    if !hidden {
+        s.push_str(" -not -path '*/.*'");
+    }
+    s
+}
+
+/// Extra `grep` flags matching the rg branch: `-C n` for context and `--include` for a file
+/// glob (grep matches basenames, so only the last path segment of the glob is used).
+pub(crate) fn grep_fallback_flags(context_lines: usize, file_glob: &str, path: &str) -> String {
+    let mut s = String::new();
+    // rg skips dot-dirs by default. GNU grep also applies --exclude-dir to the start
+    // directory itself, so only add it when the searched path is not a dot-path.
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if !last.starts_with('.') {
+        s.push_str(" --exclude-dir='.*'");
+    }
+    if context_lines > 0 {
+        s.push_str(&format!(" -C {context_lines}"));
+    }
+    let base = file_glob.trim().rsplit('/').next().unwrap_or("");
+    if !base.is_empty() && base != "*" && base != "**" {
+        s.push_str(&format!(" --include={}", shell_quote_remote_path(base)));
+    }
+    s
+}
+
 /// `find` filter equivalent to an rg-style glob. `-name` only sees the basename, so a
 /// pattern with `/` (e.g. `**/*`, `src/*.rs`) must become `-path`, and a leading `**/`
 /// just means "at any depth".
@@ -1463,6 +1499,22 @@ mod glob_brace_tests {
 #[cfg(test)]
 mod remote_fallback_tests {
     use super::find_filter_expr;
+
+    #[test]
+    fn find_prune_and_grep_flags() {
+        use super::{find_prune_expr, grep_fallback_flags};
+        let shown = find_prune_expr(true);
+        assert!(shown.contains("'*/.git/*'") && shown.contains("'*/node_modules/*'"));
+        assert!(!shown.contains("'*/.*'"));
+        assert!(find_prune_expr(false).ends_with("-not -path '*/.*'"));
+        let hid = " --exclude-dir='.*'";
+        assert_eq!(grep_fallback_flags(0, "", "/repo"), hid);
+        assert_eq!(grep_fallback_flags(0, "", "/home/u/.config"), "");
+        assert_eq!(grep_fallback_flags(2, "", "/repo"), format!("{hid} -C 2"));
+        let g = grep_fallback_flags(0, "src/**/*.rs", "/repo");
+        assert!(g.contains(" --include=") && g.contains("*.rs") && !g.contains("src"));
+        assert_eq!(grep_fallback_flags(0, "**/*", "/repo"), hid);
+    }
 
     #[test]
     fn find_filter_handles_recursive_globs() {
