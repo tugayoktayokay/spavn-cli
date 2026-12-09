@@ -649,9 +649,13 @@ fn main() {
             .map(|u| u.target.clone())
             .collect();
         if let Some(g) = wt_guard.as_ref() {
-            let root = g.worktree_path.to_string_lossy().to_string();
+            // macOS reports temp paths both as /var/... and /private/var/...; strip either form.
+            let mut roots = vec![g.worktree_path.to_string_lossy().to_string()];
+            if let Ok(c) = std::fs::canonicalize(&g.worktree_path) {
+                roots.push(c.to_string_lossy().to_string());
+            }
             for f in files_changed.iter_mut() {
-                if let Some(rest) = f.strip_prefix(&root) {
+                if let Some(rest) = roots.iter().find_map(|r| f.strip_prefix(r.as_str())) {
                     *f = rest
                         .trim_start_matches(std::path::MAIN_SEPARATOR)
                         .to_string();
