@@ -225,7 +225,6 @@ pub(crate) fn run_agent_turn(
     let mut turn_had_mutations = false;
     let mut highest_verification_level = VerificationLevel::None;
     let mut failed_tests = FailedTestRuns::default();
-    let mut claim_gate_rounds = 0usize;
     let mut verification_nudged = false;
     let mut modified_files_in_turn: Vec<String> = Vec::new();
     let mut unverified_edits_per_file: std::collections::HashMap<String, usize> =
@@ -1053,7 +1052,6 @@ pub(crate) fn run_agent_turn(
                 if tool_name == "ast_grep" && tool_output.starts_with("Successfully ") {
                     turn_had_mutations = true;
                     highest_verification_level = VerificationLevel::None;
-                    claim_gate_rounds = 0;
                     for snap in ctx.undo_stack.iter().rev() {
                         if snap.description != "ast_grep" {
                             break;
@@ -1073,7 +1071,6 @@ pub(crate) fn run_agent_turn(
                         focus_gate_nudged = false;
                         turn_had_mutations = true;
                         highest_verification_level = VerificationLevel::None;
-                        claim_gate_rounds = 0;
                         if let Ok(v) =
                             serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
                         {
@@ -1414,28 +1411,7 @@ pub(crate) fn run_agent_turn(
             total_turn_steps,
             !modified_files_in_turn.is_empty(),
         );
-        // An explicit "report only" directive from the user outranks both nudges: after
-        // "sadece söyle bana" a code block without an edit is what was asked for.
-        let report_only_directive = messages
-            .iter()
-            .rev()
-            .filter(|m| m.role == "user")
-            .map(|m| m.content.as_deref().unwrap_or(""))
-            .find(|c| !c.trim_start().starts_with("[SPAVN"))
-            .map(|c| {
-                let c = c.trim();
-                c.strip_prefix("[LIVE USER STEERING INSTRUCTION — Prioritize this immediately]: ")
-                    .or_else(|| {
-                        c.strip_prefix("[Active User Request — MUST complete all items]:\n")
-                            .map(str::trim)
-                    })
-                    .unwrap_or(c)
-            })
-            .is_some_and(user_asked_report_only);
-        if (looks_like_premature_stop || looks_like_phantom_code)
-            && !report_only_directive
-            && premature_stop_retries < 2
-        {
+        if (looks_like_premature_stop || looks_like_phantom_code) && premature_stop_retries < 2 {
             premature_stop_retries += 1;
             if !quiet {
                 println!(
@@ -1523,141 +1499,69 @@ pub(crate) fn run_agent_turn(
             }
         }
 
-        // 5. Claim Gate & Verification Nudge:
-        // When the model produces a final answer (no tool calls) in a turn that mutated files,
-        // verify that success claims are backed by at least Test or Runtime verification.
-        if turn_had_mutations {
-            let final_text = assistant_msg.content.as_deref().unwrap_or("").trim();
-            let prompt_forbids_run = prompt_forbids_execution(&turn_prompt);
-            let honest_disclosure = discloses_untested_status(final_text);
-            let claim_detected = detect_success_claim(final_text);
-
-            if prompt_forbids_run {
-                // User explicitly requested NOT to run commands/tests (e.g. "hiçbir komut çalıştırma").
-                // Neither gate may demand running; accept with footer indicating the true level.
-                if highest_verification_level < VerificationLevel::Test {
-                    let footer = verification_footer(highest_verification_level, &failed_tests);
-                    if let Some(c) = &mut assistant_msg.content {
-                        if !c.contains("⚠ Doğrulama:") {
-                            c.push_str(&footer);
-                        }
-                    }
-                    if let Some(last_m) = messages.last_mut() {
-                        if last_m.role == "assistant" {
-                            last_m.content = assistant_msg.content.clone();
-                        }
-                    }
-                    rewrite_session(session_file, messages);
-                    if !quiet {
-                        println!("\n{}{}{}", YELLOW, footer.trim(), RESET);
-                    }
-                }
-            } else if let Some(claim_stem) = claim_detected {
-                if highest_verification_level < VerificationLevel::Test {
-                    if claim_gate_rounds < MAX_CLAIM_GATE_ROUNDS {
-                        claim_gate_rounds += 1;
-                        let level_desc = match highest_verification_level {
-                            VerificationLevel::None => tr_en(
-                                "hiçbir doğrulama yapılmadı (davranış test edilmedi)",
-                                "no verification check was run (behavior untested)",
-                            )
-                            .to_string(),
-                            VerificationLevel::Compile if failed_tests.is_open() => format!(
-                                "{} `{}`",
-                                tr_en(
-                                    "bir test başarısız oldu ve aynı ya da daha geniş kapsamlı komutla tekrar yeşil çalıştırılmadı (daha dar bir alt küme kanıt değildir):",
-                                    "a test failed and was never re-run green with the same or a broader command (a narrower subset is not proof):",
-                                ),
-                                failed_tests.describe()
-                            ),
-                            VerificationLevel::Compile => tr_en(
-                                "yalnızca derleme/sözdizimi kontrolü yapıldı (davranış test edilmedi)",
-                                "compile/syntax check only (behavior untested)",
-                            )
-                            .to_string(),
-                            _ => String::new(),
-                        };
-                        if !quiet {
-                            println!(
-                                "\n{}⚡ [SPAVN {} ({}/{}): '{}' -> {:?}]{}",
-                                YELLOW,
-                                tr_en("İddia Doğrulama Kapısı", "CLAIM GATE"),
-                                claim_gate_rounds,
-                                MAX_CLAIM_GATE_ROUNDS,
-                                claim_stem,
-                                highest_verification_level,
-                                RESET
-                            );
-                        }
-                        let gate_msg = format!(
-                            "[SPAVN CLAIM GATE]: You reported the issue as resolved ('{}'), but observed verification level is: {}. A compile check or lack of testing is not behavioral proof. Either run a real test/smoke check (e.g. `cargo test`, `pytest`, `npm test`, or execute a smoke command/curl against the changed path) for the changed behavior, or rewrite your response explicitly stating what was verified and what was left untested.",
-                            claim_stem, level_desc
-                        );
-                        let claim_nudge = ChatMessage::user(gate_msg);
-                        append_message(session_file, &claim_nudge);
-                        messages.push(claim_nudge);
-                        continue;
-                    } else {
-                        // Max rounds reached: accept the answer, but append a visible bilingual footer
-                        let footer = verification_footer(highest_verification_level, &failed_tests);
-                        if let Some(c) = &mut assistant_msg.content {
-                            if !c.contains("⚠ Doğrulama:") {
-                                c.push_str(&footer);
-                            }
-                        }
-                        if let Some(last_m) = messages.last_mut() {
-                            if last_m.role == "assistant" {
-                                last_m.content = assistant_msg.content.clone();
-                            }
-                        }
-                        rewrite_session(session_file, messages);
-                        if !quiet {
-                            println!("\n{}{}{}", YELLOW, footer.trim(), RESET);
-                        }
-                    }
-                }
-            } else if honest_disclosure || claim_gate_rounds > 0 || failed_tests.is_open() {
-                // Honest rewrite disclosing untested status, claim gate already completed in this
-                // turn, or a test still failing: accept the response with the true level appended.
-                // Do NOT fire the legacy nudge.
-                if highest_verification_level < VerificationLevel::Test {
-                    let footer = verification_footer(highest_verification_level, &failed_tests);
-                    if let Some(c) = &mut assistant_msg.content {
-                        if !c.contains("⚠ Doğrulama:") {
-                            c.push_str(&footer);
-                        }
-                    }
-                    if let Some(last_m) = messages.last_mut() {
-                        if last_m.role == "assistant" {
-                            last_m.content = assistant_msg.content.clone();
-                        }
-                    }
-                    rewrite_session(session_file, messages);
-                    if !quiet {
-                        println!("\n{}{}{}", YELLOW, footer.trim(), RESET);
-                    }
-                }
-            } else if highest_verification_level == VerificationLevel::None && !verification_nudged
-            {
-                // When no claim was made, no honest disclosure, claim gate hasn't fired,
-                // and files mutated without verification: run legacy nudge once.
+        // 5. Structural Verification Gate (language-agnostic):
+        // When a turn mutated files and observed verification is still below Test (or a failed
+        // test was not re-run green), nudge once to run behavioral verification. On the follow-up
+        // (or if the user asked not to run commands), accept the answer and append the factual
+        // verification footer.
+        if turn_had_mutations
+            && (highest_verification_level < VerificationLevel::Test || failed_tests.is_open())
+        {
+            if !verification_nudged {
                 verification_nudged = true;
-                let gate_msg = format!(
-                    "⚡ [SPAVN {}]",
-                    tr_en(
-                        "Otonom Doğrulama Kapısı: Dosya değişikliği sonrası derleme/test kontrolü tetikleniyor...",
-                        "VERIFICATION GATE: build/test check triggered after file edit"
+                let level_desc = match highest_verification_level {
+                    VerificationLevel::None => tr_en(
+                        "hiçbir doğrulama yapılmadı (davranış test edilmedi)",
+                        "no verification check was run (behavior untested)",
                     )
-                );
+                    .to_string(),
+                    VerificationLevel::Compile if failed_tests.is_open() => format!(
+                        "{} `{}`",
+                        tr_en(
+                            "bir test başarısız oldu ve aynı ya da daha geniş kapsamlı komutla tekrar yeşil çalıştırılmadı:",
+                            "a test failed and was never re-run green with the same or a broader command:",
+                        ),
+                        failed_tests.describe()
+                    ),
+                    VerificationLevel::Compile => tr_en(
+                        "yalnızca derleme/sözdizimi kontrolü yapıldı (davranış test edilmedi)",
+                        "compile/syntax check only (behavior untested)",
+                    )
+                    .to_string(),
+                    _ => String::new(),
+                };
                 if !quiet {
-                    println!("{}{}{}", YELLOW, gate_msg, RESET);
+                    println!(
+                        "\n{}⚡ [SPAVN {}: {:?}]{}",
+                        YELLOW,
+                        tr_en("Otonom Doğrulama Kapısı", "VERIFICATION GATE"),
+                        highest_verification_level,
+                        RESET
+                    );
                 }
-                let nudge = ChatMessage::user(
-                    "[SPAVN VERIFICATION GATE]: You modified file(s) via edit/write without running a verification check (`bash` build/test). Run a verification command now, then report the final result.",
-                );
+                let nudge = ChatMessage::user(format!(
+                    "[SPAVN VERIFICATION GATE]: File(s) were modified, and observed verification level is: {}. Run a real test or smoke check (`bash`) for the changed behavior. If the user explicitly asked not to run commands, do not run anything and clearly state what remains untested.",
+                    level_desc
+                ));
                 append_message(session_file, &nudge);
                 messages.push(nudge);
                 continue;
+            } else {
+                let footer = verification_footer(highest_verification_level, &failed_tests);
+                if let Some(c) = &mut assistant_msg.content {
+                    if !c.contains("⚠ ") {
+                        c.push_str(&footer);
+                    }
+                }
+                if let Some(last_m) = messages.last_mut() {
+                    if last_m.role == "assistant" {
+                        last_m.content = assistant_msg.content.clone();
+                    }
+                }
+                rewrite_session(session_file, messages);
+                if !quiet {
+                    println!("\n{}{}{}", YELLOW, footer.trim(), RESET);
+                }
             }
         }
 

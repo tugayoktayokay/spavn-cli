@@ -485,29 +485,30 @@ pub fn tool_definitions_for_turn_with_session(
     }
     if lower.contains("eval")
         || lower.contains("python")
-        || lower.contains("hesapla")
-        || lower.contains("analiz")
+        || lower.contains(".py")
         || lower.contains("csv")
         || lower.contains("repl")
+        || lower.contains("sql")
     {
         unlocked_local_tools.insert("eval".to_string());
     }
     if lower.contains("browser")
-        || lower.contains("tarayıcı")
         || lower.contains("screenshot")
-        || lower.contains("ekran görüntüsü")
+        || lower.contains("http://")
+        || lower.contains("https://")
         || lower.contains("localhost:")
         || lower.contains("127.0.0.1:")
+        || lower.contains(".html")
+        || lower.contains("cdp")
+        || lower.contains("playwright")
     {
         unlocked_local_tools.insert("browser".to_string());
     }
     if lower.contains("archive")
-        || lower.contains("oturum")
-        || lower.contains("geçmiş")
-        || lower.contains("dün")
         || lower.contains("session")
         || lower.contains("history")
-        || lower.contains("önceki")
+        || lower.contains("transcript")
+        || lower.contains("/resume")
     {
         unlocked_local_tools.insert("archive".to_string());
     }

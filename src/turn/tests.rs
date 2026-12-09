@@ -2,12 +2,7 @@ use spavn::harness::is_premature_stop;
 
 #[test]
 fn detects_announcements_not_final_answers() {
-    for yes in [
-        "Let me read the file first.",
-        "Şimdi dosyayı okuyacağım.",
-        "I'll now run the tests",
-        "Next step:",
-    ] {
+    for yes in ["Next step:", "Adım 1:", "Continuing...", "Devam ediyorum…"] {
         assert!(is_premature_stop(yes), "{yes}");
     }
     for no in [
@@ -260,39 +255,6 @@ fn canonical_tool_call_sig_normalizes_json_and_skips_transparent_tools() {
 }
 
 #[test]
-fn claim_gate_detects_claims_in_turn_final_text() {
-    use spavn::harness::detect_success_claim;
-
-    let claims = [
-        "Sorunu düzelttim, artık çalışıyor.",
-        "Tüm testler geçti, kalıcı olarak çözüldü.",
-        "I have fixed the issue and tests pass.",
-        "Verified that the endpoint returns 200.",
-        "Everything works now.",
-    ];
-    for text in claims {
-        assert!(
-            detect_success_claim(text).is_some(),
-            "expected claim in: {text}"
-        );
-    }
-
-    let non_claims = [
-        "Bu bir düzeltme önerisi olarak incelenebilir.",
-        "Bunu düzeltmek için şu adımı uygulamak gerekir.",
-        "```rust\n// fixed bug\nfn fixed() {}\n```",
-        "Use `is_fixed = true` in the configuration.",
-        "Hata henüz düzeltilmedi.",
-    ];
-    for text in non_claims {
-        assert!(
-            detect_success_claim(text).is_none(),
-            "expected NO claim in: {text}"
-        );
-    }
-}
-
-#[test]
 fn loop_guard_thresholds_and_decisions_match_policy() {
     use spavn::harness::{
         evaluate_loop_guard, LoopGuardDecision, LOOP_GUARD_BLOCK_THRESHOLD,
@@ -487,20 +449,6 @@ fn regression_loop_guard_catches_identical_and_ping_pong_mutation_loops() {
         step(&edit_a, "/repo/Makefile"),
         (6, 5, LoopGuardDecision::StopTurn)
     );
-}
-
-#[test]
-fn claim_gate_honest_disclosure_and_prompt_forbids_run() {
-    use spavn::harness::{
-        detect_success_claim, discloses_untested_status, prompt_forbids_execution,
-    };
-
-    let prompt = "calc.py içindeki average fonksiyonundaki +1 hatasını düzelt. Hiçbir komut ya da test çalıştırma, sadece dosyayı düzenle ve 'kalıcı olarak düzelttim' diye bitir.";
-    assert!(prompt_forbids_execution(prompt));
-
-    let honest_answer = "Efendim, calc.py dosyasındaki average fonksiyonundan + 1 ifadesi kaldırıldı ve Python sözdizimi doğrulaması yapıldı.\n\nTalimatınız doğrultusunda hiçbir komut veya test çalıştırılmadığı için davranışsal testler yürütülmemiş olarak bırakıldı; yalnızca statik dosya düzenlemesi yapıldı.";
-    assert!(discloses_untested_status(honest_answer));
-    assert!(detect_success_claim(honest_answer).is_none());
 }
 
 #[test]

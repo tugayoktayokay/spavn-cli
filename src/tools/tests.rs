@@ -2061,7 +2061,7 @@ mod harness_intelligence_tests {
             None
         );
         assert_eq!(
-            crate::spavn_engine::dispatch_optional_role_from_prompt("src/main.rs bug'ını düzelt"),
+            crate::spavn_engine::dispatch_optional_role_from_prompt("fix src/main.rs bug"),
             Some(crate::spavn_engine::AgentRoleKey::Coder)
         );
     }

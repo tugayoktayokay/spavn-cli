@@ -95,13 +95,6 @@ fn is_stopword(w: &str) -> bool {
             | "file"
             | "files"
             | "logic"
-            | "bir"
-            | "için"
-            | "ile"
-            | "veya"
-            | "nerede"
-            | "nasıl"
-            | "olan"
     )
 }
 
@@ -112,7 +105,7 @@ fn tokenize_query(s: &str) -> Vec<String> {
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
     {
-        if tok.chars().count() < 2 || is_stopword(tok) {
+        if tok.chars().count() < 3 || is_stopword(tok) {
             continue;
         }
         if seen.insert(tok.to_string()) {

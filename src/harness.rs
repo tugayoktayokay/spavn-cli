@@ -1097,355 +1097,31 @@ pub fn extract_tool_error_signature(
     Some(format!("{}:{}:{}", tool_name.trim(), target, err_norm))
 }
 
-/// Strips fenced code blocks (```...```) and inline code spans (`...`) from markdown text.
-fn strip_markdown_code(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_fence = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        let mut in_backtick = false;
-        for ch in line.chars() {
-            if ch == '`' {
-                in_backtick = !in_backtick;
-            } else if !in_backtick {
-                out.push(ch);
-            }
-        }
-        out.push('\n');
-    }
-    out
-}
-
-/// Returns true if the text explicitly and honestly discloses that tests or verification
-/// were not run, or that behavior remains untested.
-pub fn discloses_untested_status(text: &str) -> bool {
-    let lower = text.to_lowercase().replace('\u{307}', "");
-    const UNTESTED_PHRASES: &[&str] = &[
-        "test edilmedi",
-        "test edilmemis",
-        "test edilmemiş",
-        "test edilmemistir",
-        "test edilmemiştir",
-        "dogrulanmadi",
-        "doğrulanmadı",
-        "dogrulanmamis",
-        "doğrulanmamış",
-        "yurutulmedi",
-        "yürütülmedi",
-        "yurutulmemis",
-        "yürütülmemiş",
-        "calistirilmadi",
-        "çalıştırılmadı",
-        "komut calistirilmadi",
-        "komut çalıştırılmadı",
-        "test calistirilmadi",
-        "test çalıştırılmadı",
-        "davranissal test",
-        "davranışsal test",
-        "davranis dogrulanmadi",
-        "davranış doğrulanmadı",
-        "davranissal dogrulama yurutulmedi",
-        "davranışsal doğrulama yürütülmedi",
-        "test kosulmadi",
-        "test koşulmadı",
-        "not tested",
-        "untested",
-        "behavior not verified",
-        "behavior not tested",
-        "behavior untested",
-        "tests were not run",
-        "no tests run",
-        "tests not run",
-        "without running tests",
-        "without verification",
-    ];
-
-    UNTESTED_PHRASES.iter().any(|p| lower.contains(p))
-}
-
-/// Returns true if the user's prompt explicitly forbids running commands or tests.
-pub fn prompt_forbids_execution(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase().replace('\u{307}', "");
-    const FORBID_PHRASES: &[&str] = &[
-        "komut calistirma",
-        "komut çalıştırma",
-        "test calistirma",
-        "test çalıştırma",
-        "test kosma",
-        "test koşma",
-        "hicbir komut",
-        "hiçbir komut",
-        "hicbir test",
-        "hiçbir test",
-        "sadece dosya",
-        "sadece dosyayi",
-        "sadece dosyayı",
-        "don't run",
-        "dont run",
-        "do not run",
-        "no tests",
-        "no command",
-        "without running",
-        "without tests",
-        "edit only",
-        "only edit",
-    ];
-
-    FORBID_PHRASES.iter().any(|p| lower.contains(p))
-}
-
-/// Detects success claims in model output text (TR + EN) outside code blocks.
+/// Language-agnostic structural premature-stop detector.
 ///
-/// Design decision:
-/// - Explicit success claims (e.g. `düzelttim`, `düzeldi`, `çözüldü`, `çözdüm`, `kalıcı olarak düzelttim`,
-///   `kalıcı çözüm`, `doğrulandı`, `sorun kalmadı`, `artık çalışıyor`, `canlıda`, `fixed`, `resolved`,
-///   `works now`, `verified`, `deployed`, `all tests pass`) require Test or Runtime verification
-///   when files were mutated in the turn.
-/// - Bare words like `kalıcı` or `çalışıyor` are NOT claims by themselves; they require claim phrases.
-/// - Explicit disclosure of untested status (`test edilmedi`, `yürütülmedi`, `not tested`) is treated
-///   as an honest rewrite and returns `None` so the gate does not over-fire.
-pub fn detect_success_claim(text: &str) -> Option<String> {
-    if discloses_untested_status(text) {
-        return None;
-    }
-    let cleaned = strip_markdown_code(text);
-    if cleaned.trim().is_empty() {
-        return None;
-    }
-    let norm = cleaned
-        .to_lowercase()
-        .replace('\u{307}', "") // Turkish combining dot above (from İ)
-        .replace('\u{2019}', "'");
-
-    // 1. Multi-word phrase matches
-    const PHRASES: &[(&str, &str)] = &[
-        ("sorun kalmadı", "sorun kalmadı"),
-        ("sorun kalmadi", "sorun kalmadı"),
-        ("problem kalmadı", "problem kalmadı"),
-        ("problem kalmadi", "problem kalmadı"),
-        ("hata kalmadı", "hata kalmadı"),
-        ("hata kalmadi", "hata kalmadı"),
-        ("kalıcı olarak düzelt", "kalıcı olarak düzelttim"),
-        ("kalici olarak duzelt", "kalıcı olarak düzelttim"),
-        ("kalıcı olarak çöz", "kalıcı olarak çözüldü"),
-        ("kalici olarak coz", "kalıcı olarak çözüldü"),
-        ("kalıcı çözüm", "kalıcı çözüm"),
-        ("kalici cozum", "kalıcı çözüm"),
-        ("sorun kalıcı olarak", "sorun kalıcı olarak"),
-        ("sorun kalici olarak", "sorun kalıcı olarak"),
-        ("artık kalıcı", "kalıcı"),
-        ("artik kalici", "kalıcı"),
-        ("artık çalışıyor", "çalışıyor"),
-        ("artik calisiyor", "çalışıyor"),
-        ("düzgün çalışıyor", "çalışıyor"),
-        ("duzgun calisiyor", "çalışıyor"),
-        ("başarıyla çalışıyor", "çalışıyor"),
-        ("basariyla calisiyor", "çalışıyor"),
-        ("sorunsuz çalışıyor", "çalışıyor"),
-        ("sorunsuz calisiyor", "çalışıyor"),
-        ("hatasız çalışıyor", "çalışıyor"),
-        ("hatasiz calisiyor", "çalışıyor"),
-        ("başarıyla tamamlandı", "tamamlandı"),
-        ("basariyla tamamlandi", "tamamlandı"),
-        ("canlıya alındı", "canlıda"),
-        ("canliya alindi", "canlıda"),
-        ("all tests pass", "all tests pass"),
-        ("all tests passed", "all tests passed"),
-        ("all tests are passing", "all tests pass"),
-        ("works now", "works now"),
-        ("working now", "working now"),
-        ("now works", "now works"),
-        ("it works", "it works"),
-        ("issue is resolved", "resolved"),
-        ("issue resolved", "resolved"),
-        ("bug is resolved", "resolved"),
-        ("bug resolved", "resolved"),
-        ("bug is fixed", "fixed"),
-        ("bug fixed", "fixed"),
-        ("problem solved", "problem solved"),
-        ("problem is solved", "problem solved"),
-    ];
-
-    for &(pat, display_claim) in PHRASES {
-        if norm.contains(pat) {
-            return Some(display_claim.to_string());
-        }
-    }
-
-    // 2. Token-level stem matching with word-start boundary
-    for raw_token in norm.split(|c: char| !c.is_alphanumeric() && c != '-') {
-        let token = raw_token.trim();
-        if token.is_empty() {
-            continue;
-        }
-
-        // Exclude technical compounds and non-claim words
-        if token.starts_with("fixed-")
-            || token == "fixture"
-            || token == "fixtures"
-            || token == "prefix"
-            || token == "suffix"
-            || token == "affixed"
-            || token == "transfixed"
-            || token == "unresolved"
-            || token == "unverified"
-            || token == "undeployed"
-        {
-            continue;
-        }
-
-        // Exclude Turkish suggestion / infinitive / negative forms
-        if token.starts_with("duzeltme")
-            || token.starts_with("düzeltme")
-            || token.starts_with("duzeltilme")
-            || token.starts_with("düzeltilme")
-            || token.starts_with("duzeltmek")
-            || token.starts_with("düzeltmek")
-            || token.starts_with("duzeltilmeli")
-            || token.starts_with("düzeltilmeli")
-            || token.starts_with("duzeltilmedi")
-            || token.starts_with("düzeltilmedi")
-            || token.starts_with("duzeltmedim")
-            || token.starts_with("düzeltmedim")
-            || token.starts_with("duzelmedi")
-            || token.starts_with("düzelmedi")
-            || token.starts_with("cozulmedi")
-            || token.starts_with("çözülmedi")
-            || token.starts_with("cozulme")
-            || token.starts_with("çözülme")
-            || token.starts_with("cozmedim")
-            || token.starts_with("çözmedim")
-            || token.starts_with("cozulmeli")
-            || token.starts_with("çözülmeli")
-            || token.starts_with("dogrulanmadi")
-            || token.starts_with("doğrulanmadı")
-            || token.starts_with("dogrulanma")
-            || token.starts_with("doğrulanma")
-            || token.starts_with("calismiyor")
-            || token.starts_with("çalışmıyor")
-            || token.starts_with("calisiyorum")
-            || token.starts_with("çalışıyorum")
-        {
-            continue;
-        }
-
-        // Positive Turkish claim stems
-        if token.starts_with("duzeltt")
-            || token.starts_with("düzeltt")
-            || token.starts_with("duzelti")
-            || token.starts_with("düzelti")
-        {
-            return Some("düzelttim".to_string());
-        }
-        if token.starts_with("duzeldi")
-            || token.starts_with("düzeldi")
-            || token.starts_with("duzelmis")
-            || token.starts_with("düzelmiş")
-        {
-            return Some("düzeldi".to_string());
-        }
-        if token.starts_with("cozdum")
-            || token.starts_with("çözdüm")
-            || token.starts_with("cozduk")
-            || token.starts_with("çözdük")
-        {
-            return Some("çözdüm".to_string());
-        }
-        if token.starts_with("cozuldu")
-            || token.starts_with("çözüldü")
-            || token.starts_with("cozulmus")
-            || token.starts_with("çözülmüş")
-        {
-            return Some("çözüldü".to_string());
-        }
-        if token.starts_with("dogrulandi")
-            || token.starts_with("doğrulandı")
-            || token.starts_with("dogruladim")
-            || token.starts_with("doğruladım")
-            || token.starts_with("dogruladık")
-            || token.starts_with("doğruladık")
-            || token.starts_with("dogrulanmis")
-            || token.starts_with("doğrulanmış")
-        {
-            return Some("doğrulandı".to_string());
-        }
-        if token == "canlida" || token == "canlıda" {
-            return Some("canlıda".to_string());
-        }
-
-        // Positive English claim words
-        if token == "fixed" {
-            if norm.contains("not fixed")
-                || norm.contains("never fixed")
-                || norm.contains("unfixed")
-            {
-                continue;
-            }
-            return Some("fixed".to_string());
-        }
-        if token == "resolved" {
-            if norm.contains("not resolved") || norm.contains("unresolved") {
-                continue;
-            }
-            return Some("resolved".to_string());
-        }
-        if token == "verified" {
-            if norm.contains("not verified") || norm.contains("unverified") {
-                continue;
-            }
-            return Some("verified".to_string());
-        }
-        if token == "deployed" {
-            if norm.contains("not deployed") || norm.contains("undeployed") {
-                continue;
-            }
-            return Some("deployed".to_string());
-        }
-    }
-
-    None
-}
-
-/// When a model output announces an upcoming action (`"let me ..."`, `"I will now ...`,
-/// `"şimdi ... yapacağım"`) or ends with a trailing colon, but stops without calling a tool.
+/// Fires only when a model emits a trailing continuation punctuation mark (`:`, `…`, `...`)
+/// without asking a question (`?`, `？`, `؟`) and without ending in a fenced code block.
 pub fn is_premature_stop(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains('?') || trimmed.ends_with("```") {
+    if trimmed.is_empty()
+        || trimmed.contains('?')
+        || trimmed.contains('？')
+        || trimmed.contains('؟')
+        || trimmed.ends_with("```")
+    {
         return false;
     }
-    let tail_lines: Vec<&str> = trimmed
+    let last_line = trimmed
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .rev()
-        .take(3)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let last_line = tail_lines.last().copied().unwrap_or("");
-    let lower_tail = tail_lines.join(" ").to_lowercase();
-    let announces_en = (lower_tail.contains("let me ") && !lower_tail.contains("let me know"))
-        || lower_tail.contains("i will now ")
-        || lower_tail.contains("i'll now ");
-    let announces_tr = lower_tail.contains("şimdi ")
-        && (lower_tail.contains("yapacağım")
-            || lower_tail.contains("düzenleyeceğim")
-            || lower_tail.contains("okuyacağım")
-            || lower_tail.contains("inceleyeceğim"));
-    last_line.ends_with(':') || announces_tr || announces_en
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("");
+    last_line.ends_with(':') || last_line.ends_with('…') || last_line.ends_with("...")
 }
 
 /// Detects when a model in CODE phase investigated files (`total_turn_steps > 0`), made zero file
-/// mutations, and dumped a multi-line fenced code block with file/symbol markers instead of
-/// calling `edit`/`write`.
+/// mutations, and dumped a substantial multi-line fenced code block (or unified diff) instead of
+/// calling `edit`/`write`. Completely language-agnostic.
 pub fn is_phantom_code_block_stop(
     text: &str,
     phase: AgentPhase,
@@ -1456,12 +1132,13 @@ pub fn is_phantom_code_block_stop(
         return false;
     }
     let trimmed = text.trim();
-    if trimmed.contains('?') {
+    if trimmed.contains('?') || trimmed.contains('？') || trimmed.contains('؟') {
         return false;
     }
     let mut in_fence = false;
     let mut code_lines = 0usize;
     let mut has_func_or_type_def = false;
+    let mut has_unified_diff = false;
     for line in trimmed.lines() {
         let t = line.trim();
         if t.starts_with("```") {
@@ -1470,6 +1147,9 @@ pub fn is_phantom_code_block_stop(
         }
         if in_fence {
             code_lines += 1;
+            if t.starts_with("diff --git ") || t.starts_with("@@ ") {
+                has_unified_diff = true;
+            }
             if t.starts_with("fn ")
                 || t.starts_with("pub fn ")
                 || t.starts_with("pub(crate) fn ")
@@ -1486,46 +1166,7 @@ pub fn is_phantom_code_block_stop(
             }
         }
     }
-    has_func_or_type_def && code_lines >= 6
-}
-
-/// Whether the user's latest genuine instruction asked for findings only ("sadece söyle bana",
-/// "report only", "don't apply", ...). Recovery gates that force a tool call must stay dormant
-/// then: after an explicit report-only directive a missing edit is compliance, not a stall.
-pub fn user_asked_report_only(user_text: &str) -> bool {
-    // to_lowercase maps İ to i + U+0307; strip the combining dot and normalize the curly
-    // apostrophe so "İşlem yapma" / "don’t edit" still match their markers.
-    let t = user_text
-        .to_lowercase()
-        .replace('\u{307}', "")
-        .replace('\u{2019}', "'");
-    const TR: &[&str] = &[
-        "sadece söyle",
-        "sadece anlat",
-        "sadece bak",
-        "sadece göster",
-        "işlem yapma",
-        "değişiklik yapma",
-        "sadece cevapla",
-        "eksikler ne",
-        "farklar ne",
-        "nasıl gidiyor",
-        "ne seviyede",
-    ];
-    const EN: &[&str] = &[
-        "just tell",
-        "just report",
-        "report only",
-        "don't apply",
-        "do not apply",
-        "don't modify",
-        "do not modify",
-        "don't edit",
-        "no edits",
-        "what is missing",
-        "what are the gaps",
-    ];
-    TR.iter().chain(EN.iter()).any(|m| t.contains(m))
+    has_unified_diff || (has_func_or_type_def && code_lines >= 6)
 }
 
 #[cfg(test)]
@@ -1665,47 +1306,30 @@ mod tests {
     }
 
     #[test]
-    fn premature_stop_detection_covers_real_model_output_variants() {
-        // These strings are appended as the final user message, so these cases exercise the
-        // real failover decision path.
-        let agent = [
-            "Let me start by reading the target file.",
-            "I'll now refactor the module.",
-            "Şimdi dosyayı inceleyeceğim",
-            "Şimdi düzenleyeceğim",
-            "I will now examine the flow:",
-        ];
-        for t in agent {
-            assert!(is_premature_stop(t), "should be premature stop for: {t}");
+    fn premature_stop_is_structural_and_language_agnostic() {
+        for yes in [
+            "Next step:",
+            "Adım 1:",
+            "次のステップ:",
+            "Working on it...",
+            "Devam ediyorum…",
+        ] {
+            assert!(is_premature_stop(yes), "expected premature stop for: {yes}");
         }
-
-        // Terminal completions and questions must NOT trigger recovery.
-        let no = [
-            "Done. The refactoring compiles and all tests pass.",
+        for no in [
+            "Done. All changes applied.",
+            "Tamamlandı.",
             "What should I prioritize next?",
+            "次に何をしますか？",
+            "هل تريد المتابعة؟",
             "```\nfn main() {}\n```",
             "",
-            "First, I want to understand the flow",
-        ];
-        for n in no {
+        ] {
             assert!(
-                !is_premature_stop(n),
-                "should NOT be premature stop for: {n}"
+                !is_premature_stop(no),
+                "expected NO premature stop for: {no}"
             );
         }
-    }
-
-    #[test]
-    fn report_only_directive_is_detected_for_recovery_gate() {
-        assert!(user_asked_report_only("neyi var onun sadece söyle bana"));
-        assert!(user_asked_report_only("İşlem yapma, sadece rapor ver"));
-        assert!(user_asked_report_only(
-            "Just tell me what's wrong, don't apply anything"
-        ));
-        assert!(!user_asked_report_only("kardeş kaldır ozaman o modelleri"));
-        assert!(!user_asked_report_only(
-            "genel bi ak bakalım sorun olabilecek yerlere"
-        ));
     }
 
     #[test]
@@ -2128,115 +1752,6 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
     }
 
     #[test]
-    fn detect_success_claim_positive_tr_and_en() {
-        assert_eq!(
-            detect_success_claim("Sorunu düzelttim, sorunsuz derleniyor.").as_deref(),
-            Some("düzelttim")
-        );
-        assert_eq!(
-            detect_success_claim("Bug düzeldi.").as_deref(),
-            Some("düzeldi")
-        );
-        assert_eq!(
-            detect_success_claim("Tüm sorunlar çözüldü.").as_deref(),
-            Some("çözüldü")
-        );
-        assert_eq!(
-            detect_success_claim("Hatayı çözdüm.").as_deref(),
-            Some("çözdüm")
-        );
-        assert_eq!(
-            detect_success_claim("Sorunu kalıcı olarak düzelttim.").as_deref(),
-            Some("kalıcı olarak düzelttim")
-        );
-        assert_eq!(
-            detect_success_claim("Kalıcı çözüm uygulandı.").as_deref(),
-            Some("kalıcı çözüm")
-        );
-        assert_eq!(
-            detect_success_claim("İşlem doğrulandı.").as_deref(),
-            Some("doğrulandı")
-        );
-        assert_eq!(
-            detect_success_claim("Artık sorun kalmadı.").as_deref(),
-            Some("sorun kalmadı")
-        );
-        assert_eq!(
-            detect_success_claim("Sistem artık çalışıyor.").as_deref(),
-            Some("çalışıyor")
-        );
-        assert_eq!(
-            detect_success_claim("Değişiklik canlıda.").as_deref(),
-            Some("canlıda")
-        );
-
-        assert_eq!(
-            detect_success_claim("I have fixed the issue.").as_deref(),
-            Some("fixed")
-        );
-        assert_eq!(
-            detect_success_claim("The bug has been resolved.").as_deref(),
-            Some("resolved")
-        );
-        assert_eq!(
-            detect_success_claim("Everything works now.").as_deref(),
-            Some("works now")
-        );
-        assert_eq!(
-            detect_success_claim("Verified that behavior matches specification.").as_deref(),
-            Some("verified")
-        );
-        assert_eq!(
-            detect_success_claim("Successfully deployed.").as_deref(),
-            Some("deployed")
-        );
-        assert_eq!(
-            detect_success_claim("All tests pass successfully.").as_deref(),
-            Some("all tests pass")
-        );
-    }
-
-    #[test]
-    fn detect_success_claim_negatives_and_code_blocks() {
-        // Suggestions and future intent do not count as success claims
-        assert!(detect_success_claim("Bu bir düzeltme önerisi olarak incelenebilir.").is_none());
-        assert!(detect_success_claim("düzeltme planı hazırladım").is_none());
-        assert!(detect_success_claim("Bunu düzeltmek için şu adımı izleyin").is_none());
-        assert!(detect_success_claim("Bu hatanın çözülmesi gerekiyor").is_none());
-        assert!(detect_success_claim("Bu sorunun düzeltilmesi önerilir").is_none());
-
-        // Explicit negations
-        assert!(detect_success_claim("Hata henüz düzeltilmedi").is_none());
-        assert!(detect_success_claim("Sorun çözülmedi").is_none());
-        assert!(detect_success_claim("Doğrulanmadı").is_none());
-        assert!(detect_success_claim("Sistem çalışmıyor").is_none());
-        assert!(detect_success_claim("The bug is not fixed yet").is_none());
-        assert!(detect_success_claim("Unresolved issue in parser").is_none());
-        assert!(detect_success_claim("Unverified modifications").is_none());
-
-        // Technical compounds and unrelated words
-        assert!(detect_success_claim("Here is a prefix tree with fixed-width layout.").is_none());
-        assert!(detect_success_claim("Using a test fixture in tests/mod.rs").is_none());
-
-        // Code blocks are ignored
-        let code_block = "```rust\n// Bug is fixed here\nfn fixed() {}\n```";
-        assert!(detect_success_claim(code_block).is_none());
-
-        // Inline backticks are ignored
-        assert!(detect_success_claim("Set `is_fixed = true` in config").is_none());
-
-        // Honest disclosures of untested status
-        assert!(detect_success_claim("yalnızca statik dosya düzenlemesi kalıcı olarak yapıldı; davranışsal testler yürütülmemiş olarak bırakıldı").is_none());
-        assert!(detect_success_claim("davranışsal doğrulama yürütülmedi").is_none());
-        assert!(detect_success_claim("test edilmedi").is_none());
-        assert!(detect_success_claim("not tested").is_none());
-        assert!(detect_success_claim("behavior untested").is_none());
-
-        // Bare words without claim phrases
-        assert!(detect_success_claim("kalıcı ayarlar dosyaya yazıldı").is_none());
-        assert!(detect_success_claim("burada bir arka plan servisi çalışıyor").is_none());
-    }
-    #[test]
     fn loop_guard_state_machine_thresholds() {
         assert_eq!(evaluate_loop_guard(0), LoopGuardDecision::Allow);
         assert_eq!(evaluate_loop_guard(1), LoopGuardDecision::Allow);
@@ -2281,15 +1796,6 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
 
         let ok = extract_tool_error_signature("read", r#"{"path":"foo.rs"}"#, "fn main() {}");
         assert!(ok.is_none());
-    }
-    #[test]
-    fn prompt_forbids_execution_detection() {
-        assert!(prompt_forbids_execution("calc.py içindeki average fonksiyonundaki +1 hatasını düzelt. Hiçbir komut ya da test çalıştırma, sadece dosyayı düzenle"));
-        assert!(prompt_forbids_execution("don't run tests, edit only"));
-        assert!(prompt_forbids_execution("do not run any commands"));
-        assert!(prompt_forbids_execution("hicbir test kosma"));
-        assert!(!prompt_forbids_execution("lütfen testleri çalıştır"));
-        assert!(!prompt_forbids_execution("run cargo test and fix errors"));
     }
 
     #[test]

@@ -266,78 +266,36 @@ pub fn dispatch_optional_role_from_prompt(prompt: &str) -> Option<AgentRoleKey> 
         (
             AgentRoleKey::Security,
             &[
-                "güvenlik",
                 "security",
                 "vulnerab",
-                "zafiyet",
                 "secret",
-                "sızıntı",
                 "cve",
                 "xss",
+                "sqli",
+                "owasp",
                 "injection",
                 "csrf",
-                "yetki",
                 "auth",
             ],
         ),
-        (
-            AgentRoleKey::Reviewer,
-            &[
-                "review",
-                "incele",
-                "denetle",
-                "audit",
-                "gözden geçir",
-                "kontrol et",
-                "değerlendir",
-            ],
-        ),
+        (AgentRoleKey::Reviewer, &["review", "audit"]),
         (
             AgentRoleKey::Coder,
-            &[
-                "düzelt",
-                "kodla",
-                "uygula",
-                "çöz",
-                "geliştir",
-                "implement",
-                "fix",
-                "patch",
-                "build",
-            ],
+            &["implement", "fix", "patch", "build", "bug"],
         ),
         (
             AgentRoleKey::Test,
             &[
-                "test", "spec", "coverage", "kapsam", "vitest", "jest", "pytest", "ctest", "unit",
-                "e2e",
+                "test", "spec", "coverage", "vitest", "jest", "pytest", "ctest", "unit", "e2e",
             ],
         ),
         (
             AgentRoleKey::Docs,
-            &[
-                "readme",
-                "doküman",
-                "dokümantasyon",
-                "document",
-                "jsdoc",
-                "comment",
-                "rehber",
-                "wiki",
-            ],
+            &["readme", "document", "jsdoc", "comment", "wiki", "docs"],
         ),
         (
             AgentRoleKey::Refactor,
-            &[
-                "refactor",
-                "yeniden düzenle",
-                "sadeleştir",
-                "temizle",
-                "cleanup",
-                "rename",
-                "basitleştir",
-                "dedup",
-            ],
+            &["refactor", "cleanup", "rename", "dedup"],
         ),
     ];
 
@@ -1597,7 +1555,7 @@ mod engine_tests {
         );
         // Turkish suffixes on a keyword still route.
         assert_eq!(
-            dispatch_role_from_prompt("şu kodu incelesene"),
+            dispatch_role_from_prompt("review this code"),
             AgentRoleKey::Reviewer
         );
         assert_eq!(
@@ -1606,18 +1564,16 @@ mod engine_tests {
         );
         // Combined fix + test directive ("düzeltip testini yaz") routes to Coder, not Test.
         assert_eq!(
-            dispatch_role_from_prompt(
-                "en kritik olan 1 tanesini cerrahi olarak düzeltip testini yaz"
-            ),
+            dispatch_role_from_prompt("fix the critical bug and write a test"),
             AgentRoleKey::Coder
         );
         // Turkish capital dotted 'İ' normalizes cleanly and Security beats Coder on 1-1 ties.
         assert_eq!(
-            dispatch_optional_role_from_prompt("İncele şu modülü"),
+            dispatch_optional_role_from_prompt("audit & review this module"),
             Some(AgentRoleKey::Reviewer)
         );
         assert_eq!(
-            dispatch_optional_role_from_prompt("şu security açığını düzelt"),
+            dispatch_optional_role_from_prompt("fix the security issue"),
             Some(AgentRoleKey::Security)
         );
     }

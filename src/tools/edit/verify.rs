@@ -218,10 +218,6 @@ pub fn find_unfinished_or_dummy_line(path: &Path, content: &str) -> Option<(usiz
                 "mock data for now",
                 "dummy data for now",
                 "hardcoded dummy",
-                "oluştur (dummy)",
-                "olustur (dummy)",
-                "sahte çıktı",
-                "gecici dummy",
             ];
             if COMMENT_ADMISSIONS.iter().any(|pat| low.contains(pat)) {
                 return Some((idx + 1, trimmed.to_string()));
