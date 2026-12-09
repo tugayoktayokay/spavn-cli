@@ -97,12 +97,30 @@ pub fn build_run_args(args: &Value) -> Result<(Vec<String>, String), String> {
     Ok((argv, cwd.to_string()))
 }
 
+/// Path of the spavn binary to spawn for each run.
+///
+/// A long-lived MCP server outlives binary upgrades: after `install`/`spavn update` replaces
+/// the file, Linux reports `current_exe()` as `"<path> (deleted)"`, which no longer exists.
+/// Strip that marker and run the binary now installed at the same path (the upgraded one).
+pub fn resolve_self_exe() -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(strip_deleted_marker(&exe))
+}
+
+fn strip_deleted_marker(exe: &std::path::Path) -> std::path::PathBuf {
+    let s = exe.to_string_lossy();
+    match s.strip_suffix(" (deleted)") {
+        Some(orig) => std::path::PathBuf::from(orig),
+        None => exe.to_path_buf(),
+    }
+}
+
 fn run_spavn(args: &Value) -> (String, bool) {
     let (argv, cwd) = match build_run_args(args) {
         Ok(v) => v,
         Err(e) => return (format!("spavn_run error: {e}"), true),
     };
-    let exe = match std::env::current_exe() {
+    let exe = match resolve_self_exe() {
         Ok(p) => p,
         Err(e) => return (format!("spavn_run error: cannot locate binary: {e}"), true),
     };
@@ -211,6 +229,17 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgraded_binary_path_drops_deleted_marker() {
+        let p = std::path::Path::new("/home/u/.local/bin/spavn (deleted)");
+        assert_eq!(
+            strip_deleted_marker(p),
+            std::path::PathBuf::from("/home/u/.local/bin/spavn")
+        );
+        let q = std::path::Path::new("/usr/bin/spavn");
+        assert_eq!(strip_deleted_marker(q), q.to_path_buf());
+    }
 
     #[test]
     fn initialize_and_list() {

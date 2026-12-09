@@ -4,6 +4,7 @@
 
 ### Fixes
 - **Critical, `edit` (`src/tools/edit/mod.rs`)**: An edit call that omitted `new_text` was treated as an empty replacement, silently deleting the matched code while reporting success. A missing field is now rejected with `MISSING_NEW_TEXT` and the file is left untouched; an explicit `""` still deletes on purpose. Applies to single and multi-edit forms.
+- **MCP server (`src/mcp_server.rs`)**: A running `spavn mcp` server broke after the binary was upgraded in place (Linux reports the old path as `(deleted)`, so every `spavn_run` failed with `No such file or directory`). It now runs the binary installed at the same path.
 - **Escalation (`src/turn/mod.rs`)**: When a stuck local loop escalated to `fallback_cloud_model` and that model failed (404, missing key, no credits), the whole run aborted. The step now falls back to the local model and the task continues.
 
 ## v0.2.38 (2026-12-09) — MCP Server Mode & Isolated Worktree Runs
