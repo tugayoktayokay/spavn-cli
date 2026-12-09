@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.37 (2026-12-09) — Universal Structural Harness, Security Hardening & Windows CI
+
+### Universal Harness (`src/harness.rs`, `src/turn/mod.rs`, `src/spavn_engine.rs`, `src/tools/`)
+- **Refactor, language-agnostic verification & premature-stop gates**: Replaced TR/EN word-list heuristics (`detect_success_claim`, `discloses_untested_status`, `prompt_forbids_execution`, `user_asked_report_only`, Turkish role/tool/stopword/dummy-comment lists) with deterministic structural verification and punctuation-based premature-stop gates.
+
+### Security, Reliability & Cross-Platform (`src/hud/`, `src/http.rs`, `src/config.rs`, `src/spavn_engine.rs`, `src/tools/`)
+- **Fix, browser URL opener validation (`src/hud/pickers.rs`)**: Enforced `http://`/`https://` scheme, rejected control/whitespace/shell metacharacters, and used `open --` on macOS.
+- **Fix, explicit HTTP response limit (`src/http.rs`)**: Added explicit `16 MiB` limit on all `ureq` `read_to_string()` body reads.
+- **Fix, atomic `0o600` secret/cache writes (`src/spavn_engine.rs`, `src/config.rs`)**: Switched `audit.key`, `models_cache.json`, and `models_dev_cache.json` to `write_atomic` to close permission TOCTOU windows.
+- **Fix, SSH fleet radar hardening (`src/hud/cards.rs`)**: Added `-o BatchMode=yes`, `--` argument separator, and rejection of targets starting with `-`.
+- **Fix, cross-platform utilities & zero prod `unwrap()`**: Replaced `/bin/date` fork with pure Rust `SystemTime` civil calendar conversion, `/tmp` with `std::env::temp_dir()`, `which` with `PATH` lookup, and removed the final 4 production `.unwrap()` calls in `browser.rs` and `eval.rs`.
+- **Fix, Windows CI (`src/turn/mod.rs`, `src/turn/bridge.rs`)**: Gated `turn::bridge` module with `#[cfg(unix)]` so `cargo clippy --all-targets --all-features -- -D warnings` passes on Windows, Ubuntu, and macOS.
+
 ## v0.2.36 (2026-12-09) — Security Hardening, Monotonic KV-Cache Tool Schema & Warm LSP Diagnostics
 
 ### Security & Sandbox Hardening (`src/guard.rs`, `src/http.rs`, `src/update.rs`, `src/session.rs`, `src/tools/`)
