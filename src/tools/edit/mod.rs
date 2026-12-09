@@ -171,6 +171,28 @@ pub(crate) fn extract_function_arity(text: &str, sym: &str) -> Option<usize> {
 
 /// Extracts the primary declared identifier from a structural signature line
 /// (e.g. `pub fn foo(`, `const handleSend = async () =>`, `export function bar(`).
+/// Replacement text for an edit. `None` means the model omitted the field entirely, which is
+/// different from an explicit `""` (an intentional deletion): treating an omitted field as
+/// empty silently wipes the matched code while reporting success.
+fn new_text_arg(v: &Value) -> Option<&str> {
+    [
+        "new_text",
+        "new_string",
+        "new_str",
+        "replace",
+        "replacement",
+    ]
+    .iter()
+    .find_map(|k| v.get(*k).and_then(Value::as_str))
+}
+
+fn missing_new_text_error(path: &str) -> String {
+    format!(
+        "Edit error [MISSING_NEW_TEXT]: no new_text given for {}. Nothing was changed. Send old_text AND new_text (use \"\" only to delete on purpose).",
+        path
+    )
+}
+
 fn extract_declared_symbol_name(line: &str) -> Option<String> {
     if !is_structural_outline_line(line) {
         return None;
@@ -395,14 +417,10 @@ pub(crate) fn exec_edit(ctx: &mut ToolContext, args: &Value) -> String {
     if let Some(edits_arr) = args.get("edits").and_then(|v| v.as_array()) {
         if !edits_arr.is_empty() {
             for item in edits_arr {
-                let sub_new = item
-                    .get("new_text")
-                    .or_else(|| item.get("new_string"))
-                    .or_else(|| item.get("new_str"))
-                    .or_else(|| item.get("replace"))
-                    .or_else(|| item.get("replacement"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let sub_new = match new_text_arg(item) {
+                    Some(s) => s,
+                    None => return missing_new_text_error(raw_path),
+                };
                 let leaked_secrets = crate::spavn_engine::detect_secrets_in_text(sub_new);
                 if !leaked_secrets.is_empty() && ctx.access != AccessMode::Sovereign {
                     let secret_msg = crate::config::tr_en(
@@ -470,14 +488,10 @@ pub(crate) fn exec_edit(ctx: &mut ToolContext, args: &Value) -> String {
                     item,
                     &["old_text", "old_string", "old_str", "search", "target"],
                 );
-                let sub_new = item
-                    .get("new_text")
-                    .or_else(|| item.get("new_string"))
-                    .or_else(|| item.get("new_str"))
-                    .or_else(|| item.get("replace"))
-                    .or_else(|| item.get("replacement"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let sub_new = match new_text_arg(item) {
+                    Some(s) => s,
+                    None => return missing_new_text_error(raw_path),
+                };
                 let sub_range = extract_hunk_line_range(item, None);
                 let sub_insert_after = extract_insert_after_line(item);
                 match apply_edit_hunk_in_memory(
@@ -636,14 +650,10 @@ fn exec_edit_single_with_range(
         args,
         &["old_text", "old_string", "old_str", "search", "target"],
     );
-    let new_text = args
-        .get("new_text")
-        .or_else(|| args.get("new_string"))
-        .or_else(|| args.get("new_str"))
-        .or_else(|| args.get("replace"))
-        .or_else(|| args.get("replacement"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let new_text = match new_text_arg(args) {
+        Some(s) => s,
+        None => return missing_new_text_error(raw_path),
+    };
     if is_compacted_placeholder(old_text) || is_compacted_placeholder(new_text) {
         return format!(
             "Edit error [COMPACTED_PLACEHOLDER_REJECTED]: Refused to apply history-compaction placeholder to {}. Provide the real code snippet instead.",

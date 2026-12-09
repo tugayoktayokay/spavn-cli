@@ -388,3 +388,20 @@ pub fn a_three() {}
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn missing_new_text_is_rejected_and_keeps_file() {
+    assert_eq!(
+        super::new_text_arg(&serde_json::json!({"old_text": "a"})),
+        None
+    );
+    assert_eq!(
+        super::new_text_arg(&serde_json::json!({"old_text": "a", "new_text": ""})),
+        Some("")
+    );
+    assert_eq!(
+        super::new_text_arg(&serde_json::json!({"new_string": "b"})),
+        Some("b")
+    );
+    assert!(super::missing_new_text_error("x.py").contains("MISSING_NEW_TEXT"));
+}

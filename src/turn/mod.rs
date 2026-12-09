@@ -619,6 +619,47 @@ pub(crate) fn run_agent_turn(
                             fb_res?
                         }
                     }
+                } else if escalated_cloud && partial_content.borrow().is_empty() {
+                    // The cloud model is only a helper for a stuck local loop; if it is
+                    // unreachable (bad key, 404, no credits) keep working locally instead of
+                    // aborting the whole task.
+                    if !quiet {
+                        println!(
+                            "\n{}⚠️  {} ({}) — {}{}",
+                            YELLOW,
+                            tr_en(
+                                "Bulut yükseltmesi başarısız, yerel modelle devam ediliyor",
+                                "Cloud escalation failed, continuing with the local model"
+                            ),
+                            err,
+                            endpoint.key,
+                            RESET
+                        );
+                    }
+                    let (local_view, _) = prepare_context_window(
+                        endpoint,
+                        messages,
+                        session_file,
+                        endpoint.context_window_tokens(),
+                        total_turn_steps,
+                        &mut last_observed_total_tokens,
+                        &mut file_read_spans,
+                        ctx,
+                        quiet,
+                    );
+                    stream_chat_completion(
+                        endpoint,
+                        &local_view,
+                        &tools_spec,
+                        |think_delta| {
+                            if !quiet {
+                                hud::stream_thinking_delta(think_delta, show_thinking);
+                            }
+                        },
+                        |c| {
+                            partial_content.borrow_mut().push_str(c);
+                        },
+                    )?
                 } else {
                     return Err(err);
                 }
