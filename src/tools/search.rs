@@ -938,7 +938,7 @@ pub(crate) fn exec_glob(ctx: &mut ToolContext, args: &Value) -> String {
              if command -v rg >/dev/null 2>&1; then \
                  rg --files --color never {} -g {} -- {} | head -n {}; \
              else \
-                 find {} -type f {} {} | head -n {}; \
+                 find {} {} {} -print | head -n {}; \
              fi",
             if hidden { "--hidden" } else { "" },
             q_pat,
@@ -985,7 +985,7 @@ pub(crate) fn exec_glob(ctx: &mut ToolContext, args: &Value) -> String {
              if command -v rg >/dev/null 2>&1; then \
                  rg --files --color never {} -g {} -- {} | head -n {}; \
              else \
-                 find {} -type f {} {} | head -n {}; \
+                 find {} {} {} -print | head -n {}; \
              fi",
             if hidden { "--hidden" } else { "" },
             q_pat,
@@ -1378,16 +1378,17 @@ pub(crate) fn ast_grep_available() -> Option<&'static str> {
     *BIN
 }
 
-/// `find` predicates that skip VCS/dependency/build trees (and dot-paths unless `hidden`),
-/// mirroring what `rg --files` ignores so a large remote repo does not flood the result.
+/// `find` predicates that prune VCS/dependency/build trees (and dot-entries unless `hidden`)
+/// without descending into them. `-mindepth 1` keeps an explicitly passed dot-directory root
+/// (e.g. `~/.config` or `~/.claude-team-proxy`) searchable while still pruning nested dotfiles.
 pub(crate) fn find_prune_expr(hidden: bool) -> String {
-    let mut s = String::from(
-        "-not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/dist/*'",
-    );
-    if !hidden {
-        s.push_str(" -not -path '*/.*'");
+    if hidden {
+        "-mindepth 1 \\( -name .git -o -name node_modules -o -name target -o -name dist \\) -prune -o -type f"
+            .to_string()
+    } else {
+        "-mindepth 1 \\( -name .git -o -name node_modules -o -name target -o -name dist -o -name '.*' \\) -prune -o -type f"
+            .to_string()
     }
-    s
 }
 
 /// Extra `grep` flags matching the rg branch: `-C n` for context and `--include` for a file
@@ -1504,9 +1505,12 @@ mod remote_fallback_tests {
     fn find_prune_and_grep_flags() {
         use super::{find_prune_expr, grep_fallback_flags};
         let shown = find_prune_expr(true);
-        assert!(shown.contains("'*/.git/*'") && shown.contains("'*/node_modules/*'"));
-        assert!(!shown.contains("'*/.*'"));
-        assert!(find_prune_expr(false).ends_with("-not -path '*/.*'"));
+        assert!(shown.starts_with("-mindepth 1 "));
+        assert!(shown.contains("-name .git") && shown.contains("-name node_modules"));
+        assert!(shown.contains("-prune -o -type f"));
+        assert!(!shown.contains("-name '.*'"));
+        let default_expr = find_prune_expr(false);
+        assert!(default_expr.contains("-name '.*'") && default_expr.contains("-prune -o -type f"));
         let hid = " --exclude-dir='.*'";
         assert_eq!(grep_fallback_flags(0, "", "/repo"), hid);
         assert_eq!(grep_fallback_flags(0, "", "/home/u/.config"), "");
