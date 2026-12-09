@@ -37,6 +37,7 @@ pub mod harness;
 pub mod http;
 pub mod hud;
 pub mod markdown;
+pub mod mcp_server;
 pub mod memory;
 pub mod router;
 pub mod session;

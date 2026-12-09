@@ -79,6 +79,8 @@ fn main() {
     let mut max_cost_usd: Option<f64> = std::env::var("SPAVN_MAX_COST")
         .ok()
         .and_then(|v| v.parse::<f64>().ok());
+    let mut worktree_mode = false;
+    let mut apply_patch = false;
     let mut prompt_parts: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -171,6 +173,20 @@ fn main() {
             "-j" | "--json" => {
                 quiet = true;
                 json_output = true;
+                i += 1;
+                continue;
+            }
+            "mcp" if i == 0 => {
+                spavn::mcp_server::run();
+                return;
+            }
+            "--worktree" => {
+                worktree_mode = true;
+                i += 1;
+                continue;
+            }
+            "--apply" => {
+                apply_patch = true;
                 i += 1;
                 continue;
             }
@@ -292,6 +308,9 @@ fn main() {
                     \x20 --sandbox                   Run bash/scripts in OS sandbox with API keys scrubbed\n\
                     \x20 --bridge <unix-socket>      Run headless desktop bridge over Unix socket\n\
                     \x20 --max-cost <usd>            Stop model requests once session spend reaches USD\n\
+                    \x20 --worktree                  Headless: work in an isolated git worktree, report the patch\n\
+                    \x20 --apply                     With --worktree: apply the patch to the repo on success\n\
+                    \x20 mcp                         Run as a stdio MCP server (tool: spavn_run)\n\
                      \x20 -V, --version               Print version and exit\n\
                      \x20 -h, --help                  Print this help message\n\n\
                      Examples:\n\
@@ -334,6 +353,26 @@ fn main() {
     }
     spavn::state::set_cost_limits(warn_cost_usd, max_cost_usd);
 
+    let mut wt_guard: Option<spavn::tools::subagent::WorktreeGuard> = None;
+    if worktree_mode {
+        if prompt_parts.is_empty() || force_interactive {
+            eprintln!("--worktree requires a headless prompt (-p) without -i");
+            std::process::exit(2);
+        }
+        match spavn::tools::subagent::setup_cli_worktree(std::path::Path::new(&current_workdir())) {
+            Ok((guard, sub)) => {
+                if let Err(e) = std::env::set_current_dir(&sub) {
+                    eprintln!("worktree chdir failed: {e}");
+                    std::process::exit(2);
+                }
+                wt_guard = Some(guard);
+            }
+            Err(e) => {
+                eprintln!("--worktree: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     let cwd = current_workdir();
     let mut endpoint = resolve_endpoint(&model_key);
     let mut active_phase = phase_opt.unwrap_or(AgentPhase::Code);
@@ -593,6 +632,9 @@ fn main() {
             } else {
                 eprintln!("{}✗ {}: {}{}", RED, tr_en("Hata", "Error"), err, RESET);
             }
+            if let Some(g) = wt_guard.as_mut() {
+                g.cleanup();
+            }
             std::process::exit(1);
         }
         if ctx.undo_stack.len() > undo_before {
@@ -601,6 +643,27 @@ fn main() {
                 .map(|u| u.target.clone())
                 .collect();
             spavn::spavn_engine::record_knowledge_artifact(&cwd, &touched, &raw_text);
+        }
+        let mut files_changed: Vec<String> = ctx.undo_stack[undo_before..]
+            .iter()
+            .map(|u| u.target.clone())
+            .collect();
+        if let Some(g) = wt_guard.as_ref() {
+            let root = g.worktree_path.to_string_lossy().to_string();
+            for f in files_changed.iter_mut() {
+                if let Some(rest) = f.strip_prefix(&root) {
+                    *f = rest
+                        .trim_start_matches(std::path::MAIN_SEPARATOR)
+                        .to_string();
+                }
+            }
+        }
+        files_changed.sort();
+        files_changed.dedup();
+        let mut wt_report = serde_json::Value::Null;
+        if let Some(g) = wt_guard.as_mut() {
+            wt_report = spavn::tools::subagent::finish_cli_worktree(g, apply_patch);
+            g.cleanup();
         }
         if json_output {
             let reply = messages
@@ -619,6 +682,9 @@ fn main() {
                     "session": session_file.to_string_lossy(),
                     "reply": reply,
                     "messages_count": messages.len(),
+                    "files_changed": files_changed,
+                    "cost_usd": spavn::state::session_cost_usd(),
+                    "worktree": wt_report,
                 })
             );
         } else if quiet {

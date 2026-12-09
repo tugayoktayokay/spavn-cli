@@ -1235,6 +1235,73 @@ fn should_emit_wrap_up_notice(step: usize, max_steps: usize) -> bool {
     max_steps >= 4 && step + 2 == max_steps
 }
 
+/// Sets up an isolated worktree for the headless `--worktree` CLI mode. Returns the guard and
+/// the directory to run in (same relative subdirectory as the caller's cwd).
+pub fn setup_cli_worktree(cwd: &Path) -> Result<(WorktreeGuard, PathBuf), String> {
+    if !is_git_repo(cwd) {
+        return Err("not inside a git repository".to_string());
+    }
+    let top = git_cmd()
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let top = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let prefix = git_cmd()
+        .args(["rev-parse", "--show-prefix"])
+        .current_dir(cwd)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let id = format!(
+        "cli{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let guard = WorktreeGuard::setup(&top, &id)?;
+    let sub = guard.worktree_path.join(prefix);
+    Ok((guard, sub))
+}
+
+/// Computes the worktree patch and optionally applies it to the main repo.
+pub fn finish_cli_worktree(guard: &WorktreeGuard, apply: bool) -> serde_json::Value {
+    let patch = match guard.compute_patch() {
+        Ok(p) => p,
+        Err(e) => return serde_json::json!({"error": e}),
+    };
+    let mut applied = false;
+    let mut apply_error: Option<String> = None;
+    if apply && !patch.trim().is_empty() {
+        let res = git_cmd()
+            .args(["apply", "--whitespace=nowarn", "-"])
+            .current_dir(&guard.main_repo_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(patch.as_bytes())?;
+                }
+                child.wait_with_output()
+            });
+        match res {
+            Ok(o) if o.status.success() => applied = true,
+            Ok(o) => apply_error = Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+            Err(e) => apply_error = Some(e.to_string()),
+        }
+    }
+    serde_json::json!({
+        "patch": patch,
+        "applied": applied,
+        "apply_error": apply_error,
+        "repo": guard.main_repo_path.to_string_lossy(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

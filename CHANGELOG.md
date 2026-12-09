@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.38 (2026-12-09) — MCP Server Mode & Isolated Worktree Runs
+
+### Orchestration
+- **Feature, `spavn mcp` (`src/mcp_server.rs`)**: Stdio MCP server (JSON-RPC 2.0) exposing a `spavn_run` tool so orchestrators (Hermes, Claude Code, Cursor) can call spavn natively. Each call runs a process-isolated headless spavn and returns its JSON result.
+- **Feature, `--worktree` / `--apply` (`src/main.rs`, `src/tools/subagent.rs`)**: Headless runs can work inside an isolated git worktree (dirty + untracked state mirrored). The JSON result includes the patch; `--apply` applies it to the repo only when the turn succeeds. The worktree is always cleaned up.
+- **Feature, richer `--json` result**: Added `files_changed` (repo-relative), `cost_usd` and `worktree` fields.
+
 ## v0.2.37 (2026-12-09) — Universal Structural Harness, Security Hardening & Windows CI
 
 ### Universal Harness (`src/harness.rs`, `src/turn/mod.rs`, `src/spavn_engine.rs`, `src/tools/`)

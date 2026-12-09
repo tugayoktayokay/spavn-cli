@@ -1,0 +1,260 @@
+//! `spavn mcp` — minimal stdio MCP server (JSON-RPC 2.0, newline-delimited).
+//!
+//! Exposes spavn as a native tool for orchestrators (Hermes, Claude Code, Cursor …).
+//! Each `spavn_run` call spawns this same binary headless (`-q -j`) in the requested
+//! directory, so runs are process-isolated and crash-safe; the child's JSON result is
+//! returned verbatim as the tool result.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::process::{Command, Stdio};
+
+const SERVER_NAME: &str = "spavn";
+const DEFAULT_PROTOCOL: &str = "2024-11-05";
+
+fn tool_schema() -> Value {
+    json!({
+        "name": "spavn_run",
+        "description": "Delegate a coding task to spavn (native Rust coding agent with LSP diagnostics, atomic edits and a structural test-verification gate). Returns spavn's JSON result: status, reply, files_changed, cost_usd and, with worktree=true, the isolated patch.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Self-contained task including the exact verification command."},
+                "cwd": {"type": "string", "description": "Absolute project directory to run in."},
+                "model": {"type": "string", "description": "Model key (default: spavn's configured default)."},
+                "access": {"type": "string", "enum": ["safe", "auto", "sovereign"], "description": "Access mode (default auto)."},
+                "phase": {"type": "string", "enum": ["plan", "code"], "description": "plan = read-only review, code = edits (default)."},
+                "sandbox": {"type": "boolean", "description": "Run shell commands in the OS sandbox (default true)."},
+                "worktree": {"type": "boolean", "description": "Work in an isolated git worktree and return a patch (default false)."},
+                "apply": {"type": "boolean", "description": "With worktree: apply the patch back to the repo when the run succeeds."},
+                "max_cost": {"type": "number", "description": "Hard USD spend cap for the run."},
+                "session": {"type": "string", "description": "Resume a previous spavn session (path or id) for a follow-up pass."}
+            },
+            "required": ["prompt", "cwd"]
+        }
+    })
+}
+
+/// Builds the headless argv for one `spavn_run` call. Pure, unit-tested.
+pub fn build_run_args(args: &Value) -> Result<(Vec<String>, String), String> {
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing 'prompt'")?;
+    let cwd = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing 'cwd'")?;
+    if !std::path::Path::new(cwd).is_dir() {
+        return Err(format!("cwd is not a directory: {cwd}"));
+    }
+    let mut argv: Vec<String> = vec!["-q".into(), "-j".into()];
+    let access = args.get("access").and_then(Value::as_str).unwrap_or("auto");
+    if !matches!(access, "safe" | "auto" | "sovereign") {
+        return Err(format!("invalid access: {access}"));
+    }
+    argv.extend(["-a".into(), access.into()]);
+    if let Some(phase) = args.get("phase").and_then(Value::as_str) {
+        if !matches!(phase, "plan" | "code") {
+            return Err(format!("invalid phase: {phase}"));
+        }
+        argv.extend(["-P".into(), phase.into()]);
+    }
+    if let Some(model) = args.get("model").and_then(Value::as_str) {
+        if !model.trim().is_empty() {
+            argv.extend(["-m".into(), model.trim().into()]);
+        }
+    }
+    if args.get("sandbox").and_then(Value::as_bool).unwrap_or(true) {
+        argv.push("--sandbox".into());
+    }
+    if args
+        .get("worktree")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        argv.push("--worktree".into());
+        if args.get("apply").and_then(Value::as_bool).unwrap_or(false) {
+            argv.push("--apply".into());
+        }
+    }
+    if let Some(cost) = args.get("max_cost").and_then(Value::as_f64) {
+        if cost.is_finite() && cost > 0.0 {
+            argv.extend(["--max-cost".into(), format!("{cost}")]);
+        }
+    }
+    if let Some(session) = args.get("session").and_then(Value::as_str) {
+        if !session.trim().is_empty() {
+            argv.extend(["-s".into(), session.trim().into()]);
+        }
+    }
+    // `--` is not parsed by spavn; pass the prompt via -p so a leading '-' stays a prompt.
+    argv.extend(["-p".into(), prompt.into()]);
+    Ok((argv, cwd.to_string()))
+}
+
+fn run_spavn(args: &Value) -> (String, bool) {
+    let (argv, cwd) = match build_run_args(args) {
+        Ok(v) => v,
+        Err(e) => return (format!("spavn_run error: {e}"), true),
+    };
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return (format!("spavn_run error: cannot locate binary: {e}"), true),
+    };
+    let out = Command::new(exe)
+        .args(&argv)
+        .current_dir(&cwd)
+        .env("SPAVN_UPDATE_CHECK", "0")
+        .stdin(Stdio::null())
+        .output();
+    match out {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if stdout.is_empty() {
+                (
+                    format!(
+                        "spavn exited with {} and no output. {}",
+                        o.status,
+                        stderr.chars().take(4000).collect::<String>()
+                    ),
+                    true,
+                )
+            } else {
+                (stdout, !o.status.success())
+            }
+        }
+        Err(e) => (format!("spavn_run error: spawn failed: {e}"), true),
+    }
+}
+
+/// Handles one JSON-RPC message. Returns `None` for notifications.
+pub fn handle_message(msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = id?; // notifications (no id) never get a response
+    let result = match method {
+        "initialize" => {
+            let proto = msg
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_PROTOCOL);
+            json!({
+                "protocolVersion": proto,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")}
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": [tool_schema()]}),
+        "tools/call" => {
+            let name = msg
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if name != "spavn_run" {
+                return Some(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32602, "message": format!("unknown tool: {name}")}
+                }));
+            }
+            let args = msg
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let (text, is_error) = run_spavn(&args);
+            json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+        }
+        _ => {
+            return Some(json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {"code": -32601, "message": format!("method not found: {method}")}
+            }));
+        }
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+/// Blocking stdio loop. Returns when stdin closes.
+pub fn run() {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(trimmed) {
+            Ok(msg) => handle_message(&msg),
+            Err(e) => Some(json!({
+                "jsonrpc": "2.0", "id": null,
+                "error": {"code": -32700, "message": format!("parse error: {e}")}
+            })),
+        };
+        if let Some(r) = reply {
+            if writeln!(stdout, "{r}")
+                .and_then(|_| stdout.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialize_and_list() {
+        let r = handle_message(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})).unwrap();
+        assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(r["result"]["serverInfo"]["name"], "spavn");
+        let l = handle_message(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        assert_eq!(l["result"]["tools"][0]["name"], "spavn_run");
+    }
+
+    #[test]
+    fn notifications_get_no_reply_and_unknown_methods_error() {
+        assert!(
+            handle_message(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .is_none()
+        );
+        let r = handle_message(&json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
+        assert_eq!(r["error"]["code"], -32601);
+        let t = handle_message(
+            &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"other"}}),
+        )
+        .unwrap();
+        assert_eq!(t["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn build_args_validates_and_maps_flags() {
+        let tmp = std::env::temp_dir();
+        let cwd = tmp.to_string_lossy().to_string();
+        let (argv, dir) = build_run_args(&json!({
+            "prompt": "-fix tests", "cwd": cwd, "model": "m1", "worktree": true,
+            "apply": true, "max_cost": 0.5, "phase": "plan"
+        }))
+        .unwrap();
+        assert_eq!(dir, cwd);
+        let joined = argv.join(" ");
+        assert!(joined.starts_with(
+            "-q -j -a auto -P plan -m m1 --sandbox --worktree --apply --max-cost 0.5"
+        ));
+        assert_eq!(&argv[argv.len() - 2..], ["-p", "-fix tests"]);
+        assert!(build_run_args(&json!({"prompt":"x"})).is_err());
+        assert!(build_run_args(&json!({"prompt":"x","cwd":"/definitely/not/here"})).is_err());
+        assert!(build_run_args(&json!({"prompt":"x","cwd":cwd,"access":"root"})).is_err());
+        let (a2, _) = build_run_args(&json!({"prompt":"x","cwd":cwd,"sandbox":false})).unwrap();
+        assert!(!a2.contains(&"--sandbox".to_string()));
+    }
+}
