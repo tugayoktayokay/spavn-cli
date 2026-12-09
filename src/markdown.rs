@@ -168,10 +168,7 @@ fn parse_cell_styled_chars(raw: &str, is_header: bool) -> Vec<(char, &'static st
 }
 
 fn styled_visual_width(styled: &[(char, &'static str)]) -> usize {
-    styled
-        .iter()
-        .map(|(ch, _)| char_display_width(*ch))
-        .sum()
+    styled.iter().map(|(ch, _)| char_display_width(*ch)).sum()
 }
 
 fn styled_max_word_width(styled: &[(char, &'static str)]) -> usize {

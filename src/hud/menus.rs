@@ -1012,7 +1012,16 @@ pub fn interactive_select_model(current_key: &str, local_first: bool) -> Option<
             let r_hdr_pad = " ".repeat(right_inner_w.saturating_sub(r_hdr_used + 1));
             let col_hdr = format!(
                 "{}│{} {}{} {}│{} {}{}{}│{}",
-                CYAN, RESET, l_hdr_trunc, l_hdr_pad, CYAN, RESET, r_hdr_trunc, r_hdr_pad, CYAN, RESET
+                CYAN,
+                RESET,
+                l_hdr_trunc,
+                l_hdr_pad,
+                CYAN,
+                RESET,
+                r_hdr_trunc,
+                r_hdr_pad,
+                CYAN,
+                RESET
             );
             out.push_str(&format!("{}\n", col_hdr));
 

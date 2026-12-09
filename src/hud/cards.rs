@@ -96,10 +96,8 @@ pub fn fetch_quick_quota_line() -> String {
                             if let Ok(out) = child.wait_with_output() {
                                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                                 if !s.is_empty() {
-                                    let _ = crate::config::write_atomic(
-                                        &quota_quick_cache_path(),
-                                        &s,
-                                    );
+                                    let _ =
+                                        crate::config::write_atomic(&quota_quick_cache_path(), &s);
                                     return s;
                                 }
                             }

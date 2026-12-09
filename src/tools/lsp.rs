@@ -2223,13 +2223,19 @@ fn main() {
             crate::spavn_engine::AgentPhase::Code,
         );
 
-        // 1. Definition of evaluate_loop_guard in src/turn.rs
+        // 1. Definition of evaluate_loop_guard in src/turn.rs (locate line dynamically so edits to turn.rs do not drift the test)
+        let turn_src = fs::read_to_string("src/turn.rs").expect("read src/turn.rs");
+        let eval_line = turn_src
+            .lines()
+            .position(|l| l.contains("evaluate_loop_guard("))
+            .map(|i| i + 1)
+            .expect("evaluate_loop_guard call present in src/turn.rs");
         let def_res = exec_lsp(
             &mut ctx,
             &json!({
                 "op": "definition",
                 "path": "src/turn.rs",
-                "line": 900,
+                "line": eval_line,
                 "symbol": "evaluate_loop_guard"
             }),
         );

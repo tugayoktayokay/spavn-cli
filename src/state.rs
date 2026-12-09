@@ -303,10 +303,7 @@ pub fn toggle_live_task(idx_1based: usize) -> bool {
 }
 
 fn clean_live_task_title(raw: &str) -> String {
-    let stripped = raw
-        .replace("**", "")
-        .replace("__", "")
-        .replace('`', "");
+    let stripped = raw.replace("**", "").replace("__", "").replace('`', "");
     let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed
         .trim_matches(|c: char| matches!(c, '*' | '_' | '`' | ' '))
@@ -684,7 +681,10 @@ mod tests {
             "```markdown\n- [ ] Should be ignored\n```\n- [ ] **GPU-Z doğrulaması:** `Chip` kontrolü\n- [ ] OCCT VRAM testi",
         );
         let now: Vec<String> = titles().into_iter().map(|(t, _)| t).collect();
-        assert_eq!(now, vec!["GPU-Z doğrulaması: Chip kontrolü", "OCCT VRAM testi"]);
+        assert_eq!(
+            now,
+            vec!["GPU-Z doğrulaması: Chip kontrolü", "OCCT VRAM testi"]
+        );
         clear_live_tasks();
     }
 

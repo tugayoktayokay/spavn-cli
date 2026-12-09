@@ -284,7 +284,8 @@ pub fn cached_system_prompt_ready(cwd: &str, compact: bool) -> String {
     };
     let today = crate::spavn_engine::today_ymd();
     if let Some((cached_cwd, cached_compact, cached_en, cached_today, text)) = slot.as_ref() {
-        let missing_mcp = !mcp_instructions.is_empty() && !text.contains("# MCP Server Instructions");
+        let missing_mcp =
+            !mcp_instructions.is_empty() && !text.contains("# MCP Server Instructions");
         if !missing_mcp
             && cached_cwd == cwd
             && *cached_compact == compact

@@ -889,11 +889,11 @@ pub(crate) fn render_inline_dock(
         let sel = selected_idx
             .unwrap_or(0)
             .min(suggestions.len().saturating_sub(1));
+        h_items.insert(0, format!("{}(↑/↓ · Tab · Enter · Esc){}", YELLOW, RESET));
         h_items.insert(
             0,
-            format!("{}(↑/↓ · Tab · Enter · Esc){}", YELLOW, RESET),
+            format!("{}{}/{}{}", DIM, sel + 1, suggestions.len(), RESET),
         );
-        h_items.insert(0, format!("{}{}/{}{}", DIM, sel + 1, suggestions.len(), RESET));
     }
 
     // Single-row hint bar. It is truncated (never wrapped) and the popup below always

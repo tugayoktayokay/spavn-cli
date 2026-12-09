@@ -27,10 +27,7 @@ pub fn char_display_width(ch: char) -> usize {
         return 0;
     }
     // Common single-cell UI dingbats inside 0x2600..=0x27BF (rendered 1-col in terminals).
-    if matches!(
-        u,
-        0x2713..=0x2718 | 0x276E | 0x276F
-    ) {
+    if matches!(u, 0x2713..=0x2718 | 0x276E | 0x276F) {
         return 1;
     }
     if (0x1F300..=0x1FAFF).contains(&u)
