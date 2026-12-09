@@ -732,35 +732,32 @@ pub fn classify_shell_tool_call(raw_args: &str, modified_files: &[String]) -> Ve
 
 fn normalize_test_tokens(cleaned: &str) -> Vec<String> {
     let raw: Vec<&str> = cleaned.split_whitespace().collect();
-    let ecosystem = TestEcosystem::from_tokens(&raw);
+    let Some(ecosystem) = TestEcosystem::from_tokens(&raw) else {
+        return raw
+            .into_iter()
+            .filter(|t| !t.contains('>') && !t.contains('<') && *t != "\\" && *t != "--")
+            .map(str::to_string)
+            .collect();
+    };
+
+    let prefix_len = ecosystem.runner_prefix_len(&raw);
     let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0;
+    for tok in &raw[..prefix_len] {
+        out.push((*tok).to_string());
+    }
+
+    // Denylist normalization: keep ONLY narrowing flags (and their values) plus positional
+    // targets/filters. Every other `-...` / `--...` flag (including future/unknown ones like
+    // `-trimpath`, `--timings`, `--strict-markers`) is automatically treated as non-narrowing.
+    let mut i = prefix_len;
     while i < raw.len() {
         let tok = raw[i];
-        if tok.contains('>')
-            || tok.contains('<')
-            || tok == "\\"
-            || tok == "--"
-            || ecosystem.is_some_and(|e| e.is_non_narrowing_standalone(tok))
-        {
+        if tok.contains('>') || tok.contains('<') || tok == "\\" || tok == "--" {
             i += 1;
             continue;
         }
-        if ecosystem.is_some_and(|e| e.is_non_narrowing_value_flag(tok)) {
-            i += 1;
-            if i < raw.len()
-                && !raw[i].starts_with('-')
-                && raw[i] != "."
-                && raw[i] != "./..."
-                && !looks_like_test_file_arg(raw[i])
-            {
-                i += 1;
-            }
-            continue;
-        }
-        // Normalize Rust `--package=foo` -> `-p foo` and `--package foo` -> `-p foo`
-        // so package-scoped Cargo runs match regardless of flag spelling.
-        if ecosystem == Some(TestEcosystem::Rust) {
+        // Normalize Rust `--package=foo` / `--package foo` -> `-p foo`.
+        if ecosystem == TestEcosystem::Rust {
             if let Some(pkg) = tok.strip_prefix("--package=") {
                 out.push("-p".to_string());
                 out.push(pkg.to_string());
@@ -770,9 +767,42 @@ fn normalize_test_tokens(cleaned: &str) -> Vec<String> {
             if tok == "--package" {
                 out.push("-p".to_string());
                 i += 1;
+                if i < raw.len() {
+                    out.push(raw[i].to_string());
+                    i += 1;
+                }
                 continue;
             }
         }
+        if tok.starts_with('-') {
+            if ecosystem.is_narrowing_value_flag(tok) {
+                out.push(tok.to_string());
+                i += 1;
+                if i < raw.len() {
+                    out.push(raw[i].to_string());
+                    i += 1;
+                }
+                continue;
+            }
+            if ecosystem.is_narrowing_standalone_flag(tok) {
+                out.push(tok.to_string());
+                i += 1;
+                continue;
+            }
+            // Non-narrowing flag: drop it (and its separate value argument if it takes one).
+            i += 1;
+            if ecosystem.takes_separate_non_narrowing_value(tok)
+                && i < raw.len()
+                && !raw[i].starts_with('-')
+                && raw[i] != "."
+                && raw[i] != "./..."
+                && !looks_like_test_file_arg(raw[i])
+            {
+                i += 1;
+            }
+            continue;
+        }
+        // Positional argument (test filter, package path, or test file) -> preserve.
         out.push(tok.to_string());
         i += 1;
     }
@@ -905,246 +935,164 @@ impl TestEcosystem {
         }
     }
 
-    /// Per-ecosystem standalone flags (including `flag=value` forms) that only affect
-    /// verbosity, parallelism, caching, or reporting and NEVER narrow which tests execute.
-    fn is_non_narrowing_standalone(self, tok: &str) -> bool {
+    /// Length of the runner invocation prefix to preserve verbatim before flag normalization
+    /// (e.g. `node --import tsx --test` -> 4, `python3 -m pytest` -> 3, `cargo test` -> 2).
+    fn runner_prefix_len(self, raw: &[&str]) -> usize {
+        let s = |i: usize| raw.get(i).copied().unwrap_or("");
+        let first_base = s(0).rsplit('/').next().unwrap_or(s(0));
         match self {
             Self::Rust => {
-                matches!(
-                    tok,
-                    "--lib"
-                        | "--bins"
-                        | "--tests"
-                        | "--all-targets"
-                        | "--workspace"
-                        | "--all-features"
-                        | "--quiet"
-                        | "-q"
-                        | "-v"
-                        | "-vv"
-                        | "--verbose"
-                        | "--nocapture"
-                        | "--no-capture"
-                        | "--show-output"
-                        | "--release"
-                        | "-r"
-                        | "--locked"
-                        | "--offline"
-                        | "--frozen"
-                        | "--no-fail-fast"
-                ) || [
-                    "--color=",
-                    "--test-threads=",
-                    "--format=",
-                    "--jobs=",
-                    "-j=",
-                    "--profile=",
-                    "--target-dir=",
-                    "--message-format=",
-                    "--retries=",
-                    "--status-level=",
-                    "--success-output=",
-                    "--failure-output=",
-                ]
-                .iter()
-                .any(|p| tok.starts_with(p))
+                if raw.len() >= 3 && s(1) == "nextest" && s(2) == "run" {
+                    3
+                } else if raw.len() >= 2 && s(1) == "test" {
+                    2
+                } else {
+                    1
+                }
             }
             Self::Go => {
-                matches!(
-                    tok,
-                    "-v" | "-race" | "-cover" | "-failfast" | "-json" | "-fullpath" | "-benchmem"
-                ) || [
-                    "-count=",
-                    "-timeout=",
-                    "-p=",
-                    "-parallel=",
-                    "-cpu=",
-                    "-covermode=",
-                    "-coverprofile=",
-                    "-coverpkg=",
-                    "-vet=",
-                    "-shuffle=",
-                    "-outputdir=",
-                    "-memprofile=",
-                    "-cpuprofile=",
-                ]
-                .iter()
-                .any(|p| tok.starts_with(p))
+                if raw.len() >= 2 && s(1) == "test" {
+                    2
+                } else {
+                    1
+                }
             }
             Self::Python => {
-                matches!(
-                    tok,
-                    "-v" | "-vv"
-                        | "-vvv"
-                        | "--verbose"
-                        | "-q"
-                        | "--quiet"
-                        | "-s"
-                        | "-x"
-                        | "--exitfirst"
-                        | "-l"
-                        | "--showlocals"
-                        | "--no-header"
-                        | "--no-summary"
-                        | "--cov"
-                        | "--no-cov"
-                        | "--ff"
-                        | "--failed-first"
-                        | "--nf"
-                        | "--new-first"
-                        | "--cache-clear"
-                ) || (tok.starts_with("-r") && tok.len() >= 3 && !tok.starts_with("--"))
-                    || [
-                        "--capture=",
-                        "--color=",
-                        "--tb=",
-                        "--maxfail=",
-                        "--durations=",
-                        "--cov=",
-                        "--cov-report=",
-                        "--junitxml=",
-                        "-n=",
-                    ]
-                    .iter()
-                    .any(|p| tok.starts_with(p))
+                if matches!(first_base, "python" | "python3") && s(1) == "-m" {
+                    if s(2) == "unittest" && s(3) == "discover" {
+                        4
+                    } else if raw.len() >= 3 {
+                        3
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                }
             }
-            Self::JsTs => {
-                matches!(
-                    tok,
-                    "-v" | "--verbose"
-                        | "--silent"
-                        | "--runInBand"
-                        | "--no-coverage"
-                        | "--coverage"
-                        | "--passWithNoTests"
-                        | "--watchAll=false"
-                        | "--bail"
-                        | "--no-cache"
-                        | "--color"
-                        | "--no-color"
-                        | "--colors"
-                ) || [
-                    "--reporter=",
-                    "--reporters=",
-                    "--test-reporter=",
-                    "--maxWorkers=",
-                    "--pool=",
-                    "--sequence=",
-                    "--timeout=",
-                    "--concurrency=",
-                ]
-                .iter()
-                .any(|p| tok.starts_with(p))
+            Self::JsTs => match (first_base, s(1), s(2), s(3)) {
+                ("node", "--import", "tsx", "--test") => 4,
+                ("npx", "tsx", "--test", _)
+                | ("npx", "vitest", "run", _)
+                | ("npm" | "pnpm" | "yarn", "run", "test", _) => 3,
+                ("node" | "tsx", "--test", _, _)
+                | ("npx", "vitest" | "jest" | "mocha", _, _)
+                | ("vitest", "run", _, _)
+                | ("npm" | "pnpm" | "yarn" | "bun" | "deno", "test" | "t", _, _) => 2,
+                _ => 1,
+            },
+            Self::Swift | Self::Elixir | Self::Jvm | Self::Dotnet => {
+                if raw.len() >= 2 && s(1) == "test" {
+                    2
+                } else {
+                    1
+                }
             }
-            Self::Swift => {
-                matches!(
-                    tok,
-                    "-v" | "--verbose"
-                        | "-q"
-                        | "--quiet"
-                        | "--parallel"
-                        | "--enable-code-coverage"
-                        | "--disable-code-coverage"
-                ) || [
-                    "--configuration=",
-                    "-c=",
-                    "--num-workers=",
-                    "--xunit-output=",
-                    "--sanitize=",
-                ]
-                .iter()
-                .any(|p| tok.starts_with(p))
-            }
-            Self::Ctest => {
-                matches!(
-                    tok,
-                    "-V" | "--verbose"
-                        | "-VV"
-                        | "--extra-verbose"
-                        | "--output-on-failure"
-                        | "-Q"
-                        | "--quiet"
-                        | "--progress"
-                        | "--no-compress-output"
-                ) || [
-                    "-j",
-                    "--parallel=",
-                    "--timeout=",
-                    "--repeat=",
-                    "--test-dir=",
-                ]
-                .iter()
-                .any(|p| tok.starts_with(p) && tok.len() > p.len())
-            }
-            Self::Elixir => {
-                matches!(
-                    tok,
-                    "--trace"
-                        | "--color"
-                        | "--no-color"
-                        | "--cover"
-                        | "--warnings-as-errors"
-                ) || ["--max-failures=", "--seed=", "--timeout=", "--formatter="]
-                    .iter()
-                    .any(|p| tok.starts_with(p))
-            }
-            Self::Jvm => {
-                matches!(
-                    tok,
-                    "-q" | "--quiet"
-                        | "-X"
-                        | "--debug"
-                        | "-e"
-                        | "--errors"
-                        | "-B"
-                        | "--batch-mode"
-                        | "--info"
-                        | "--stacktrace"
-                        | "--rerun-tasks"
-                        | "--no-daemon"
-                        | "--parallel"
-                ) || ["--console=", "-T="].iter().any(|p| tok.starts_with(p))
-            }
+            Self::Ctest => 1,
             Self::Ruby => {
-                matches!(
-                    tok,
-                    "--color"
-                        | "--no-color"
-                        | "--fail-fast"
-                        | "--backtrace"
-                        | "-b"
-                        | "--profile"
-                        | "--warnings"
-                        | "-w"
-                ) || ["--format=", "--order=", "--seed="]
-                    .iter()
-                    .any(|p| tok.starts_with(p))
-            }
-            Self::Dotnet => {
-                matches!(
-                    tok,
-                    "--no-build" | "--no-restore" | "--nologo" | "--blame"
-                ) || [
-                    "--collect:",
-                    "-v=",
-                    "--verbosity=",
-                    "-c=",
-                    "--configuration=",
-                    "--logger=",
-                ]
-                .iter()
-                .any(|p| tok.starts_with(p))
+                if first_base == "bundle" && s(1) == "exec" && s(2) == "rspec" {
+                    3
+                } else {
+                    1
+                }
             }
         }
     }
 
-    /// Per-ecosystem flags that consume a separate following value token and never narrow scope.
-    /// Note: `-p` is intentionally ONLY here for Go (parallelism), NEVER for Rust (`--package`).
-    fn is_non_narrowing_value_flag(self, tok: &str) -> bool {
+    /// Denylist: standalone flags (including `flag=value` forms) that NARROW which tests run.
+    /// Any other flag not matched here (or in `is_narrowing_value_flag`) is automatically
+    /// dropped as non-narrowing — including unknown or future runner flags.
+    fn is_narrowing_standalone_flag(self, tok: &str) -> bool {
+        match self {
+            Self::Rust => {
+                matches!(tok, "--doc" | "--ignored" | "--include-ignored" | "--exact")
+                    || ["-p=", "--test=", "--bin=", "--example=", "--skip=", "-E=", "--filter-expr="]
+                        .iter()
+                        .any(|p| tok.starts_with(p))
+            }
+            Self::Go => {
+                tok == "-short"
+                    || ["-run=", "-skip=", "-bench=", "-fuzz=", "-tags="]
+                        .iter()
+                        .any(|p| tok.starts_with(p))
+            }
+            Self::Python => ["-k=", "-m=", "--ignore=", "--ignore-glob=", "--deselect="]
+                .iter()
+                .any(|p| tok.starts_with(p)),
+            Self::JsTs => [
+                "-t=",
+                "--testNamePattern=",
+                "--test-name-pattern=",
+                "--grep=",
+                "-g=",
+                "--filter=",
+                "--testPathPattern=",
+            ]
+            .iter()
+            .any(|p| tok.starts_with(p)),
+            Self::Swift => ["--filter=", "--skip="].iter().any(|p| tok.starts_with(p)),
+            Self::Ctest => [
+                "-R=",
+                "--tests-regex=",
+                "-E=",
+                "--exclude-regex=",
+                "-L=",
+                "--label-regex=",
+            ]
+            .iter()
+            .any(|p| tok.starts_with(p)),
+            Self::Elixir => {
+                tok == "--stale"
+                    || ["--only=", "--exclude="].iter().any(|p| tok.starts_with(p))
+            }
+            Self::Jvm => ["-Dtest=", "--tests="].iter().any(|p| tok.starts_with(p)),
+            Self::Ruby => ["--example=", "-e=", "--tag=", "-t="]
+                .iter()
+                .any(|p| tok.starts_with(p)),
+            Self::Dotnet => tok.starts_with("--filter="),
+        }
+    }
+
+    /// Denylist: flags that consume a separate following value token and NARROW test scope.
+    /// Both the flag and its value are preserved so narrower runs never clear broader failures.
+    fn is_narrowing_value_flag(self, tok: &str) -> bool {
         match self {
             Self::Rust => matches!(
                 tok,
-                "--color"
+                "-p" | "--test" | "--bin" | "--example" | "--skip" | "-E" | "--filter-expr"
+            ),
+            Self::Go => matches!(tok, "-run" | "-skip" | "-bench" | "-fuzz" | "-tags"),
+            Self::Python => matches!(tok, "-k" | "-m" | "--ignore" | "--ignore-glob" | "--deselect"),
+            Self::JsTs => matches!(
+                tok,
+                "-t" | "--testNamePattern"
+                    | "--test-name-pattern"
+                    | "--grep"
+                    | "-g"
+                    | "--filter"
+                    | "--testPathPattern"
+            ),
+            Self::Swift => matches!(tok, "--filter" | "--skip"),
+            Self::Ctest => matches!(
+                tok,
+                "-R" | "--tests-regex" | "-E" | "--exclude-regex" | "-L" | "--label-regex" | "-I"
+            ),
+            Self::Elixir => matches!(tok, "--only" | "--exclude"),
+            Self::Jvm => matches!(tok, "--tests"),
+            Self::Ruby => matches!(tok, "-e" | "--example" | "-t" | "--tag"),
+            Self::Dotnet => matches!(tok, "--filter"),
+        }
+    }
+
+    /// Space-separated value flags that do NOT narrow scope, so their following value token
+    /// is also discarded (and not mistaken for a positional test filter).
+    /// (`flag=value` forms are single tokens and already dropped automatically.)
+    fn takes_separate_non_narrowing_value(self, tok: &str) -> bool {
+        match self {
+            Self::Rust => matches!(
+                tok,
+                "--manifest-path"
+                    | "--color"
                     | "--test-threads"
                     | "--format"
                     | "--jobs"
@@ -2316,6 +2264,61 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         runs.observe(&call("dotnet test --filter AuthTests"), false, &mods);
         assert_eq!(
             runs.observe(&call("dotnet test --no-build -v minimal"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // Denylist guarantee: unknown / future flags never break full-suite clearing
+        runs.observe(&call("go test -run TestFoo ."), false, &mods);
+        assert_eq!(
+            runs.observe(
+                &call("go test -trimpath -buildvcs=false -unknown-future-flag=1 ./..."),
+                true,
+                &mods
+            ),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        runs.observe(&call("cargo test parser"), false, &mods);
+        assert_eq!(
+            runs.observe(&call("cargo test --timings --future-flag"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        runs.observe(&call("pytest tests/test_a.py -k slow"), false, &mods);
+        assert_eq!(
+            runs.observe(
+                &call("pytest --strict-markers --randomly-seed=42"),
+                true,
+                &mods
+            ),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // Denylist safety: narrowing flags in `=val` or standalone form NEVER clear a full-suite failure
+        runs.observe(&call("go test ./..."), false, &mods);
+        assert_eq!(
+            runs.observe(&call("go test -run=TestFoo -tags=unit ./..."), true, &mods),
+            VerificationLevel::Compile
+        );
+        assert!(runs.is_open());
+        assert_eq!(
+            runs.observe(&call("go test -trimpath ./..."), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        runs.observe(&call("cargo test"), false, &mods);
+        assert_eq!(
+            runs.observe(&call("cargo test --doc"), true, &mods),
+            VerificationLevel::Compile
+        );
+        assert!(runs.is_open());
+        assert_eq!(
+            runs.observe(&call("cargo test --timings"), true, &mods),
             VerificationLevel::Test
         );
         assert!(!runs.is_open());
