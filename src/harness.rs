@@ -728,44 +728,147 @@ pub fn classify_shell_tool_call(raw_args: &str, modified_files: &[String]) -> Ve
     level
 }
 
+/// Returns true if `tok` is a non-narrowing flag that takes a separate value argument
+/// (e.g. `go test -count 1`, `go test -timeout 30s`, `pytest --tb short`).
+fn is_non_narrowing_value_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-count"
+            | "-timeout"
+            | "-p"
+            | "-parallel"
+            | "-cpu"
+            | "-covermode"
+            | "-coverprofile"
+            | "-coverpkg"
+            | "-vet"
+            | "-shuffle"
+            | "-outputdir"
+            | "--color"
+            | "--test-threads"
+            | "--format"
+            | "--jobs"
+            | "-j"
+            | "--tb"
+            | "--maxfail"
+            | "--durations"
+            | "--cov-report"
+            | "--reporter"
+            | "--reporters"
+    )
+}
+
+/// Returns true if `tok` is a standalone non-narrowing display/profile/runtime flag
+/// that does not reduce which tests are executed.
+fn is_non_narrowing_standalone_flag(tok: &str) -> bool {
+    if matches!(
+        tok,
+        "\\" | "--"
+            | "--lib"
+            | "--bins"
+            | "--tests"
+            | "--all-targets"
+            | "--workspace"
+            | "--quiet"
+            | "-q"
+            | "--nocapture"
+            | "--show-output"
+            | "--release"
+            | "-r"
+            | "--locked"
+            | "--offline"
+            | "--frozen"
+            | "--no-fail-fast"
+            | "-v"
+            | "-vv"
+            | "-vvv"
+            | "--verbose"
+            | "-s"
+            | "-x"
+            | "--bail"
+            | "--failfast"
+            | "-failfast"
+            | "-race"
+            | "-cover"
+            | "-json"
+            | "-fullpath"
+            | "-benchmem"
+            | "--no-header"
+            | "--silent"
+            | "--runInBand"
+            | "--no-coverage"
+            | "--coverage"
+            | "--passWithNoTests"
+            | "--watchAll=false"
+            | "--no-cache"
+    ) {
+        return true;
+    }
+    const VALUE_PREFIXES: &[&str] = &[
+        "--color=",
+        "-count=",
+        "-timeout=",
+        "-p=",
+        "-parallel=",
+        "-cpu=",
+        "-covermode=",
+        "-coverprofile=",
+        "-coverpkg=",
+        "-vet=",
+        "-shuffle=",
+        "-outputdir=",
+        "--test-threads=",
+        "--format=",
+        "--jobs=",
+        "-j=",
+        "--tb=",
+        "--maxfail=",
+        "--durations=",
+        "--cov-report=",
+        "--reporter=",
+        "--reporters=",
+    ];
+    VALUE_PREFIXES.iter().any(|p| tok.starts_with(p))
+}
+
+fn normalize_test_tokens(cleaned: &str) -> Vec<String> {
+    let raw: Vec<&str> = cleaned.split_whitespace().collect();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let tok = raw[i];
+        if tok.contains('>') || tok.contains('<') || is_non_narrowing_standalone_flag(tok) {
+            i += 1;
+            continue;
+        }
+        if is_non_narrowing_value_flag(tok) {
+            i += 1;
+            if i < raw.len()
+                && !raw[i].starts_with('-')
+                && raw[i] != "."
+                && raw[i] != "./..."
+                && !looks_like_test_file_arg(raw[i])
+            {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(tok.to_string());
+        i += 1;
+    }
+    out
+}
+
 /// Test commands inside one shell call, as whitespace tokens with wrappers, redirections,
-/// and non-scope display/profile flags dropped (`nohup timeout 240 cargo test --release 2>&1` → `["cargo", "test"]`).
+/// and non-scope display/profile flags dropped (`nohup timeout 240 cargo test --release 2>&1` → `["cargo", "test"]`,
+/// `go test -race -count=1 -v ./...` → `["go", "test", "./..."]`).
 fn test_invocations(cmd: &str, modified_files: &[String]) -> Vec<Vec<String>> {
     split_compound_command(cmd)
         .into_iter()
         .filter(|part| classify_single_subcommand(part, modified_files) == VerificationLevel::Test)
         .map(|part| {
             let cleaned = strip_env_vars_and_wrappers(part);
-            cleaned
-                .split_whitespace()
-                .filter(|t| {
-                    !t.contains('>')
-                        && !t.contains('<')
-                        && !matches!(
-                            *t,
-                            "\\" | "--"
-                                | "--lib"
-                                | "--bins"
-                                | "--tests"
-                                | "--all-targets"
-                                | "--workspace"
-                                | "--quiet"
-                                | "-q"
-                                | "--nocapture"
-                                | "--show-output"
-                                | "--release"
-                                | "-r"
-                                | "--locked"
-                                | "--offline"
-                                | "--frozen"
-                                | "--no-fail-fast"
-                                | "--color=always"
-                                | "--color=never"
-                                | "--color=auto"
-                        )
-                })
-                .map(str::to_string)
-                .collect::<Vec<_>>()
+            normalize_test_tokens(&cleaned)
         })
         .filter(|tokens| !tokens.is_empty())
         .collect()
@@ -942,6 +1045,26 @@ fn test_run_clears_failed(run: &[String], failed: &[String]) -> bool {
             {
                 return true;
             }
+        }
+    }
+    // Unfiltered Go package run (`go test .` or `go test ./pkg/foo`) clears a `-run`/`-skip`
+    // filtered failure targeting the same package (or implicit `.` when omitted).
+    if run.len() == 3
+        && run[0] == "go"
+        && run[1] == "test"
+        && !run[2].starts_with('-')
+        && failed.len() >= 3
+        && failed[0] == "go"
+        && failed[1] == "test"
+    {
+        let pkg = run[2].as_str();
+        let failed_targets_same_pkg = failed.last().map(String::as_str) == Some(pkg)
+            || (pkg == "."
+                && failed[2..]
+                    .iter()
+                    .all(|t| t.starts_with('-') || !looks_like_test_file_arg(t)));
+        if failed_targets_same_pkg {
+            return true;
         }
     }
     // An unfiltered full-suite run (`npm test`, `pytest`, `cargo test`, `go test ./...`)
@@ -1659,6 +1782,80 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         assert!(runs.is_open());
         assert_eq!(
             runs.observe(&call("cargo test"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // 6. Go test non-narrowing flags (-race, -count=1, -v, -timeout 60s) normalize so full-suite
+        // `go test -race -count=1 -v ./...` clears a narrower `-run '...' .` failure, while narrower
+        // runs (-run, -short, or `.` against `./...`) do NOT falsely clear a broader failure.
+        runs.observe(
+            &call("go test -race -count=1 -v -run 'Test(NullJSONBody|StealthToolNameTriple)' ."),
+            false,
+            &mods,
+        );
+        assert!(runs.is_open());
+        assert_eq!(
+            runs.observe(&call("go test -race -count=1 -v ./..."), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // Same-package unfiltered `go test .` clears a `-run` filtered `.` failure
+        runs.observe(&call("go test -race -v -run TestFoo ."), false, &mods);
+        assert!(runs.is_open());
+        assert_eq!(
+            runs.observe(
+                &call("go test -race -count 1 -timeout 60s -v ."),
+                true,
+                &mods
+            ),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // Boundary: broader `./...` failure must NOT be cleared by `-run`, `-short`, or `.`
+        runs.observe(&call("go test -race -count=1 ./..."), false, &mods);
+        assert!(runs.is_open());
+        assert_eq!(
+            runs.observe(
+                &call("go test -race -count=1 -v -run TestFoo ./..."),
+                true,
+                &mods
+            ),
+            VerificationLevel::Compile
+        );
+        assert!(runs.is_open());
+        assert_eq!(
+            runs.observe(&call("go test -race -short ./..."), true, &mods),
+            VerificationLevel::Compile
+        );
+        assert!(runs.is_open());
+        assert_eq!(
+            runs.observe(&call("go test -race -v ."), true, &mods),
+            VerificationLevel::Compile
+        );
+        assert!(runs.is_open());
+        // Full `./...` with non-narrowing flags clears it
+        assert_eq!(
+            runs.observe(&call("go test -race -count=1 -v ./..."), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // 7. Pytest / Vitest non-narrowing flags (-v, --tb=short, --reporter=verbose) normalize
+        runs.observe(&call("pytest tests/test_a.py -k slow"), false, &mods);
+        assert!(runs.is_open());
+        assert_eq!(
+            runs.observe(&call("pytest -v --tb=short"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        runs.observe(&call("vitest run src/foo.test.ts"), false, &mods);
+        assert!(runs.is_open());
+        assert_eq!(
+            runs.observe(&call("vitest run --reporter=verbose"), true, &mods),
             VerificationLevel::Test
         );
         assert!(!runs.is_open());
