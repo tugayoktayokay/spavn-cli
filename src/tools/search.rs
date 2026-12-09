@@ -1413,18 +1413,32 @@ pub(crate) fn grep_fallback_flags(context_lines: usize, file_glob: &str, path: &
 
 /// `find` filter equivalent to an rg-style glob. `-name` only sees the basename, so a
 /// pattern with `/` (e.g. `**/*`, `src/*.rs`) must become `-path`, and a leading `**/`
-/// just means "at any depth".
+/// just means "at any depth". Brace groups (e.g. `**/*.{py,txt}`) expand into a
+/// parenthesised `\( ... -o ... \)` clause because `find` does not understand `{a,b}`,
+/// and omitting `\( \)` breaks precedence with `-prune -o -type f ... -print`.
 pub(crate) fn find_filter_expr(pattern: &str) -> String {
-    let mut p = pattern.trim();
-    while let Some(rest) = p.strip_prefix("**/") {
-        p = rest;
+    let mut clauses: Vec<String> = Vec::new();
+    for raw in expand_glob_braces(pattern.trim()) {
+        let mut p = raw.trim();
+        while let Some(rest) = p.strip_prefix("**/") {
+            p = rest;
+        }
+        if p.is_empty() || p == "*" || p == "**" {
+            return String::new();
+        }
+        let clause = if p.contains('/') {
+            format!("-path {}", shell_quote_remote_path(&format!("*/{p}")))
+        } else {
+            format!("-name {}", shell_quote_remote_path(p))
+        };
+        if !clauses.contains(&clause) {
+            clauses.push(clause);
+        }
     }
-    if p.is_empty() || p == "*" || p == "**" {
-        String::new()
-    } else if p.contains('/') {
-        format!("-path {}", shell_quote_remote_path(&format!("*/{p}")))
-    } else {
-        format!("-name {}", shell_quote_remote_path(p))
+    match clauses.len() {
+        0 => String::new(),
+        1 => clauses.into_iter().next().unwrap(),
+        _ => format!("\\( {} \\)", clauses.join(" -o ")),
     }
 }
 
@@ -1529,6 +1543,14 @@ mod remote_fallback_tests {
         assert!(find_filter_expr("*.html").starts_with("-name "));
         let p = find_filter_expr("src/**/*.rs");
         assert!(p.starts_with("-path ") && p.contains("*/src/**/*.rs"));
+        let braced = find_filter_expr("**/*.{py,txt}");
+        assert_eq!(braced, "\\( -name '*.py' -o -name '*.txt' \\)");
+        let braced_path = find_filter_expr("{src,tests}/*.rs");
+        assert_eq!(
+            braced_path,
+            "\\( -path '*/src/*.rs' -o -path '*/tests/*.rs' \\)"
+        );
+        assert_eq!(find_filter_expr("**/{*,py}"), "");
     }
 
     /// Live check of the remote fallbacks, no model involved. Run manually:
