@@ -154,7 +154,7 @@ function isBlockedBrowserRequestUrl(raw) {
   }
   if (h.includes(":")) {
     if (h === "::" || h === "0:0:0:0:0:0:0:0") return true;
-    if (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return true;
+    if (/^fe[89ab][0-9a-f]:/.test(h) || /^f[cd][0-9a-f]{2}:/.test(h)) return true;
     const v4Hex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
     if (v4Hex) {
       const hi = parseInt(v4Hex[1], 16);
@@ -792,7 +792,7 @@ mod tests {
             .expect("bootChrome present");
         let fn_src = &PERSISTENT_CDP_DRIVER_JS[start..end];
         let script = format!(
-            "{fn_src}\nconst cases = [\n  ['https://fdroid.org/', false],\n  ['https://fcdn.example.com/a.js', false],\n  ['http://localhost:3000/', false],\n  ['http://[::ffff:169.254.169.254]/latest/meta-data/', true],\n  ['http://[::ffff:10.0.0.1]/', true],\n  ['http://[::ffff:172.16.0.1]/', true],\n  ['http://[::ffff:192.168.1.1]/', true],\n  ['http://[::ffff:100.64.0.1]/', true],\n  ['http://[::ffff:0.0.0.1]/', true],\n  ['http://[::]/', true],\n  ['http://[fd00::1]/', true],\n  ['http://[fe80::1]/', true],\n];\nfor (const [u, expected] of cases) {{\n  const got = isBlockedBrowserRequestUrl(u);\n  if (got !== expected) {{\n    console.error('FAIL', u, 'expected', expected, 'got', got);\n    process.exit(1);\n  }}\n}}\nconsole.log('OK');\n"
+            "{fn_src}\nconst cases = [\n  ['https://fdroid.org/', false],\n  ['https://fcdn.example.com/a.js', false],\n  ['http://localhost:3000/', false],\n  ['http://[::ffff:169.254.169.254]/latest/meta-data/', true],\n  ['http://[::ffff:10.0.0.1]/', true],\n  ['http://[::ffff:172.16.0.1]/', true],\n  ['http://[::ffff:192.168.1.1]/', true],\n  ['http://[::ffff:100.64.0.1]/', true],\n  ['http://[::ffff:0.0.0.1]/', true],\n  ['http://[::]/', true],\n  ['http://[fd00::1]/', true],\n  ['http://[fe80::1]/', true],\n  ['http://[fe90::1]/', true],\n  ['http://[febf::1]/', true],\n  ['http://[fc00::1]/', true],\n];\nfor (const [u, expected] of cases) {{\n  const got = isBlockedBrowserRequestUrl(u);\n  if (got !== expected) {{\n    console.error('FAIL', u, 'expected', expected, 'got', got);\n    process.exit(1);\n  }}\n}}\nconsole.log('OK');\n"
         );
         let out = Command::new("node")
             .args(["-e", &script])

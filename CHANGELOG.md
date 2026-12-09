@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.36 (2026-12-09) — Security Hardening, Monotonic KV-Cache Tool Schema & Warm LSP Diagnostics
+
+### Security & Sandbox Hardening (`src/guard.rs`, `src/http.rs`, `src/update.rs`, `src/session.rs`, `src/tools/`)
+- **Fix, path policy & Seatbelt SBPL hardening (`src/guard.rs`, `src/tools/shell.rs`)**: Enforced `SECRET_HOME` and `SYSTEM_WRITE_DENY` before allowlist evaluation in `PathPolicy::check`, escaped SBPL profile strings, and made the egress gate fail-closed.
+- **Fix, SSRF & egress classifier gaps (`src/guard.rs`, `src/http.rs`, `src/tools/web.rs`, `src/tools/browser.rs`)**: Blocked trailing-dot FQDNs and `0.0.0.0/8`, resolved relative redirects before SSRF checks, honored `allow_local` without public-redirect bypass, added a CDP Fetch SSRF guard covering IPv4-mapped IPv6 and full IPv6 link-local (`fe80::/10`) + ULA (`fc00::/7`) ranges without false-positiving `fc*`/`fd*` public domains.
+- **Fix, self-update integrity & tar-slip (`src/update.rs`)**: Made SHA-256 checksum verification fail-closed, added curl timeouts, validated tar archive entries via `tar -tvzf` to reject symlinks/hardlinks/devices/FIFOs before extraction, and enforced `0o700` binary permissions.
+- **Fix, session & eval isolation (`src/session.rs`, `src/tools/eval.rs`, `src/tools/mod.rs`)**: Switched session rewrites to atomic `0o600` temp-file + rename, scrubbed sensitive host env vars from sandboxed `eval` kernels, and wired graceful tool shutdown.
+
+### Coding Intelligence & KV-Cache Speed (`src/tools/schema.rs`, `src/tools/edit.rs`, `src/tools/lsp.rs`, `src/turn.rs`, `src/harness.rs`, `src/router/openai.rs`)
+- **Perf, monotonic local tool schema (`src/tools/schema.rs`, `src/turn.rs`)**: Kept core `find`/`lsp` definitions stable in local tool schemas to preserve llama-server KV prefix cache across turn steps.
+- **Feat, atomic multi-hunk `edit` & zero-cold-start warm LSP diagnostics (`src/tools/edit.rs`, `src/tools/lsp.rs`)**: Added atomic multi-hunk `edits` array support in the local edit schema, language-filtered `quick_warm_diagnostics()` with FNV-1a `content_hash` tracking and `resolved_target` paths, and graph-centrality + git-recency ranked Repo Map (`300` file scan cap).
+- **Feat, adaptive cloud `reasoning_effort` & escalation (`src/router/openai.rs`, `src/turn.rs`)**: Wired adaptive reasoning effort tiering and consecutive test-failure escalation with RAII cleanup (`TurnReasoningEffortGuard`).
+
 ## v0.2.35 (2026-12-06) — Live AccessMode Sync, Tool Security Hardening & Role Dispatch
 
 ### Runtime Access & Phase Sync (`src/turn.rs`)
