@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(unix)]
 pub(crate) fn run_bridge(
     sock: &str,
     endpoint: ModelEndpoint,

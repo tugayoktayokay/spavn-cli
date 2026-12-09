@@ -1,6 +1,8 @@
+#[cfg(unix)]
 mod bridge;
 mod context;
 
+#[cfg(unix)]
 pub(crate) use bridge::*;
 pub(crate) use context::*;
 
