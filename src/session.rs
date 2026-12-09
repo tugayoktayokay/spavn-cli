@@ -613,14 +613,7 @@ pub fn evict_old_skill_blocks(text: &str) -> String {
 }
 
 pub fn estimate_tokens(messages: &[ChatMessage]) -> usize {
-    messages
-        .iter()
-        .map(|m| {
-            let c_len = m.content.as_ref().map(|s| s.len()).unwrap_or(0);
-            let r_len = m.reasoning_content.as_ref().map(|s| s.len()).unwrap_or(0);
-            (c_len + r_len) / 4 + 12
-        })
-        .sum()
+    crate::hud::estimate_messages_tokens(messages)
 }
 
 pub const USER_MESSAGES_HEADER: &str =
@@ -827,18 +820,33 @@ pub fn perform_manual_compact(
     messages: &mut Vec<ChatMessage>,
     focus: Option<&str>,
 ) {
+    perform_compact_inner(endpoint, messages, focus, true);
+}
+
+pub fn perform_auto_compact(endpoint: &ModelEndpoint, messages: &mut Vec<ChatMessage>) {
+    perform_compact_inner(endpoint, messages, None, false);
+}
+
+fn perform_compact_inner(
+    endpoint: &ModelEndpoint,
+    messages: &mut Vec<ChatMessage>,
+    focus: Option<&str>,
+    emit_banner: bool,
+) {
     if messages.len() <= 3 {
-        println!(
-            "\n{}🗜️  {}{}",
-            DIM,
-            tr_en(
-                "Bağlam zaten çok kısa ({0} mesaj, ~{1} token).",
-                "Context is already very short ({0} messages, ~{1} tokens)."
-            )
-            .replace("{0}", &messages.len().to_string())
-            .replace("{1}", &estimate_tokens(messages).to_string()),
-            RESET
-        );
+        if emit_banner {
+            println!(
+                "\n{}🗜️  {}{}",
+                DIM,
+                tr_en(
+                    "Bağlam zaten çok kısa ({0} mesaj, ~{1} token).",
+                    "Context is already very short ({0} messages, ~{1} tokens)."
+                )
+                .replace("{0}", &messages.len().to_string())
+                .replace("{1}", &estimate_tokens(messages).to_string()),
+                RESET
+            );
+        }
         return;
     }
 
@@ -1198,14 +1206,16 @@ pub fn perform_manual_compact(
         *messages = new_msgs;
     }
 
-    let after_tok = estimate_tokens(messages);
-    let saved_pct = ((before_tok.saturating_sub(after_tok)) * 100) / before_tok.max(1);
-    println!(
-        "\n{}{}{}",
-        GREEN,
-        format_compact_done_banner(before_tok, after_tok, saved_pct),
-        RESET
-    );
+    if emit_banner {
+        let after_tok = estimate_tokens(messages);
+        let saved_pct = ((before_tok.saturating_sub(after_tok)) * 100) / before_tok.max(1);
+        println!(
+            "\n{}{}{}",
+            GREEN,
+            format_compact_done_banner(before_tok, after_tok, saved_pct),
+            RESET
+        );
+    }
 }
 
 pub fn should_use_llm_compact(endpoint: &ModelEndpoint, focus: Option<&str>) -> bool {
@@ -1973,5 +1983,21 @@ mod tests {
             !handoff.contains("Step 0 completed"),
             "oldest summaries must be trimmed"
         );
+    }
+
+    #[test]
+    fn estimate_tokens_matches_hud_and_counts_tool_calls() {
+        let msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("hello"),
+            dummy_assistant_tool_call(1),
+            dummy_tool_result(1, 400),
+        ];
+        assert_eq!(
+            estimate_tokens(&msgs),
+            crate::hud::estimate_messages_tokens(&msgs)
+        );
+        let without_tool = vec![ChatMessage::system("sys"), ChatMessage::user("hello")];
+        assert!(estimate_tokens(&msgs) > estimate_tokens(&without_tool));
     }
 }

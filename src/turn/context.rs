@@ -386,7 +386,7 @@ pub(super) fn prepare_context_window(
         compact_threshold,
     ) {
         let raw_before_tok = hud::estimate_messages_tokens(messages).max(effective_tok);
-        perform_manual_compact(step_endpoint, messages, None);
+        perform_auto_compact(step_endpoint, messages);
         rewrite_session(session_file, messages);
         *last_observed_total_tokens = 0;
         file_read_spans.clear();
@@ -395,8 +395,9 @@ pub(super) fn prepare_context_window(
             compact_messages_for_model(messages, step_endpoint.is_local(), max_ctx_tokens);
         view_tok = hud::estimate_messages_tokens(&view_messages);
         if !quiet {
+            let saved_pct = (raw_before_tok.saturating_sub(view_tok) * 100) / raw_before_tok.max(1);
             println!(
-                "{}╰─ ⚡ {}: {} → {}{}",
+                "\n{}╰─ ⚡ {}: {} → {} (%{} {}){}",
                 GREEN,
                 tr_en(
                     "[SPAVN Auto-Compact sonrası işlem otomatik devam ediyor]",
@@ -404,6 +405,8 @@ pub(super) fn prepare_context_window(
                 ),
                 hud::format_token_short(raw_before_tok),
                 hud::format_token_short(view_tok),
+                saved_pct,
+                tr_en("tasarruf", "saved"),
                 RESET
             );
         }

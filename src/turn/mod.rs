@@ -14,7 +14,7 @@ use spavn::hud::{
 };
 use spavn::router::{resolve_endpoint, stream_chat_completion, ChatMessage, ModelEndpoint};
 use spavn::session::{
-    append_message, evict_old_skill_blocks, perform_manual_compact, rewrite_session,
+    append_message, evict_old_skill_blocks, perform_auto_compact, rewrite_session,
     safe_utf8_prefix, safe_utf8_suffix, summarize_tool_args, tool_progress_target,
 };
 use spavn::state::{
