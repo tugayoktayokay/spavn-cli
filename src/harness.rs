@@ -403,6 +403,13 @@ fn has_word_token(haystack: &str, token: &str) -> bool {
 fn strip_env_vars_and_wrappers(mut s: &str) -> &str {
     loop {
         s = s.trim();
+        // Drop shell line-continuation backslashes left behind after splitting `&& \` or `KEY=val \`
+        if let Some(rest) = s.strip_prefix('\\') {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                s = rest.trim_start();
+                continue;
+            }
+        }
         for prefix in ["sudo ", "env ", "nohup ", "time "] {
             if let Some(rest) = s.strip_prefix(prefix) {
                 s = rest.trim_start();
@@ -736,7 +743,8 @@ fn test_invocations(cmd: &str, modified_files: &[String]) -> Vec<Vec<String>> {
                         && !t.contains('<')
                         && !matches!(
                             *t,
-                            "--" | "--lib"
+                            "\\" | "--"
+                                | "--lib"
                                 | "--bins"
                                 | "--tests"
                                 | "--all-targets"
@@ -1600,6 +1608,57 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         assert!(runs.is_open());
         assert_eq!(
             runs.observe(&call("npm test"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // 5. Multiline shell line-continuations (`&& \` and `ENV=val \`) must not leak `\`
+        // tokens into FailedTestRuns and must clear cleanly on matching or full-suite green runs.
+        runs.observe(
+            &call(
+                "cd /repo && \\\ncargo test --lib tools::search -- --nocapture && \\\ncargo test --lib remote_live_search_and_glob -- --ignored --nocapture",
+            ),
+            false,
+            &mods,
+        );
+        assert!(runs.is_open());
+        assert!(
+            !runs.describe().contains('\\'),
+            "line continuation leaked into describe: {}",
+            runs.describe()
+        );
+        assert_eq!(
+            runs.describe(),
+            "cargo test tools::search; cargo test remote_live_search_and_glob --ignored"
+        );
+        // Re-running the ignored test with multiline env vars clears the ignored failure
+        assert_eq!(
+            runs.observe(
+                &call(
+                    "SPAVN_REMOTE_TEST_HOST=server \\\nSPAVN_REMOTE_TEST_DIR=/home/u/hub \\\ncargo test --lib remote_live_search_and_glob -- --ignored --nocapture",
+                ),
+                true,
+                &mods,
+            ),
+            VerificationLevel::Compile
+        );
+        assert_eq!(runs.describe(), "cargo test tools::search");
+        // Re-running tools::search clears the remaining failure cleanly
+        assert_eq!(
+            runs.observe(&call("cargo test --lib tools::search"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // Full-suite `cargo test` also clears a multiline `&& \` failure in one shot
+        runs.observe(
+            &call("cd /repo && \\\ncargo test --lib tools::search"),
+            false,
+            &mods,
+        );
+        assert!(runs.is_open());
+        assert_eq!(
+            runs.observe(&call("cargo test"), true, &mods),
             VerificationLevel::Test
         );
         assert!(!runs.is_open());
