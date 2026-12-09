@@ -565,12 +565,14 @@ fn classify_single_subcommand(subcmd: &str, modified_files: &[String]) -> Verifi
         || lower.contains("node --test")
         || lower.contains("tsx --test")
         || lower.contains("deno test");
-    // Swift / Other tests
+    // Swift / JVM / Ruby / Elixir / CTest / .NET tests
     let is_other_test = lower.contains("swift test")
         || has_word_token(&lower, "ctest")
         || lower.contains("mix test")
         || lower.contains("mvn test")
         || lower.contains("gradle test")
+        || lower.contains("gradlew test")
+        || lower.contains("dotnet test")
         || has_word_token(&lower, "rspec");
 
     if is_rust_test || is_py_test || is_go_test || is_js_test || is_other_test {
@@ -728,120 +730,23 @@ pub fn classify_shell_tool_call(raw_args: &str, modified_files: &[String]) -> Ve
     level
 }
 
-/// Returns true if `tok` is a non-narrowing flag that takes a separate value argument
-/// (e.g. `go test -count 1`, `go test -timeout 30s`, `pytest --tb short`).
-fn is_non_narrowing_value_flag(tok: &str) -> bool {
-    matches!(
-        tok,
-        "-count"
-            | "-timeout"
-            | "-p"
-            | "-parallel"
-            | "-cpu"
-            | "-covermode"
-            | "-coverprofile"
-            | "-coverpkg"
-            | "-vet"
-            | "-shuffle"
-            | "-outputdir"
-            | "--color"
-            | "--test-threads"
-            | "--format"
-            | "--jobs"
-            | "-j"
-            | "--tb"
-            | "--maxfail"
-            | "--durations"
-            | "--cov-report"
-            | "--reporter"
-            | "--reporters"
-    )
-}
-
-/// Returns true if `tok` is a standalone non-narrowing display/profile/runtime flag
-/// that does not reduce which tests are executed.
-fn is_non_narrowing_standalone_flag(tok: &str) -> bool {
-    if matches!(
-        tok,
-        "\\" | "--"
-            | "--lib"
-            | "--bins"
-            | "--tests"
-            | "--all-targets"
-            | "--workspace"
-            | "--quiet"
-            | "-q"
-            | "--nocapture"
-            | "--show-output"
-            | "--release"
-            | "-r"
-            | "--locked"
-            | "--offline"
-            | "--frozen"
-            | "--no-fail-fast"
-            | "-v"
-            | "-vv"
-            | "-vvv"
-            | "--verbose"
-            | "-s"
-            | "-x"
-            | "--bail"
-            | "--failfast"
-            | "-failfast"
-            | "-race"
-            | "-cover"
-            | "-json"
-            | "-fullpath"
-            | "-benchmem"
-            | "--no-header"
-            | "--silent"
-            | "--runInBand"
-            | "--no-coverage"
-            | "--coverage"
-            | "--passWithNoTests"
-            | "--watchAll=false"
-            | "--no-cache"
-    ) {
-        return true;
-    }
-    const VALUE_PREFIXES: &[&str] = &[
-        "--color=",
-        "-count=",
-        "-timeout=",
-        "-p=",
-        "-parallel=",
-        "-cpu=",
-        "-covermode=",
-        "-coverprofile=",
-        "-coverpkg=",
-        "-vet=",
-        "-shuffle=",
-        "-outputdir=",
-        "--test-threads=",
-        "--format=",
-        "--jobs=",
-        "-j=",
-        "--tb=",
-        "--maxfail=",
-        "--durations=",
-        "--cov-report=",
-        "--reporter=",
-        "--reporters=",
-    ];
-    VALUE_PREFIXES.iter().any(|p| tok.starts_with(p))
-}
-
 fn normalize_test_tokens(cleaned: &str) -> Vec<String> {
     let raw: Vec<&str> = cleaned.split_whitespace().collect();
+    let ecosystem = TestEcosystem::from_tokens(&raw);
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
         let tok = raw[i];
-        if tok.contains('>') || tok.contains('<') || is_non_narrowing_standalone_flag(tok) {
+        if tok.contains('>')
+            || tok.contains('<')
+            || tok == "\\"
+            || tok == "--"
+            || ecosystem.is_some_and(|e| e.is_non_narrowing_standalone(tok))
+        {
             i += 1;
             continue;
         }
-        if is_non_narrowing_value_flag(tok) {
+        if ecosystem.is_some_and(|e| e.is_non_narrowing_value_flag(tok)) {
             i += 1;
             if i < raw.len()
                 && !raw[i].starts_with('-')
@@ -853,6 +758,21 @@ fn normalize_test_tokens(cleaned: &str) -> Vec<String> {
             }
             continue;
         }
+        // Normalize Rust `--package=foo` -> `-p foo` and `--package foo` -> `-p foo`
+        // so package-scoped Cargo runs match regardless of flag spelling.
+        if ecosystem == Some(TestEcosystem::Rust) {
+            if let Some(pkg) = tok.strip_prefix("--package=") {
+                out.push("-p".to_string());
+                out.push(pkg.to_string());
+                i += 1;
+                continue;
+            }
+            if tok == "--package" {
+                out.push("-p".to_string());
+                i += 1;
+                continue;
+            }
+        }
         out.push(tok.to_string());
         i += 1;
     }
@@ -860,7 +780,8 @@ fn normalize_test_tokens(cleaned: &str) -> Vec<String> {
 }
 
 /// Test commands inside one shell call, as whitespace tokens with wrappers, redirections,
-/// and non-scope display/profile flags dropped (`nohup timeout 240 cargo test --release 2>&1` → `["cargo", "test"]`,
+/// and per-ecosystem non-narrowing display/profile flags dropped
+/// (`nohup timeout 240 cargo test --release 2>&1` → `["cargo", "test"]`,
 /// `go test -race -count=1 -v ./...` → `["go", "test", "./..."]`).
 fn test_invocations(cmd: &str, modified_files: &[String]) -> Vec<Vec<String>> {
     split_compound_command(cmd)
@@ -921,87 +842,514 @@ fn compound_test_subcommand_passed(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TestEcosystem {
     Rust,
+    Go,
     Python,
     JsTs,
-    Go,
+    Swift,
+    Ctest,
+    Elixir,
+    Jvm,
+    Ruby,
+    Dotnet,
+}
+
+impl TestEcosystem {
+    fn from_tokens<S: AsRef<str>>(tokens: &[S]) -> Option<Self> {
+        let first = tokens
+            .first()
+            .map(|s| {
+                let raw = s.as_ref();
+                raw.rsplit('/').next().unwrap_or(raw)
+            })?;
+        match first {
+            "cargo" => Some(Self::Rust),
+            "go" => Some(Self::Go),
+            "pytest" | "py.test" => Some(Self::Python),
+            "python" | "python3" => {
+                if tokens
+                    .iter()
+                    .any(|t| matches!(t.as_ref(), "pytest" | "unittest"))
+                {
+                    Some(Self::Python)
+                } else {
+                    None
+                }
+            }
+            "npm" | "pnpm" | "yarn" | "bun" | "node" | "tsx" | "vitest" | "jest" | "deno" => {
+                Some(Self::JsTs)
+            }
+            "npx" => {
+                if tokens
+                    .iter()
+                    .any(|t| matches!(t.as_ref(), "vitest" | "jest" | "tsx" | "mocha"))
+                {
+                    Some(Self::JsTs)
+                } else {
+                    None
+                }
+            }
+            "swift" => Some(Self::Swift),
+            "ctest" => Some(Self::Ctest),
+            "mix" => Some(Self::Elixir),
+            "mvn" | "mvnw" | "gradle" | "gradlew" => Some(Self::Jvm),
+            "rspec" => Some(Self::Ruby),
+            "bundle" => {
+                if tokens.iter().any(|t| t.as_ref() == "rspec") {
+                    Some(Self::Ruby)
+                } else {
+                    None
+                }
+            }
+            "dotnet" => Some(Self::Dotnet),
+            _ => None,
+        }
+    }
+
+    /// Per-ecosystem standalone flags (including `flag=value` forms) that only affect
+    /// verbosity, parallelism, caching, or reporting and NEVER narrow which tests execute.
+    fn is_non_narrowing_standalone(self, tok: &str) -> bool {
+        match self {
+            Self::Rust => {
+                matches!(
+                    tok,
+                    "--lib"
+                        | "--bins"
+                        | "--tests"
+                        | "--all-targets"
+                        | "--workspace"
+                        | "--all-features"
+                        | "--quiet"
+                        | "-q"
+                        | "-v"
+                        | "-vv"
+                        | "--verbose"
+                        | "--nocapture"
+                        | "--no-capture"
+                        | "--show-output"
+                        | "--release"
+                        | "-r"
+                        | "--locked"
+                        | "--offline"
+                        | "--frozen"
+                        | "--no-fail-fast"
+                ) || [
+                    "--color=",
+                    "--test-threads=",
+                    "--format=",
+                    "--jobs=",
+                    "-j=",
+                    "--profile=",
+                    "--target-dir=",
+                    "--message-format=",
+                    "--retries=",
+                    "--status-level=",
+                    "--success-output=",
+                    "--failure-output=",
+                ]
+                .iter()
+                .any(|p| tok.starts_with(p))
+            }
+            Self::Go => {
+                matches!(
+                    tok,
+                    "-v" | "-race" | "-cover" | "-failfast" | "-json" | "-fullpath" | "-benchmem"
+                ) || [
+                    "-count=",
+                    "-timeout=",
+                    "-p=",
+                    "-parallel=",
+                    "-cpu=",
+                    "-covermode=",
+                    "-coverprofile=",
+                    "-coverpkg=",
+                    "-vet=",
+                    "-shuffle=",
+                    "-outputdir=",
+                    "-memprofile=",
+                    "-cpuprofile=",
+                ]
+                .iter()
+                .any(|p| tok.starts_with(p))
+            }
+            Self::Python => {
+                matches!(
+                    tok,
+                    "-v" | "-vv"
+                        | "-vvv"
+                        | "--verbose"
+                        | "-q"
+                        | "--quiet"
+                        | "-s"
+                        | "-x"
+                        | "--exitfirst"
+                        | "-l"
+                        | "--showlocals"
+                        | "--no-header"
+                        | "--no-summary"
+                        | "--cov"
+                        | "--no-cov"
+                        | "--ff"
+                        | "--failed-first"
+                        | "--nf"
+                        | "--new-first"
+                        | "--cache-clear"
+                ) || (tok.starts_with("-r") && tok.len() >= 3 && !tok.starts_with("--"))
+                    || [
+                        "--capture=",
+                        "--color=",
+                        "--tb=",
+                        "--maxfail=",
+                        "--durations=",
+                        "--cov=",
+                        "--cov-report=",
+                        "--junitxml=",
+                        "-n=",
+                    ]
+                    .iter()
+                    .any(|p| tok.starts_with(p))
+            }
+            Self::JsTs => {
+                matches!(
+                    tok,
+                    "-v" | "--verbose"
+                        | "--silent"
+                        | "--runInBand"
+                        | "--no-coverage"
+                        | "--coverage"
+                        | "--passWithNoTests"
+                        | "--watchAll=false"
+                        | "--bail"
+                        | "--no-cache"
+                        | "--color"
+                        | "--no-color"
+                        | "--colors"
+                ) || [
+                    "--reporter=",
+                    "--reporters=",
+                    "--test-reporter=",
+                    "--maxWorkers=",
+                    "--pool=",
+                    "--sequence=",
+                    "--timeout=",
+                    "--concurrency=",
+                ]
+                .iter()
+                .any(|p| tok.starts_with(p))
+            }
+            Self::Swift => {
+                matches!(
+                    tok,
+                    "-v" | "--verbose"
+                        | "-q"
+                        | "--quiet"
+                        | "--parallel"
+                        | "--enable-code-coverage"
+                        | "--disable-code-coverage"
+                ) || [
+                    "--configuration=",
+                    "-c=",
+                    "--num-workers=",
+                    "--xunit-output=",
+                    "--sanitize=",
+                ]
+                .iter()
+                .any(|p| tok.starts_with(p))
+            }
+            Self::Ctest => {
+                matches!(
+                    tok,
+                    "-V" | "--verbose"
+                        | "-VV"
+                        | "--extra-verbose"
+                        | "--output-on-failure"
+                        | "-Q"
+                        | "--quiet"
+                        | "--progress"
+                        | "--no-compress-output"
+                ) || [
+                    "-j",
+                    "--parallel=",
+                    "--timeout=",
+                    "--repeat=",
+                    "--test-dir=",
+                ]
+                .iter()
+                .any(|p| tok.starts_with(p) && tok.len() > p.len())
+            }
+            Self::Elixir => {
+                matches!(
+                    tok,
+                    "--trace"
+                        | "--color"
+                        | "--no-color"
+                        | "--cover"
+                        | "--warnings-as-errors"
+                ) || ["--max-failures=", "--seed=", "--timeout=", "--formatter="]
+                    .iter()
+                    .any(|p| tok.starts_with(p))
+            }
+            Self::Jvm => {
+                matches!(
+                    tok,
+                    "-q" | "--quiet"
+                        | "-X"
+                        | "--debug"
+                        | "-e"
+                        | "--errors"
+                        | "-B"
+                        | "--batch-mode"
+                        | "--info"
+                        | "--stacktrace"
+                        | "--rerun-tasks"
+                        | "--no-daemon"
+                        | "--parallel"
+                ) || ["--console=", "-T="].iter().any(|p| tok.starts_with(p))
+            }
+            Self::Ruby => {
+                matches!(
+                    tok,
+                    "--color"
+                        | "--no-color"
+                        | "--fail-fast"
+                        | "--backtrace"
+                        | "-b"
+                        | "--profile"
+                        | "--warnings"
+                        | "-w"
+                ) || ["--format=", "--order=", "--seed="]
+                    .iter()
+                    .any(|p| tok.starts_with(p))
+            }
+            Self::Dotnet => {
+                matches!(
+                    tok,
+                    "--no-build" | "--no-restore" | "--nologo" | "--blame"
+                ) || [
+                    "--collect:",
+                    "-v=",
+                    "--verbosity=",
+                    "-c=",
+                    "--configuration=",
+                    "--logger=",
+                ]
+                .iter()
+                .any(|p| tok.starts_with(p))
+            }
+        }
+    }
+
+    /// Per-ecosystem flags that consume a separate following value token and never narrow scope.
+    /// Note: `-p` is intentionally ONLY here for Go (parallelism), NEVER for Rust (`--package`).
+    fn is_non_narrowing_value_flag(self, tok: &str) -> bool {
+        match self {
+            Self::Rust => matches!(
+                tok,
+                "--color"
+                    | "--test-threads"
+                    | "--format"
+                    | "--jobs"
+                    | "-j"
+                    | "--message-format"
+                    | "--profile"
+                    | "--target-dir"
+                    | "--retries"
+                    | "--status-level"
+                    | "--success-output"
+                    | "--failure-output"
+            ),
+            Self::Go => matches!(
+                tok,
+                "-count"
+                    | "-timeout"
+                    | "-p"
+                    | "-parallel"
+                    | "-cpu"
+                    | "-covermode"
+                    | "-coverprofile"
+                    | "-coverpkg"
+                    | "-vet"
+                    | "-shuffle"
+                    | "-outputdir"
+                    | "-memprofile"
+                    | "-cpuprofile"
+            ),
+            Self::Python => matches!(
+                tok,
+                "--tb"
+                    | "--maxfail"
+                    | "--durations"
+                    | "--cov-report"
+                    | "--color"
+                    | "--capture"
+                    | "--junitxml"
+                    | "-n"
+            ),
+            Self::JsTs => matches!(
+                tok,
+                "--reporter"
+                    | "--reporters"
+                    | "--test-reporter"
+                    | "--maxWorkers"
+                    | "--pool"
+                    | "--timeout"
+                    | "--concurrency"
+            ),
+            Self::Swift => matches!(
+                tok,
+                "--configuration" | "-c" | "--num-workers" | "--xunit-output" | "--sanitize"
+            ),
+            Self::Ctest => matches!(
+                tok,
+                "-j" | "--parallel" | "--timeout" | "--repeat" | "--test-dir" | "-C" | "--build-config"
+            ),
+            Self::Elixir => matches!(tok, "--max-failures" | "--seed" | "--timeout" | "--formatter"),
+            Self::Jvm => matches!(tok, "--console" | "-T" | "--threads"),
+            Self::Ruby => matches!(tok, "--format" | "-f" | "--order" | "--seed"),
+            Self::Dotnet => matches!(
+                tok,
+                "-v" | "--verbosity" | "-c" | "--configuration" | "--logger" | "--results-directory" | "-r"
+            ),
+        }
+    }
+
+    /// Returns true if `tokens` (already normalized) is an unfiltered full-suite run for `self`.
+    fn is_unfiltered_full_suite(self, tokens: &[String]) -> bool {
+        let s: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let is_glob_all = |arg: &str| arg.contains('*');
+        match self {
+            Self::Rust => matches!(s.as_slice(), ["cargo", "test"] | ["cargo", "nextest", "run"]),
+            Self::Go => matches!(s.as_slice(), ["go", "test"] | ["go", "test", "./..."]),
+            Self::Python => matches!(
+                s.as_slice(),
+                ["pytest"]
+                    | ["py.test"]
+                    | ["python", "-m", "pytest"]
+                    | ["python3", "-m", "pytest"]
+                    | ["python", "-m", "unittest"]
+                    | ["python3", "-m", "unittest"]
+                    | ["python", "-m", "unittest", "discover"]
+                    | ["python3", "-m", "unittest", "discover"]
+            ),
+            Self::JsTs => match s.as_slice() {
+                ["npm", "test"]
+                | ["npm", "run", "test"]
+                | ["npm", "t"]
+                | ["pnpm", "test"]
+                | ["pnpm", "run", "test"]
+                | ["pnpm", "t"]
+                | ["yarn", "test"]
+                | ["yarn", "run", "test"]
+                | ["bun", "test"]
+                | ["deno", "test"]
+                | ["vitest"]
+                | ["vitest", "run"]
+                | ["npx", "vitest"]
+                | ["npx", "vitest", "run"]
+                | ["jest"]
+                | ["npx", "jest"]
+                | ["node", "--test"]
+                | ["tsx", "--test"]
+                | ["npx", "tsx", "--test"]
+                | ["node", "--import", "tsx", "--test"] => true,
+                ["node", "--test", pat]
+                | ["tsx", "--test", pat]
+                | ["npx", "tsx", "--test", pat]
+                | ["node", "--import", "tsx", "--test", pat]
+                    if is_glob_all(pat) =>
+                {
+                    true
+                }
+                _ => false,
+            },
+            Self::Swift => matches!(s.as_slice(), ["swift", "test"]),
+            Self::Ctest => matches!(s.as_slice(), ["ctest"]),
+            Self::Elixir => matches!(s.as_slice(), ["mix", "test"]),
+            Self::Jvm => matches!(
+                s.as_slice(),
+                ["mvn", "test"]
+                    | ["./mvnw", "test"]
+                    | ["mvnw", "test"]
+                    | ["gradle", "test"]
+                    | ["./gradlew", "test"]
+                    | ["gradlew", "test"]
+            ),
+            Self::Ruby => matches!(s.as_slice(), ["rspec"] | ["bundle", "exec", "rspec"]),
+            Self::Dotnet => matches!(s.as_slice(), ["dotnet", "test"]),
+        }
+    }
+
+    /// Ecosystem-specific package/file-scope subsumption rules (narrower than full-suite).
+    fn narrow_scope_clears(self, run: &[String], failed: &[String]) -> bool {
+        match self {
+            Self::Go => {
+                // Unfiltered Go package run (`go test .` or `go test ./pkg/foo`) clears a
+                // `-run`/`-skip` filtered failure targeting the same package (or implicit `.`).
+                if run.len() == 3
+                    && run[0] == "go"
+                    && run[1] == "test"
+                    && !run[2].starts_with('-')
+                    && failed.len() >= 3
+                    && failed[0] == "go"
+                    && failed[1] == "test"
+                {
+                    let pkg = run[2].as_str();
+                    return failed.last().map(String::as_str) == Some(pkg)
+                        || (pkg == "."
+                            && failed[2..]
+                                .iter()
+                                .all(|t| t.starts_with('-') || !looks_like_test_file_arg(t)));
+                }
+                false
+            }
+            Self::Python => {
+                // `pytest tests/test_a.py` clears `pytest tests/test_a.py::test_foo`
+                // and `pytest tests/` clears `pytest tests/test_a.py`.
+                if let (Some(run_target), Some(failed_target)) = (run.last(), failed.last()) {
+                    let run_prefix = &run[..run.len() - 1];
+                    if !run_prefix.is_empty()
+                        && failed.starts_with(run_prefix)
+                        && !run_target.starts_with('-')
+                    {
+                        if let Some(rest) = failed_target.strip_prefix(run_target.as_str()) {
+                            if rest.starts_with("::") || (run_target.ends_with('/') && !rest.is_empty()) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            Self::Ruby | Self::Elixir => {
+                // `rspec spec/a_spec.rb` clears `rspec spec/a_spec.rb:42`
+                // `mix test test/a_test.exs` clears `mix test test/a_test.exs:42`
+                if let (Some(run_target), Some(failed_target)) = (run.last(), failed.last()) {
+                    let run_prefix = &run[..run.len() - 1];
+                    if !run_prefix.is_empty()
+                        && failed.starts_with(run_prefix)
+                        && !run_target.starts_with('-')
+                    {
+                        if let Some(rest) = failed_target.strip_prefix(run_target.as_str()) {
+                            if rest.starts_with(':') {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
 }
 
 fn classify_test_ecosystem(tokens: &[String]) -> Option<TestEcosystem> {
-    let first = tokens
-        .first()
-        .map(|s| s.rsplit('/').next().unwrap_or(s.as_str()))?;
-    match first {
-        "cargo" => Some(TestEcosystem::Rust),
-        "pytest" | "py.test" => Some(TestEcosystem::Python),
-        "python" | "python3" => {
-            if tokens.iter().any(|t| t == "pytest" || t == "unittest") {
-                Some(TestEcosystem::Python)
-            } else {
-                None
-            }
-        }
-        "npm" | "pnpm" | "yarn" | "bun" | "node" | "tsx" | "vitest" | "jest" | "deno" => {
-            Some(TestEcosystem::JsTs)
-        }
-        "npx" => {
-            if tokens
-                .iter()
-                .any(|t| matches!(t.as_str(), "vitest" | "jest" | "tsx" | "mocha"))
-            {
-                Some(TestEcosystem::JsTs)
-            } else {
-                None
-            }
-        }
-        "go" => Some(TestEcosystem::Go),
-        _ => None,
-    }
+    TestEcosystem::from_tokens(tokens)
 }
 
 /// Returns true if `tokens` represents an unfiltered full-suite test invocation for its ecosystem
 /// (e.g., `npm test`, `node --import tsx --test src/**/*.test.ts`, `cargo test`, `pytest`, `go test ./...`).
 fn is_unfiltered_full_suite_run(tokens: &[String]) -> bool {
-    let s: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    let is_glob_all = |arg: &str| arg.contains('*');
-    match s.as_slice() {
-        ["cargo", "test"] | ["cargo", "nextest", "run"] => true,
-        ["pytest"]
-        | ["py.test"]
-        | ["python", "-m", "pytest"]
-        | ["python3", "-m", "pytest"]
-        | ["python", "-m", "unittest"]
-        | ["python3", "-m", "unittest"] => true,
-        ["go", "test"] | ["go", "test", "./..."] => true,
-        ["npm", "test"]
-        | ["npm", "run", "test"]
-        | ["npm", "t"]
-        | ["pnpm", "test"]
-        | ["pnpm", "run", "test"]
-        | ["pnpm", "t"]
-        | ["yarn", "test"]
-        | ["yarn", "run", "test"]
-        | ["bun", "test"]
-        | ["deno", "test"]
-        | ["vitest"]
-        | ["vitest", "run"]
-        | ["npx", "vitest"]
-        | ["npx", "vitest", "run"]
-        | ["jest"]
-        | ["npx", "jest"]
-        | ["node", "--test"]
-        | ["tsx", "--test"]
-        | ["npx", "tsx", "--test"]
-        | ["node", "--import", "tsx", "--test"] => true,
-        ["node", "--test", pat]
-        | ["tsx", "--test", pat]
-        | ["npx", "tsx", "--test", pat]
-        | ["node", "--import", "tsx", "--test", pat]
-            if is_glob_all(pat) =>
-        {
-            true
-        }
-        _ => false,
-    }
+    classify_test_ecosystem(tokens).is_some_and(|eco| eco.is_unfiltered_full_suite(tokens))
 }
 
 fn looks_like_test_file_arg(token: &str) -> bool {
@@ -1015,7 +1363,11 @@ fn looks_like_test_file_arg(token: &str) -> bool {
             || token.ends_with(".cjs")
             || token.ends_with(".py")
             || token.ends_with(".rs")
-            || token.ends_with(".go"))
+            || token.ends_with(".go")
+            || token.ends_with(".rb")
+            || token.ends_with(".exs")
+            || token.ends_with(".swift")
+            || token.ends_with(".cs"))
 }
 
 /// Determines whether a passing test invocation `run` covers and clears a previously failed
@@ -1047,34 +1399,15 @@ fn test_run_clears_failed(run: &[String], failed: &[String]) -> bool {
             }
         }
     }
-    // Unfiltered Go package run (`go test .` or `go test ./pkg/foo`) clears a `-run`/`-skip`
-    // filtered failure targeting the same package (or implicit `.` when omitted).
-    if run.len() == 3
-        && run[0] == "go"
-        && run[1] == "test"
-        && !run[2].starts_with('-')
-        && failed.len() >= 3
-        && failed[0] == "go"
-        && failed[1] == "test"
-    {
-        let pkg = run[2].as_str();
-        let failed_targets_same_pkg = failed.last().map(String::as_str) == Some(pkg)
-            || (pkg == "."
-                && failed[2..]
-                    .iter()
-                    .all(|t| t.starts_with('-') || !looks_like_test_file_arg(t)));
-        if failed_targets_same_pkg {
-            return true;
-        }
-    }
-    // An unfiltered full-suite run (`npm test`, `pytest`, `cargo test`, `go test ./...`)
-    // clears any narrower or equivalent failed test command in the same ecosystem.
-    if is_unfiltered_full_suite_run(run) {
-        if let (Some(run_eco), Some(failed_eco)) = (
-            classify_test_ecosystem(run),
-            classify_test_ecosystem(failed),
-        ) {
-            if run_eco == failed_eco {
+    if let (Some(run_eco), Some(failed_eco)) = (
+        classify_test_ecosystem(run),
+        classify_test_ecosystem(failed),
+    ) {
+        if run_eco == failed_eco {
+            if run_eco.is_unfiltered_full_suite(run) {
+                return true;
+            }
+            if run_eco.narrow_scope_clears(run, failed) {
                 return true;
             }
         }
@@ -1856,6 +2189,133 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         assert!(runs.is_open());
         assert_eq!(
             runs.observe(&call("vitest run --reporter=verbose"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+    }
+
+    #[test]
+    fn per_ecosystem_test_normalization_and_scope_clearing() {
+        let mods: [String; 0] = [];
+        let call = |cmd: &str| serde_json::json!({ "command": cmd }).to_string();
+        let mut runs = FailedTestRuns::default();
+
+        // Rust: `-p` is package-narrowing (NEVER stripped like Go's `-p`), `--package=X` normalizes to `-p X`.
+        runs.observe(&call("cargo test -p core_crate parser -- --nocapture"), false, &mods);
+        assert!(runs.is_open());
+        assert_eq!(runs.describe(), "cargo test -p core_crate parser");
+        // Different crate does NOT clear core_crate failure
+        assert_eq!(
+            runs.observe(&call("cargo test -p other_crate"), true, &mods),
+            VerificationLevel::Compile
+        );
+        assert!(runs.is_open());
+        // Same crate via `--package=core_crate` with non-narrowing flags DOES clear it
+        assert_eq!(
+            runs.observe(
+                &call("cargo test --package=core_crate -- --test-threads=1 --nocapture"),
+                true,
+                &mods
+            ),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // Rust full-suite (`--workspace`, `--test-threads 2`, `--jobs 4`) clears any crate failure
+        runs.observe(&call("cargo test -p core_crate parser"), false, &mods);
+        assert_eq!(
+            runs.observe(
+                &call("cargo test --workspace --all-targets --jobs 4 -- --test-threads 2"),
+                true,
+                &mods
+            ),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // Rust nextest full-suite with non-narrowing flags clears filtered nextest failure
+        runs.observe(&call("cargo nextest run -E 'test(foo)'"), false, &mods);
+        assert_eq!(
+            runs.observe(
+                &call("cargo nextest run --status-level=pass --no-fail-fast"),
+                true,
+                &mods
+            ),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // Python: `pytest tests/test_a.py` clears `tests/test_a.py::test_slow`, `-rA -s -v` normalize
+        runs.observe(&call("pytest -v -s -rA tests/test_a.py::test_slow"), false, &mods);
+        assert!(runs.is_open());
+        assert_eq!(
+            runs.observe(&call("pytest -v --tb=short tests/test_a.py"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+        // Directory run clears file failure inside that directory
+        runs.observe(&call("pytest tests/test_a.py"), false, &mods);
+        assert_eq!(
+            runs.observe(&call("pytest -q tests/"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // Swift
+        runs.observe(&call("swift test --filter AuthTests"), false, &mods);
+        assert_eq!(
+            runs.observe(&call("swift test --parallel -v"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // C/C++ CTest
+        runs.observe(&call("ctest -R auth --output-on-failure"), false, &mods);
+        assert_eq!(
+            runs.observe(&call("ctest --output-on-failure -j4"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // Elixir: file run clears line-scoped failure
+        runs.observe(&call("mix test test/auth_test.exs:42"), false, &mods);
+        assert_eq!(
+            runs.observe(&call("mix test test/auth_test.exs --trace"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // JVM (Maven + Gradle)
+        runs.observe(&call("mvn test -Dtest=AuthTest"), false, &mods);
+        assert_eq!(
+            runs.observe(&call("mvn test -q -B"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        runs.observe(&call("./gradlew test --tests AuthTest"), false, &mods);
+        assert_eq!(
+            runs.observe(&call("./gradlew test --rerun-tasks --info"), true, &mods),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // Ruby RSpec: file run clears line-scoped failure
+        runs.observe(&call("bundle exec rspec spec/auth_spec.rb:18"), false, &mods);
+        assert_eq!(
+            runs.observe(
+                &call("bundle exec rspec spec/auth_spec.rb --format documentation"),
+                true,
+                &mods
+            ),
+            VerificationLevel::Test
+        );
+        assert!(!runs.is_open());
+
+        // .NET
+        runs.observe(&call("dotnet test --filter AuthTests"), false, &mods);
+        assert_eq!(
+            runs.observe(&call("dotnet test --no-build -v minimal"), true, &mods),
             VerificationLevel::Test
         );
         assert!(!runs.is_open());
