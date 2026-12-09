@@ -5,6 +5,7 @@
 ### Orchestration
 - **Feature, `spavn_run` `host` (`src/mcp_server.rs`)**: One MCP server can now drive spavn on other machines. With `host` (an SSH alias such as `m2`), the run executes there via `ssh -o BatchMode=yes`, inside the repo on that host, so code never leaves it. `cwd` may use `~/`, `remote_bin` overrides the remote binary path. Hosts are validated (no option or shell injection) and every argument is single-quoted for the remote shell.
 - **Fix, `files_changed` on macOS (`src/main.rs`)**: Worktree paths were reported as absolute `/private/var/...` paths because macOS resolves `/var` through a symlink; they are now repo-relative as intended.
+- **Fix, remote `search`/`glob` fallbacks (`src/tools/search.rs`)**: On hosts where `rg` is not on the SSH PATH, `search` fell back to basic `grep`, so alternations like `a|b` matched nothing; it now uses `grep -E`. `glob` fell back to `find -name`, which never matches patterns with `/` such as `**/*`; recursive globs are now translated (`**/x` → `-name x`, paths → `-path`). The remote PATH also includes `~/.local/bin` and `~/.cargo/bin`.
 
 ## v0.2.39 (2026-12-09) — Edit Data-Loss Fix & Resilient Escalation
 

@@ -775,7 +775,7 @@ pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
         let q_pat = shell_quote_remote_path(pattern);
         let q_path = shell_quote_remote_path(remote_path);
         let remote_cmd = format!(
-            "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"; if command -v rg >/dev/null 2>&1; then rg -n --max-count 10{} -- {} {}; else grep -rn{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n 80; fi",
+            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; if command -v rg >/dev/null 2>&1; then rg -n --max-count 10{} -- {} {}; else grep -rnE{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n 80; fi",
             rg_flags, q_pat, q_path, if case_sensitive { "" } else { "i" }, q_pat, q_path
         );
         let out = Command::new("ssh")
@@ -807,7 +807,7 @@ pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
         let q_pat = shell_quote_remote_path(pattern);
         let q_path = shell_quote_remote_path(raw_path);
         let remote_cmd = format!(
-            "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"; if command -v rg >/dev/null 2>&1; then rg -n --max-count 10{} -- {} {}; else grep -rn{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n 80; fi",
+            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; if command -v rg >/dev/null 2>&1; then rg -n --max-count 10{} -- {} {}; else grep -rnE{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n 80; fi",
             rg_flags, q_pat, q_path, if case_sensitive { "" } else { "i" }, q_pat, q_path
         );
         let out = Command::new("ssh")
@@ -932,18 +932,18 @@ pub(crate) fn exec_glob(ctx: &mut ToolContext, args: &Value) -> String {
         // The positive glob goes first so the negations below still win (rg is
         // last-match-wins). `--hidden` is the only thing that re-admits dotfiles.
         let remote_cmd = format!(
-            "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
+            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
              if command -v rg >/dev/null 2>&1; then \
                  rg --files --color never {} -g {} -- {} | head -n {}; \
              else \
-                 find {} -type f -name {} | head -n {}; \
+                 find {} -type f {} | head -n {}; \
              fi",
             if hidden { "--hidden" } else { "" },
             q_pat,
             q_path,
             limit,
             q_path,
-            q_pat,
+            find_filter_expr(pattern),
             limit
         );
         let out = Command::new("ssh")
@@ -978,18 +978,18 @@ pub(crate) fn exec_glob(ctx: &mut ToolContext, args: &Value) -> String {
         let q_pat = shell_quote_remote_path(pattern);
         let q_path = shell_quote_remote_path(raw_path);
         let remote_cmd = format!(
-            "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
+            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
              if command -v rg >/dev/null 2>&1; then \
                  rg --files --color never {} -g {} -- {} | head -n {}; \
              else \
-                 find {} -type f -name {} | head -n {}; \
+                 find {} -type f {} | head -n {}; \
              fi",
             if hidden { "--hidden" } else { "" },
             q_pat,
             q_path,
             limit,
             q_path,
-            q_pat,
+            find_filter_expr(pattern),
             limit
         );
         let out = Command::new("ssh")
@@ -1374,6 +1374,23 @@ pub(crate) fn ast_grep_available() -> Option<&'static str> {
     *BIN
 }
 
+/// `find` filter equivalent to an rg-style glob. `-name` only sees the basename, so a
+/// pattern with `/` (e.g. `**/*`, `src/*.rs`) must become `-path`, and a leading `**/`
+/// just means "at any depth".
+pub(crate) fn find_filter_expr(pattern: &str) -> String {
+    let mut p = pattern.trim();
+    while let Some(rest) = p.strip_prefix("**/") {
+        p = rest;
+    }
+    if p.is_empty() || p == "*" || p == "**" {
+        String::new()
+    } else if p.contains('/') {
+        format!("-path {}", shell_quote_remote_path(&format!("*/{p}")))
+    } else {
+        format!("-name {}", shell_quote_remote_path(p))
+    }
+}
+
 #[cfg(test)]
 mod glob_brace_tests {
     use super::*;
@@ -1440,5 +1457,55 @@ mod glob_brace_tests {
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+}
+
+#[cfg(test)]
+mod remote_fallback_tests {
+    use super::find_filter_expr;
+
+    #[test]
+    fn find_filter_handles_recursive_globs() {
+        assert_eq!(find_filter_expr("**/*"), "");
+        assert_eq!(find_filter_expr("*"), "");
+        assert!(find_filter_expr("**/*.py").starts_with("-name "));
+        assert!(find_filter_expr("**/*.py").contains("*.py"));
+        assert!(find_filter_expr("*.html").starts_with("-name "));
+        let p = find_filter_expr("src/**/*.rs");
+        assert!(p.starts_with("-path ") && p.contains("*/src/**/*.rs"));
+    }
+
+    /// Live check of the remote fallbacks, no model involved. Run manually:
+    /// `SPAVN_REMOTE_TEST_HOST=host SPAVN_REMOTE_TEST_DIR=/dir SPAVN_REMOTE_TEST_FILE=/dir/f
+    ///  SPAVN_REMOTE_TEST_PATTERN="a|b" cargo test remote_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn remote_live_search_and_glob() {
+        use crate::tools::ToolContext;
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let (host, dir, file, pat) = (
+            env("SPAVN_REMOTE_TEST_HOST"),
+            env("SPAVN_REMOTE_TEST_DIR"),
+            env("SPAVN_REMOTE_TEST_FILE"),
+            env("SPAVN_REMOTE_TEST_PATTERN"),
+        );
+        let mut ctx = ToolContext::new(
+            crate::tools::AccessMode::Safe,
+            "local".to_string(),
+            std::env::temp_dir(),
+            crate::spavn_engine::AgentPhase::Plan,
+        );
+        let s = super::exec_search(
+            &mut ctx,
+            &serde_json::json!({"path": format!("{host}:{file}"), "pattern": pat}),
+        );
+        println!("SEARCH>>>\n{s}");
+        assert!(!s.contains("(no matches)"), "remote search found nothing");
+        let g = super::exec_glob(
+            &mut ctx,
+            &serde_json::json!({"path": format!("{host}:{dir}"), "pattern": "**/*"}),
+        );
+        println!("GLOB>>>\n{g}");
+        assert!(!g.contains("(no files match"), "remote glob found nothing");
     }
 }
