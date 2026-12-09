@@ -6,11 +6,14 @@
 //! returned verbatim as the tool result.
 
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 const SERVER_NAME: &str = "spavn";
 const DEFAULT_PROTOCOL: &str = "2024-11-05";
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 fn tool_schema() -> Value {
     json!({
@@ -180,7 +183,35 @@ fn strip_deleted_marker(exe: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
-fn run_spavn(args: &Value) -> (String, bool) {
+/// Extracts optional MCP `params._meta.progressToken` (string or number).
+pub fn extract_progress_token(msg: &Value) -> Option<Value> {
+    msg.pointer("/params/_meta/progressToken")
+        .filter(|v| v.is_string() || v.is_number())
+        .cloned()
+}
+
+/// Parses a structured headless progress line emitted on stderr by `spavn -q`.
+pub fn parse_progress_line(line: &str) -> Option<&str> {
+    line.trim()
+        .strip_prefix("[spavn:progress]")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Builds a standard MCP `notifications/progress` JSON-RPC 2.0 notification.
+pub fn build_progress_notification(token: &Value, progress: u64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {
+            "progressToken": token,
+            "progress": progress,
+            "message": message
+        }
+    })
+}
+
+fn run_spavn(args: &Value, emit_progress: &mut dyn FnMut(u64, &str)) -> (String, bool) {
     let (argv, cwd) = match build_run_args(args) {
         Ok(v) => v,
         Err(e) => return (format!("spavn_run error: {e}"), true),
@@ -189,52 +220,123 @@ fn run_spavn(args: &Value) -> (String, bool) {
         Ok(h) => h,
         Err(e) => return (format!("spavn_run error: {e}"), true),
     };
-    let out = if let Some(host) = host {
+    let mut cmd = if let Some(host) = host {
         let bin = args
             .get("remote_bin")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("~/.local/bin/spavn");
-        Command::new("ssh")
-            .args(build_remote_command(&host, &cwd, bin, &argv))
-            .stdin(Stdio::null())
-            .output()
+        let mut c = Command::new("ssh");
+        c.args(build_remote_command(&host, &cwd, bin, &argv));
+        c
     } else {
         let exe = match resolve_self_exe() {
             Ok(p) => p,
             Err(e) => return (format!("spavn_run error: cannot locate binary: {e}"), true),
         };
-        Command::new(exe)
-            .args(&argv)
+        let mut c = Command::new(exe);
+        c.args(&argv)
             .current_dir(&cwd)
-            .env("SPAVN_UPDATE_CHECK", "0")
-            .stdin(Stdio::null())
-            .output()
+            .env("SPAVN_UPDATE_CHECK", "0");
+        c
     };
-    match out {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            if stdout.is_empty() {
-                (
-                    format!(
-                        "spavn exited with {} and no output. {}",
-                        o.status,
-                        stderr.chars().take(4000).collect::<String>()
-                    ),
-                    true,
-                )
-            } else {
-                (stdout, !o.status.success())
+    let mut child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return (format!("spavn_run error: spawn failed: {e}"), true),
+    };
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = out.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let (tx, rx) = mpsc::channel::<String>();
+    let stderr_handle = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let reader = std::io::BufReader::new(err);
+            for line in reader.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
             }
+        })
+    });
+
+    let started = Instant::now();
+    let mut progress_seq: u64 = 0;
+    let mut last_progress = String::from("starting");
+    let mut stderr_tail = String::new();
+    loop {
+        match rx.recv_timeout(HEARTBEAT_INTERVAL) {
+            Ok(line) => {
+                if let Some(msg) = parse_progress_line(&line) {
+                    progress_seq += 1;
+                    last_progress = msg.to_string();
+                    emit_progress(progress_seq, msg);
+                    let _ = writeln!(std::io::stderr(), "[spavn-mcp] {msg}");
+                } else {
+                    if stderr_tail.len() < 8000 {
+                        if !stderr_tail.is_empty() {
+                            stderr_tail.push('\n');
+                        }
+                        stderr_tail.push_str(&line);
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                progress_seq += 1;
+                let hb = format!(
+                    "heartbeat elapsed={}s last={}",
+                    started.elapsed().as_secs(),
+                    last_progress
+                );
+                emit_progress(progress_seq, &hb);
+                let _ = writeln!(std::io::stderr(), "[spavn-mcp] {hb}");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        Err(e) => (format!("spavn_run error: spawn failed: {e}"), true),
+    }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let status = match child.wait() {
+        Ok(s) => s,
+        Err(e) => return (format!("spavn_run error: wait failed: {e}"), true),
+    };
+    if stdout.is_empty() {
+        (
+            format!(
+                "spavn exited with {} and no output. {}",
+                status,
+                stderr_tail.chars().take(4000).collect::<String>()
+            ),
+            true,
+        )
+    } else {
+        (stdout, !status.success())
     }
 }
 
 /// Handles one JSON-RPC message. Returns `None` for notifications.
 pub fn handle_message(msg: &Value) -> Option<Value> {
+    handle_message_with_progress(msg, &mut |_| {})
+}
+
+/// Handles one JSON-RPC message, emitting any `notifications/progress` messages via `notify`.
+pub fn handle_message_with_progress<F: FnMut(Value)>(msg: &Value, notify: &mut F) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let id = id?; // notifications (no id) never get a response
@@ -267,7 +369,13 @@ pub fn handle_message(msg: &Value) -> Option<Value> {
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let (text, is_error) = run_spavn(&args);
+            let token = extract_progress_token(msg);
+            let mut emit = |seq: u64, text: &str| {
+                if let Some(tok) = token.as_ref() {
+                    notify(build_progress_notification(tok, seq, text));
+                }
+            };
+            let (text, is_error) = run_spavn(&args, &mut emit);
             json!({"content": [{"type": "text", "text": text}], "isError": is_error})
         }
         _ => {
@@ -290,13 +398,25 @@ pub fn run() {
         if trimmed.is_empty() {
             continue;
         }
+        let mut write_failed = false;
         let reply = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handle_message(&msg),
+            Ok(msg) => handle_message_with_progress(&msg, &mut |notif| {
+                if !write_failed
+                    && writeln!(stdout, "{notif}")
+                        .and_then(|_| stdout.flush())
+                        .is_err()
+                {
+                    write_failed = true;
+                }
+            }),
             Err(e) => Some(json!({
                 "jsonrpc": "2.0", "id": null,
                 "error": {"code": -32700, "message": format!("parse error: {e}")}
             })),
         };
+        if write_failed {
+            break;
+        }
         if let Some(r) = reply {
             if writeln!(stdout, "{r}")
                 .and_then(|_| stdout.flush())
@@ -403,5 +523,26 @@ mod tests {
         assert!(build_run_args(&json!({"prompt":"x","cwd":cwd,"access":"root"})).is_err());
         let (a2, _) = build_run_args(&json!({"prompt":"x","cwd":cwd,"sandbox":false})).unwrap();
         assert!(!a2.contains(&"--sandbox".to_string()));
+    }
+
+    #[test]
+    fn progress_token_and_notifications_parse_cleanly() {
+        let req = json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "spavn_run", "_meta": {"progressToken": "tok-1"}, "arguments": {}}
+        });
+        let tok = extract_progress_token(&req).unwrap();
+        assert_eq!(tok, json!("tok-1"));
+        assert!(extract_progress_token(&json!({"params": {}})).is_none());
+        assert_eq!(
+            parse_progress_line("[spavn:progress] step=2 phase=tool bash cargo test"),
+            Some("step=2 phase=tool bash cargo test")
+        );
+        assert_eq!(parse_progress_line("ordinary stderr warning"), None);
+        let notif = build_progress_notification(&tok, 3, "step=2 phase=llm");
+        assert_eq!(notif["method"], "notifications/progress");
+        assert_eq!(notif["params"]["progressToken"], "tok-1");
+        assert_eq!(notif["params"]["progress"], 3);
+        assert_eq!(notif["params"]["message"], "step=2 phase=llm");
     }
 }

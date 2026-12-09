@@ -514,3 +514,28 @@ fn runtime_access_context_tracks_mode_transitions_and_preserves_security_bounds(
     assert!(sov_sys.contains("superseded"));
     assert!(sov_sys.contains("Security boundary"));
 }
+
+#[test]
+fn quiet_progress_line_is_single_line_and_bounded() {
+    let long = format!("bash go test\n-v\t{}", "x".repeat(300));
+    let line = super::format_quiet_progress_line("tool", 4, &long);
+    assert!(line.starts_with("[spavn:progress] step=4 phase=tool bash go test -v "));
+    assert!(!line.contains('\n'));
+    assert!(line.len() <= 210);
+    assert_eq!(
+        super::format_quiet_progress_line("llm", 1, ""),
+        "[spavn:progress] step=1 phase=llm"
+    );
+}
+
+#[test]
+fn empty_stop_nudge_guides_large_file_splitting_after_long_reasoning() {
+    let empty = super::build_empty_stop_nudge(0);
+    assert!(empty.contains("empty response"));
+    let short = super::build_empty_stop_nudge(120);
+    assert!(short.contains("internal reasoning"));
+    assert!(!short.contains("split it into smaller"));
+    let long = super::build_empty_stop_nudge(2500);
+    assert!(long.contains("split it into smaller"));
+    assert!(long.contains("`write`"));
+}

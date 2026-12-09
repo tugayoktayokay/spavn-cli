@@ -413,6 +413,9 @@ pub(crate) fn run_agent_turn(
             total_turn_steps,
         );
         spavn::router::set_turn_reasoning_effort(Some(adaptive_effort));
+        if quiet {
+            emit_quiet_progress("llm", total_turn_steps, &step_endpoint.key);
+        }
         let result = match stream_chat_completion(
             &step_endpoint,
             &view_messages,
@@ -969,6 +972,11 @@ pub(crate) fn run_agent_turn(
                     });
                 }
                 let (mut tool_output, tool_ms) = if quiet {
+                    emit_quiet_progress(
+                        "tool",
+                        total_turn_steps,
+                        &format!("{} {}", tool_name, summary_for_task),
+                    );
                     let t0 = std::time::Instant::now();
                     let (out, elapsed) = match prefetched.remove(&idx) {
                         Some((out, ms)) => (out, ms),
@@ -1397,21 +1405,19 @@ pub(crate) fn run_agent_turn(
             .trim();
         if text_trimmed.is_empty() && empty_stop_retries < 2 {
             empty_stop_retries += 1;
-            if !quiet {
+            if quiet {
+                emit_quiet_progress(
+                    "recovery",
+                    total_turn_steps,
+                    &format!("empty-stop {}/2", empty_stop_retries),
+                );
+            } else {
                 println!(
                     "\n{}⚡ [SPAVN Turn Recovery: Empty response detected ({}/2) → process continuing automatically...]{}",
                     YELLOW, empty_stop_retries, RESET
                 );
             }
-            let empty_nudge = if !reasoning_trimmed.is_empty() {
-                ChatMessage::user(
-                    "[SPAVN EMPTY-STOP RECOVERY]: You only emitted internal reasoning with no tool call and no visible response. Call the next required tool or provide the final answer now.",
-                )
-            } else {
-                ChatMessage::user(
-                    "[SPAVN EMPTY-STOP RECOVERY]: You returned an empty response with no tool call and no text. Call the next required tool or provide the final answer now.",
-                )
-            };
+            let empty_nudge = ChatMessage::user(build_empty_stop_nudge(reasoning_trimmed.len()));
             append_message(session_file, &empty_nudge);
             messages.push(empty_nudge);
             continue;
@@ -1620,6 +1626,36 @@ pub(crate) fn run_agent_turn(
     }
 
     Ok(())
+}
+
+pub(crate) fn format_quiet_progress_line(phase: &str, step: usize, detail: &str) -> String {
+    let clean: String = detail
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let compact = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = compact.chars().take(160).collect();
+    if clipped.is_empty() {
+        format!("[spavn:progress] step={step} phase={phase}")
+    } else {
+        format!("[spavn:progress] step={step} phase={phase} {clipped}")
+    }
+}
+
+fn emit_quiet_progress(phase: &str, step: usize, detail: &str) {
+    use std::io::Write;
+    let line = format_quiet_progress_line(phase, step, detail);
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+pub(crate) fn build_empty_stop_nudge(reasoning_len: usize) -> &'static str {
+    if reasoning_len >= 2000 {
+        "[SPAVN EMPTY-STOP RECOVERY]: You only emitted long internal reasoning with no tool call and no visible response. If you were generating a very large file in one `write` call and hit the output limit, split it into smaller cohesive files (~400-500 lines each) or write a concise skeleton first and expand with `edit`. Call the next required tool or provide the final answer now."
+    } else if reasoning_len > 0 {
+        "[SPAVN EMPTY-STOP RECOVERY]: You only emitted internal reasoning with no tool call and no visible response. Call the next required tool or provide the final answer now."
+    } else {
+        "[SPAVN EMPTY-STOP RECOVERY]: You returned an empty response with no tool call and no text. Call the next required tool or provide the final answer now."
+    }
 }
 
 #[cfg(test)]

@@ -643,6 +643,16 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
             ctx.last_cwd.clone()
         };
 
+    let go_test_timeout_sec = hard_timeout_sec
+        .map(|t| t.saturating_sub(5).clamp(15, 120))
+        .unwrap_or(120);
+    let effective_command = if script_interp.is_none() {
+        inject_go_test_default_timeout(command, go_test_timeout_sec)
+    } else {
+        command.to_string()
+    };
+    let command = effective_command.as_str();
+
     let pwd_sentinel = format!("__SPAVN_PWD_{}__", std::process::id());
     let mut used_pwd_wrapper = false;
 
@@ -1582,6 +1592,163 @@ const SANDBOX_HIDDEN_HOME: &[&str] = &[
     ".spavn/audit.key",
 ];
 
+/// Injects `-timeout <default_timeout_sec>s` into any `go test` shell segment that does
+/// not already specify `-timeout` / `--timeout` / `-test.timeout`. Never alters quoted
+/// strings (e.g. `git commit -m "go test"`). This ensures deadlocked Go tests dump
+/// goroutine stacks before the outer bash timeout kills the process.
+pub(crate) fn inject_go_test_default_timeout(cmd: &str, default_timeout_sec: u64) -> String {
+    if !cmd.contains("go") || !cmd.contains("test") || default_timeout_sec == 0 {
+        return cmd.to_string();
+    }
+    let bytes = cmd.as_bytes();
+    let mut out = String::with_capacity(cmd.len() + 24);
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            let sep_len = if b == b';' || b == b'\n' {
+                1
+            } else if i + 1 < bytes.len()
+                && ((b == b'&' && bytes[i + 1] == b'&') || (b == b'|' && bytes[i + 1] == b'|'))
+            {
+                2
+            } else {
+                0
+            };
+            if sep_len > 0 {
+                out.push_str(&rewrite_go_test_segment(
+                    &cmd[seg_start..i],
+                    default_timeout_sec,
+                ));
+                out.push_str(&cmd[i..i + sep_len]);
+                i += sep_len;
+                seg_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&rewrite_go_test_segment(
+        &cmd[seg_start..],
+        default_timeout_sec,
+    ));
+    out
+}
+
+fn rewrite_go_test_segment(seg: &str, default_timeout_sec: u64) -> String {
+    // Tokenize with byte offsets (unquoted tokens only for command matching).
+    let bytes = seg.as_bytes();
+    let mut tokens: Vec<(usize, usize, &str)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_s = false;
+        let mut in_d = false;
+        let mut esc = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if esc {
+                esc = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' && !in_s {
+                esc = true;
+                i += 1;
+                continue;
+            }
+            if b == b'\'' && !in_d {
+                in_s = !in_s;
+                i += 1;
+                continue;
+            }
+            if b == b'"' && !in_s {
+                in_d = !in_d;
+                i += 1;
+                continue;
+            }
+            if !in_s && !in_d && b.is_ascii_whitespace() {
+                break;
+            }
+            i += 1;
+        }
+        tokens.push((start, i, &seg[start..i]));
+    }
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].2;
+        if tok == "env" || tok == "nohup" || tok == "time" {
+            idx += 1;
+            continue;
+        }
+        // Skip leading VAR=VALUE assignments
+        if let Some(eq) = tok.find('=') {
+            let key = &tok[..eq];
+            if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                idx += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if idx + 1 >= tokens.len() {
+        return seg.to_string();
+    }
+    let bin = tokens[idx].2;
+    let sub = tokens[idx + 1].2;
+    let is_go_bin = bin == "go" || bin.ends_with("/go");
+    if !is_go_bin || sub != "test" {
+        return seg.to_string();
+    }
+    let has_timeout = tokens[idx + 2..].iter().any(|(_, _, t)| {
+        *t == "-timeout"
+            || *t == "--timeout"
+            || t.starts_with("-timeout=")
+            || t.starts_with("--timeout=")
+            || *t == "-test.timeout"
+            || t.starts_with("-test.timeout=")
+    });
+    if has_timeout {
+        return seg.to_string();
+    }
+    let insert_at = tokens[idx + 1].1;
+    let mut res = String::with_capacity(seg.len() + 18);
+    res.push_str(&seg[..insert_at]);
+    res.push_str(&format!(" -timeout {default_timeout_sec}s"));
+    res.push_str(&seg[insert_at..]);
+    res
+}
+
 #[cfg(test)]
 mod security_tests {
     use super::*;
@@ -1609,6 +1776,33 @@ mod security_tests {
             res.as_deref()
                 .is_some_and(|m| m.contains("BLOCKED by SPAVN Egress Policy")),
             "unparseable URL must fail closed, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn go_test_timeout_injected_safely_without_touching_quotes_or_explicit_flags() {
+        assert_eq!(
+            inject_go_test_default_timeout("go test -v -race ./...", 90),
+            "go test -timeout 90s -v -race ./..."
+        );
+        assert_eq!(
+            inject_go_test_default_timeout(
+                "cd repo && CGO_ENABLED=1 go test -v ./... && go build .",
+                120
+            ),
+            "cd repo && CGO_ENABLED=1 go test -timeout 120s -v ./... && go build ."
+        );
+        assert_eq!(
+            inject_go_test_default_timeout("go test -timeout 5m ./...", 90),
+            "go test -timeout 5m ./..."
+        );
+        assert_eq!(
+            inject_go_test_default_timeout("go test --timeout=30s ./...", 90),
+            "go test --timeout=30s ./..."
+        );
+        assert_eq!(
+            inject_go_test_default_timeout(r#"git commit -m "fix go test ./..." && echo ok"#, 90),
+            r#"git commit -m "fix go test ./..." && echo ok"#
         );
     }
 }

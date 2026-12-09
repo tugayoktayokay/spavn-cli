@@ -91,7 +91,7 @@ pub fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "write",
-                "description": "Create or overwrite a file (`<host>:/path` for a remote host).",
+                "description": "Create or overwrite a file (`<host>:/path` for a remote host). Keep new source files modular (prefer splitting modules over ~500 lines into focused files rather than emitting a 1500+ line monolith in one call).",
                 "parameters": {
                     "type": "object",
                     "properties": {
