@@ -225,7 +225,7 @@ pub(crate) fn run_agent_turn(
     let mut turn_had_mutations = false;
     let mut highest_verification_level = VerificationLevel::None;
     let mut failed_tests = FailedTestRuns::default();
-    let mut verification_nudged = false;
+    let mut verification_nudges = 0usize;
     let mut modified_files_in_turn: Vec<String> = Vec::new();
     let mut unverified_edits_per_file: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -1101,6 +1101,7 @@ pub(crate) fn run_agent_turn(
                 if tool_name == "ast_grep" && tool_output.starts_with("Successfully ") {
                     turn_had_mutations = true;
                     highest_verification_level = VerificationLevel::None;
+                    failed_tests.note_mutation();
                     for snap in ctx.undo_stack.iter().rev() {
                         if snap.description != "ast_grep" {
                             break;
@@ -1120,6 +1121,7 @@ pub(crate) fn run_agent_turn(
                         focus_gate_nudged = false;
                         turn_had_mutations = true;
                         highest_verification_level = VerificationLevel::None;
+                        failed_tests.note_mutation();
                         if let Ok(v) =
                             serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
                         {
@@ -1552,63 +1554,65 @@ pub(crate) fn run_agent_turn(
         // test was not re-run green), nudge once to run behavioral verification. On the follow-up
         // (or if the user asked not to run commands), accept the answer and append the factual
         // verification footer.
-        if turn_had_mutations
-            && (highest_verification_level < VerificationLevel::Test || failed_tests.is_open())
-        {
-            if !verification_nudged {
-                verification_nudged = true;
-                let level_desc = match highest_verification_level {
-                    VerificationLevel::None => tr_en(
-                        "hiçbir doğrulama yapılmadı (davranış test edilmedi)",
-                        "no verification check was run (behavior untested)",
-                    )
-                    .to_string(),
-                    VerificationLevel::Compile if failed_tests.is_open() => format!(
-                        "{} `{}`",
-                        tr_en(
-                            "bir test başarısız oldu ve aynı ya da daha geniş kapsamlı komutla tekrar yeşil çalıştırılmadı:",
-                            "a test failed and was never re-run green with the same or a broader command:",
-                        ),
-                        failed_tests.describe()
-                    ),
-                    VerificationLevel::Compile => tr_en(
-                        "yalnızca derleme/sözdizimi kontrolü yapıldı (davranış test edilmedi)",
-                        "compile/syntax check only (behavior untested)",
-                    )
-                    .to_string(),
-                    _ => String::new(),
-                };
-                if !quiet {
-                    println!(
-                        "\n{}⚡ [SPAVN {}: {:?}]{}",
-                        YELLOW,
-                        tr_en("Otonom Doğrulama Kapısı", "VERIFICATION GATE"),
-                        highest_verification_level,
-                        RESET
-                    );
-                }
-                let nudge = ChatMessage::user(format!(
-                    "[SPAVN VERIFICATION GATE]: File(s) were modified, and observed verification level is: {}. Run a real test or smoke check (`bash`) for the changed behavior. If the user explicitly asked not to run commands, do not run anything and clearly state what remains untested.",
-                    level_desc
-                ));
-                append_message(session_file, &nudge);
-                messages.push(nudge);
-                continue;
+        if turn_had_mutations {
+            // A smoke/runtime pass is not proof the suite is green; when the project has one
+            // and no test command ran after the last edit, the gate asks for it by name.
+            let suite_cmd = if !failed_tests.green_run_seen() && !failed_tests.is_open() {
+                suggested_test_suite_command(
+                    ctx.effective_workspace_cwd().as_path(),
+                    &modified_files_in_turn,
+                )
             } else {
-                let footer = verification_footer(highest_verification_level, &failed_tests);
-                if let Some(c) = &mut assistant_msg.content {
-                    if !c.contains("⚠ ") {
-                        c.push_str(&footer);
+                None
+            };
+            if verification_gate_needed(
+                highest_verification_level,
+                failed_tests.is_open(),
+                suite_cmd.is_some(),
+            ) {
+                let strong = failed_tests.is_open() || suite_cmd.is_some();
+                if verification_nudge_allowed(verification_nudges, strong) {
+                    let edited_tests = modified_files_in_turn.iter().any(|f| is_test_like_path(f));
+                    let msg = verification_nudge_message(
+                        highest_verification_level,
+                        &failed_tests,
+                        suite_cmd.as_deref(),
+                        edited_tests,
+                        verification_nudges,
+                    );
+                    verification_nudges += 1;
+                    if !quiet {
+                        println!(
+                            "\n{}⚡ [SPAVN {}: {:?}]{}",
+                            YELLOW,
+                            tr_en("Otonom Doğrulama Kapısı", "VERIFICATION GATE"),
+                            highest_verification_level,
+                            RESET
+                        );
                     }
-                }
-                if let Some(last_m) = messages.last_mut() {
-                    if last_m.role == "assistant" {
-                        last_m.content = assistant_msg.content.clone();
+                    let nudge = ChatMessage::user(msg);
+                    append_message(session_file, &nudge);
+                    messages.push(nudge);
+                    continue;
+                } else {
+                    let mut footer = verification_footer(highest_verification_level, &failed_tests);
+                    if let Some(cmd) = &suite_cmd {
+                        footer.push_str(&suite_unrun_footer(cmd));
                     }
-                }
-                rewrite_session(session_file, messages);
-                if !quiet {
-                    println!("\n{}{}{}", YELLOW, footer.trim(), RESET);
+                    if let Some(c) = &mut assistant_msg.content {
+                        if !c.contains("⚠ ") {
+                            c.push_str(&footer);
+                        }
+                    }
+                    if let Some(last_m) = messages.last_mut() {
+                        if last_m.role == "assistant" {
+                            last_m.content = assistant_msg.content.clone();
+                        }
+                    }
+                    rewrite_session(session_file, messages);
+                    if !quiet {
+                        println!("\n{}{}{}", YELLOW, footer.trim(), RESET);
+                    }
                 }
             }
         }

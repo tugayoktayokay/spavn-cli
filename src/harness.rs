@@ -1402,6 +1402,9 @@ fn test_run_clears_failed(run: &[String], failed: &[String]) -> bool {
 #[derive(Debug, Default)]
 pub struct FailedTestRuns {
     open: Vec<Vec<String>>,
+    /// A test command finished green after the most recent edit. Smoke/runtime checks never
+    /// set this: they prove one path works, not that the rest of the suite still passes.
+    green_since_edit: bool,
 }
 
 impl FailedTestRuns {
@@ -1461,6 +1464,9 @@ impl FailedTestRuns {
             self.open
                 .retain(|failed| !test_run_clears_failed(run, failed));
         }
+        if !runs.is_empty() {
+            self.green_since_edit = true;
+        }
         let level = classify_shell_tool_call(raw_args, modified_files);
         if self.is_open() {
             level.min(VerificationLevel::Compile)
@@ -1471,6 +1477,16 @@ impl FailedTestRuns {
 
     pub fn is_open(&self) -> bool {
         !self.open.is_empty()
+    }
+
+    /// An edit invalidates every earlier green run as proof for the new code.
+    pub fn note_mutation(&mut self) {
+        self.green_since_edit = false;
+    }
+
+    /// True when a test command passed after the last edit of this turn.
+    pub fn green_run_seen(&self) -> bool {
+        self.green_since_edit
     }
 
     /// The still-failing commands, joined for a gate message (`cargo test; pytest`).
@@ -1494,6 +1510,221 @@ pub fn verification_footer(level: VerificationLevel, failed: &FailedTestRuns) ->
     }
     let (badge_tr, badge_en) = level.display_badge_tr_en();
     format!("\n\n⚠ Doğrulama: {badge_tr} / Verification: {badge_en}")
+}
+
+/// Verification nudges allowed per turn when the evidence is actionable (a red test or a
+/// suite that never ran). Without that evidence one nudge is enough.
+pub const MAX_STRONG_VERIFICATION_NUDGES: usize = 2;
+
+/// Whether the structural verification gate must stop the turn from finishing.
+///
+/// `suite_unrun` means the project has a detectable test suite that no test command exercised
+/// after the last edit. A `Runtime` (smoke / curl / script) level does NOT satisfy it: smoke
+/// runs prove the changed path, not that neighbouring tests still pass.
+pub fn verification_gate_needed(
+    highest: VerificationLevel,
+    failed_open: bool,
+    suite_unrun: bool,
+) -> bool {
+    highest < VerificationLevel::Test || failed_open || suite_unrun
+}
+
+/// Number of gate nudges allowed for the current evidence.
+pub fn verification_nudge_allowed(nudges_sent: usize, strong_evidence: bool) -> bool {
+    let cap = if strong_evidence {
+        MAX_STRONG_VERIFICATION_NUDGES
+    } else {
+        1
+    };
+    nudges_sent < cap
+}
+
+/// Heuristic: does this path look like a test or fixture file?
+pub fn is_test_like_path(path: &str) -> bool {
+    let p = format!("/{}", path.replace('\\', "/").to_ascii_lowercase());
+    let name = p.rsplit('/').next().unwrap_or("");
+    p.contains("/tests/")
+        || p.contains("/__tests__/")
+        || p.contains("/testdata/")
+        || name.contains("_test.")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || name.starts_with("test_")
+        || name.starts_with("conftest")
+}
+
+/// Bounded walk: does `dir` contain a file accepted by `pred` within `depth` levels?
+fn tree_has_file(
+    dir: &std::path::Path,
+    depth: usize,
+    budget: &mut usize,
+    pred: &dyn Fn(&str) -> bool,
+) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            if depth > 0
+                && !name.starts_with('.')
+                && !matches!(
+                    name.as_str(),
+                    "node_modules" | "target" | "vendor" | "dist" | "build"
+                )
+                && tree_has_file(&entry.path(), depth - 1, budget, pred)
+            {
+                return true;
+            }
+        } else if pred(&name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The test command a model should run for the project the edited files belong to, or `None`
+/// when no runnable suite is detected (then the gate never demands one).
+///
+/// Local files only; remote (`host:path`) edits are never second-guessed.
+pub fn suggested_test_suite_command(
+    root: &std::path::Path,
+    modified_files: &[String],
+) -> Option<String> {
+    use crate::tools::find_manifest_dir_for_gate as find;
+    let in_dir = |dir: &std::path::Path, cmd: &str| -> String {
+        if dir == root {
+            cmd.to_string()
+        } else {
+            format!("cd {} && {}", dir.display(), cmd)
+        }
+    };
+    // Remote (`host:path`) edits belong to another machine; the local project says nothing
+    // about them, and `find_manifest_dir_for_gate` would otherwise fall back to the cwd.
+    let local_files: Vec<String> = modified_files
+        .iter()
+        .filter(|f| crate::tools::split_remote_prefix(f).is_none())
+        .cloned()
+        .collect();
+    if local_files.is_empty() {
+        return None;
+    }
+    let modified_files = &local_files[..];
+    // The nearest manifest wins: a stray `Cargo.toml` three levels up must not hijack a Go or
+    // npm project nested below it.
+    let touches_py = modified_files
+        .iter()
+        .any(|f| f.to_ascii_lowercase().ends_with(".py"));
+    let mut candidates: Vec<(&str, std::path::PathBuf)> = Vec::new();
+    for name in ["go.mod", "Cargo.toml", "package.json"] {
+        if let Some(d) = find(root, modified_files, name) {
+            candidates.push((name, d));
+        }
+    }
+    if touches_py {
+        for name in ["pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"] {
+            if let Some(d) = find(root, modified_files, name) {
+                candidates.push((name, d));
+            }
+        }
+    }
+    candidates.sort_by_key(|(_, d)| std::cmp::Reverse(d.components().count()));
+    let (name, dir) = candidates.into_iter().next()?;
+    match name {
+        "go.mod" => {
+            let mut budget = 4000usize;
+            tree_has_file(&dir, 4, &mut budget, &|n| n.ends_with("_test.go"))
+                .then(|| in_dir(&dir, "go test ./..."))
+        }
+        "Cargo.toml" => Some(in_dir(&dir, "cargo test")),
+        "package.json" => {
+            let pkg = std::fs::read_to_string(dir.join("package.json")).ok()?;
+            let v: serde_json::Value = serde_json::from_str(&pkg).ok()?;
+            let script = v.get("scripts")?.get("test")?.as_str()?;
+            (!script.contains("no test specified")).then(|| in_dir(&dir, "npm test"))
+        }
+        _ => {
+            let mut budget = 4000usize;
+            tree_has_file(&dir, 3, &mut budget, &|n| {
+                (n.starts_with("test_") && n.ends_with(".py")) || n.ends_with("_test.py")
+            })
+            .then(|| in_dir(&dir, "python3 -m pytest"))
+        }
+    }
+}
+
+/// Text of the gate nudge sent to the model. `round` is the 0-based nudge number.
+///
+/// Local models tend to answer a gate with the cheapest evidence that turns it green (a smoke
+/// call), or to relax a failing assertion. The message names the exact command to run and
+/// forbids weakening tests.
+pub fn verification_nudge_message(
+    level: VerificationLevel,
+    failed: &FailedTestRuns,
+    suite_cmd: Option<&str>,
+    edited_tests: bool,
+    round: usize,
+) -> String {
+    use crate::config::tr_en;
+    const TAIL: &str = "If the user explicitly asked not to run commands, do not run anything and clearly state what remains untested.";
+    if failed.is_open() {
+        let mut m = format!(
+            "[SPAVN VERIFICATION GATE]: File(s) were modified, and observed verification level is: {} `{}`. Fix the cause in the code under test, then re-run that command (or a broader one) until it is green. Do NOT weaken, skip or delete tests to make them pass. If a failure predates your change, prove it (for example `git stash`, re-run, `git stash pop`) and say so explicitly.",
+            tr_en(
+                "bir test başarısız oldu ve aynı ya da daha geniş kapsamlı komutla tekrar yeşil çalıştırılmadı:",
+                "a test failed and was never re-run green with the same or a broader command:",
+            ),
+            failed.describe()
+        );
+        if edited_tests {
+            m.push_str(" You edited test files this turn: confirm none of those edits relaxed an assertion.");
+        }
+        if round > 0 {
+            m.push_str(" This is a repeat reminder; the final answer will carry a visible warning while any test stays red.");
+        }
+        m.push(' ');
+        m.push_str(TAIL);
+        return m;
+    }
+    if let Some(cmd) = suite_cmd {
+        return format!(
+            "[SPAVN VERIFICATION GATE]: File(s) were modified, and observed verification level is: {}. A smoke or runtime check does not replace the project's test suite: it proves one path while neighbouring tests can still break. Run `{}` now and report the exact result. Fix any failure in the code under test; do not weaken tests. {}",
+            tr_en(
+                "yalnızca smoke/çalışma doğrulaması yapıldı, projenin test paketi hiç koşulmadı",
+                "smoke/runtime check only, the project's test suite was never run after your edits",
+            ),
+            cmd,
+            TAIL
+        );
+    }
+    let level_desc = match level {
+        VerificationLevel::None => tr_en(
+            "hiçbir doğrulama yapılmadı (davranış test edilmedi)",
+            "no verification check was run (behavior untested)",
+        ),
+        VerificationLevel::Compile => tr_en(
+            "yalnızca derleme/sözdizimi kontrolü yapıldı (davranış test edilmedi)",
+            "compile/syntax check only (behavior untested)",
+        ),
+        _ => "",
+    };
+    format!(
+        "[SPAVN VERIFICATION GATE]: File(s) were modified, and observed verification level is: {}. Run a real test or smoke check (`bash`) for the changed behavior. {}",
+        level_desc, TAIL
+    )
+}
+
+/// Extra footer line when the answer is accepted although the suite never ran.
+pub fn suite_unrun_footer(cmd: &str) -> String {
+    format!(
+        "\n⚠ Test paketi koşulmadı / Test suite never ran after the edits: `{}`",
+        cmd
+    )
 }
 
 /// Extracts a normalized signature for a failing tool execution to identify repeating errors.
@@ -2600,5 +2831,190 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         assert!(!should_escalate_for_stuck_or_failures(true, 0, 1));
         assert!(should_escalate_for_stuck_or_failures(true, 0, 2));
         assert!(!should_escalate_for_stuck_or_failures(false, 5, 5));
+    }
+
+    #[test]
+    fn smoke_run_does_not_satisfy_the_gate_when_a_suite_exists() {
+        use VerificationLevel::*;
+        assert!(verification_gate_needed(Runtime, false, true));
+        assert!(!verification_gate_needed(Runtime, false, false));
+        assert!(!verification_gate_needed(Test, false, false));
+        assert!(verification_gate_needed(Test, true, false));
+        assert!(verification_gate_needed(Compile, false, false));
+        assert!(verification_gate_needed(None, false, false));
+    }
+
+    #[test]
+    fn strong_evidence_gets_two_nudges_weak_gets_one() {
+        assert!(verification_nudge_allowed(0, false));
+        assert!(!verification_nudge_allowed(1, false));
+        assert!(verification_nudge_allowed(1, true));
+        assert!(!verification_nudge_allowed(2, true));
+    }
+
+    #[test]
+    fn green_test_run_is_tracked_until_the_next_edit_and_smoke_never_counts() {
+        let mods: [String; 0] = [];
+        let call = |cmd: &str| serde_json::json!({ "command": cmd }).to_string();
+        let mut runs = FailedTestRuns::default();
+        assert!(!runs.green_run_seen());
+        runs.observe(&call("curl -s localhost:8990/api/search"), true, &mods);
+        assert!(!runs.green_run_seen(), "smoke is not a test run");
+        runs.observe(&call("go test ./..."), true, &mods);
+        assert!(runs.green_run_seen());
+        runs.note_mutation();
+        assert!(!runs.green_run_seen());
+        runs.observe(&call("go test ./..."), false, &mods);
+        assert!(!runs.green_run_seen(), "a red run is not green");
+        assert!(runs.is_open());
+    }
+
+    #[test]
+    fn test_like_paths_are_recognised() {
+        for p in [
+            "pkg/discovery/edge_test.go",
+            "src/a.test.ts",
+            "src/a.spec.js",
+            "tests/x.rs",
+            "app/test_models.py",
+            "pkg/testdata/a.json",
+        ] {
+            assert!(is_test_like_path(p), "{p}");
+        }
+        for p in ["pkg/discovery/discovery.go", "src/main.rs", "latest.py"] {
+            assert!(!is_test_like_path(p), "{p}");
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("spavn-vgate-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn suite_detection_go_cargo_npm_python() {
+        // Go module with a test file -> suggested; without -> none.
+        let go = scratch("go");
+        std::fs::write(go.join("go.mod"), "module x\n").unwrap();
+        std::fs::create_dir_all(go.join("pkg/a")).unwrap();
+        std::fs::write(go.join("pkg/a/a.go"), "package a\n").unwrap();
+        let edited = vec![go.join("pkg/a/a.go").to_string_lossy().to_string()];
+        assert_eq!(suggested_test_suite_command(&go, &edited), None);
+        std::fs::write(go.join("pkg/a/a_test.go"), "package a\n").unwrap();
+        assert_eq!(
+            suggested_test_suite_command(&go, &edited).as_deref(),
+            Some("go test ./...")
+        );
+
+        // Module below the workspace root names its directory.
+        let sub = go.join("pkg/a");
+        let outer = go.parent().unwrap().to_path_buf();
+        let cmd = suggested_test_suite_command(&outer, &edited).unwrap();
+        assert!(
+            cmd.starts_with("cd ") && cmd.ends_with("&& go test ./..."),
+            "{cmd}"
+        );
+        let _ = sub;
+
+        // Cargo.
+        let rs = scratch("rs");
+        std::fs::write(rs.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::create_dir_all(rs.join("src")).unwrap();
+        std::fs::write(rs.join("src/lib.rs"), "").unwrap();
+        let edited = vec![rs.join("src/lib.rs").to_string_lossy().to_string()];
+        assert_eq!(
+            suggested_test_suite_command(&rs, &edited).as_deref(),
+            Some("cargo test")
+        );
+
+        // npm: real script yes, placeholder no.
+        let js = scratch("js");
+        std::fs::write(
+            js.join("package.json"),
+            r#"{"scripts":{"test":"vitest run"}}"#,
+        )
+        .unwrap();
+        std::fs::write(js.join("a.ts"), "").unwrap();
+        let edited = vec![js.join("a.ts").to_string_lossy().to_string()];
+        assert_eq!(
+            suggested_test_suite_command(&js, &edited).as_deref(),
+            Some("npm test")
+        );
+        std::fs::write(
+            js.join("package.json"),
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(suggested_test_suite_command(&js, &edited), None);
+
+        // Python needs a manifest and a test file.
+        let py = scratch("py");
+        std::fs::write(py.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+        std::fs::write(py.join("m.py"), "").unwrap();
+        let edited = vec![py.join("m.py").to_string_lossy().to_string()];
+        assert_eq!(suggested_test_suite_command(&py, &edited), None);
+        std::fs::write(py.join("test_m.py"), "").unwrap();
+        assert_eq!(
+            suggested_test_suite_command(&py, &edited).as_deref(),
+            Some("python3 -m pytest")
+        );
+
+        // Remote edits are never second-guessed.
+        let remote = vec!["m2:~/apps/x/a.go".to_string()];
+        assert_eq!(suggested_test_suite_command(&go, &remote), None);
+
+        for d in [go, rs, js, py] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn nudge_names_the_command_and_forbids_weakening_tests() {
+        let mods: [String; 0] = [];
+        let call = |cmd: &str| serde_json::json!({ "command": cmd }).to_string();
+        let green = FailedTestRuns::default();
+
+        let m = verification_nudge_message(
+            VerificationLevel::Runtime,
+            &green,
+            Some("go test ./..."),
+            false,
+            0,
+        );
+        assert!(
+            m.contains("`go test ./...`") && m.contains("does not replace"),
+            "{m}"
+        );
+        assert!(m.contains("do not weaken tests"));
+
+        let mut red = FailedTestRuns::default();
+        red.observe(&call("go test ./pkg/discovery"), false, &mods);
+        let m0 = verification_nudge_message(VerificationLevel::Compile, &red, None, true, 0);
+        assert!(m0.contains("go test ./pkg/discovery") && m0.contains("Do NOT weaken"));
+        assert!(m0.contains("relaxed an assertion"));
+        assert!(!m0.contains("repeat reminder"));
+        let m1 = verification_nudge_message(VerificationLevel::Compile, &red, None, false, 1);
+        assert!(m1.contains("repeat reminder") && !m1.contains("relaxed an assertion"));
+
+        let plain = verification_nudge_message(VerificationLevel::None, &green, None, false, 0);
+        assert!(plain.contains("Run a real test or smoke check"));
+    }
+
+    #[test]
+    fn nearest_manifest_wins_over_a_parent_manifest() {
+        let outer = scratch("nest");
+        std::fs::write(outer.join("Cargo.toml"), "[package]\nname=\"o\"\n").unwrap();
+        let inner = outer.join("svc");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("go.mod"), "module x\n").unwrap();
+        std::fs::write(inner.join("a.go"), "package a\n").unwrap();
+        std::fs::write(inner.join("a_test.go"), "package a\n").unwrap();
+        let edited = vec![inner.join("a.go").to_string_lossy().to_string()];
+        let cmd = suggested_test_suite_command(&outer, &edited).unwrap();
+        assert!(cmd.ends_with("&& go test ./..."), "{cmd}");
+        assert!(cmd.contains("svc"), "{cmd}");
+        let _ = std::fs::remove_dir_all(outer);
     }
 }
