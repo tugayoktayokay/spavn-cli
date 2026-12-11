@@ -9,7 +9,7 @@ use spavn::hud::{
     PromptEvent,
 };
 use spavn::memory::{cached_system_prompt, current_workdir};
-use spavn::router::{resolve_endpoint, ChatMessage};
+use spavn::router::{is_known_model_key, prune_stale_provider_cache, resolve_endpoint, ChatMessage};
 use spavn::session::{
     append_message, fork_session, latest_session_path, load_session, load_session_model,
     new_session_path, repair_interrupted_session, rewrite_session, save_session_model,
@@ -51,12 +51,21 @@ fn main() {
     }));
     install_sigint_handler();
     let cfg = load_user_config();
+    // Drop auto-discovered model buckets of providers that no longer exist in `config.json`
+    // so a decommissioned proxy cannot keep offering dead models.
+    let _ = prune_stale_provider_cache(&cfg);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let env_model = std::env::var("SPAVN_MODEL").ok();
     let mut model_explicit = env_model.is_some();
     // Priority: SPAVN_MODEL > model last selected in any terminal > pinned `/default`.
+    // `last_model` is validated against the live catalog first: a model whose provider was
+    // removed from `config.json` must not be forwarded to another endpoint verbatim, which
+    // surfaced as a raw `Upstream HTTP 404` on every bare launch.
     let mut model_key = env_model
-        .or_else(spavn::config::load_last_model)
+        .or_else(|| {
+            let last = spavn::config::load_last_model()?;
+            is_known_model_key(&cfg, &last).then_some(last)
+        })
         .unwrap_or_else(|| cfg.default_model.clone());
     let mut access_mode = AccessMode::Auto;
     let mut default_host = "local".to_string();

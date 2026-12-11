@@ -607,6 +607,41 @@ pub fn fetch_remote_model_entries(
     Vec::new()
 }
 
+/// Lower-cased ids of every provider currently declared in `config.json`.
+fn live_provider_ids(cfg: &crate::config::SpavnUserConfig) -> std::collections::HashSet<String> {
+    cfg.providers
+        .iter()
+        .map(|p| p.id.to_ascii_lowercase())
+        .collect()
+}
+
+/// Drops cached `/v1/models` buckets whose provider id no longer exists in `config.json`
+/// and returns how many buckets were removed.
+///
+/// Without this a decommissioned provider (e.g. a removed local proxy) keeps its models in
+/// `~/.spavn/provider_models_cache.json` forever, so pickers still offer them and selecting
+/// one resolves to an unrelated provider, surfacing as a raw `Upstream HTTP 404`.
+pub(crate) fn prune_stale_provider_buckets(
+    cache: &mut HashMap<String, Vec<ModelConfigEntry>>,
+    live_ids: &std::collections::HashSet<String>,
+) -> usize {
+    let before = cache.len();
+    cache.retain(|id, _| live_ids.contains(&id.to_ascii_lowercase()));
+    before - cache.len()
+}
+
+/// Prunes `provider_models_cache.json` buckets whose provider was deleted from
+/// `config.json` and returns how many were removed. Writes only when something changed,
+/// so it is cheap enough to run on every startup.
+pub fn prune_stale_provider_cache(cfg: &crate::config::SpavnUserConfig) -> usize {
+    let mut cache = crate::config::load_auto_discovered_provider_entries();
+    let removed = prune_stale_provider_buckets(&mut cache, &live_provider_ids(cfg));
+    if removed > 0 {
+        crate::config::save_auto_discovered_provider_entries(&cache);
+    }
+    removed
+}
+
 fn provider_probe_times() -> &'static Mutex<HashMap<String, std::time::Instant>> {
     static MAP: std::sync::OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
         std::sync::OnceLock::new();
@@ -650,6 +685,10 @@ fn refresh_auto_discover_providers_inner(force: bool, loopback_only: bool) -> us
     let mut updated_models = 0usize;
     let mut changed = false;
     let mut probed_any = false;
+    let live_ids = live_provider_ids(&cfg);
+    if prune_stale_provider_buckets(&mut merged, &live_ids) > 0 {
+        changed = true;
+    }
     for group in &targets {
         let is_loopback = is_loopback_base_url(&group.base_url);
         let gid = group.id.to_ascii_lowercase();
@@ -716,9 +755,13 @@ pub fn spawn_background_provider_discovery() {
         .ok()
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age < std::time::Duration::from_secs(3600));
+    let live_ids = live_provider_ids(&cfg);
     if fresh {
         let existing = crate::config::load_auto_discovered_provider_entries();
-        if targets.iter().all(|id| existing.contains_key(id)) {
+        let has_stale = existing
+            .keys()
+            .any(|id| !live_ids.contains(&id.to_ascii_lowercase()));
+        if !has_stale && targets.iter().all(|id| existing.contains_key(id)) {
             return;
         }
     }
@@ -1517,6 +1560,45 @@ pub fn resolve_endpoint(key: &str) -> ModelEndpoint {
     }
 }
 
+/// Zero-network check: does `key` name a model/endpoint that is configured right now
+/// (static `config.json`, auto-discovery cache, or built-in BYOK catalog)?
+///
+/// Used to reject a stale `~/.spavn/last_model`: a key whose provider disappeared would
+/// otherwise be forwarded verbatim to whichever provider happens to be first in the list.
+pub fn is_known_model_key(cfg: &crate::config::SpavnUserConfig, key: &str) -> bool {
+    let clean = key.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower == "local" || lower.starts_with("local:") {
+        return cfg.local_base_url.is_some();
+    }
+    let groups = crate::config::effective_providers(cfg);
+    let catalog = byok_catalog(cfg);
+    let models_named = |g: &crate::config::ProviderGroupConfig, name: &str| {
+        g.models
+            .iter()
+            .any(|m| m.key.eq_ignore_ascii_case(name) || m.model_id.eq_ignore_ascii_case(name))
+    };
+    if let Some((prefix, model)) = clean.split_once(':') {
+        let mut wanted = prefix.to_ascii_lowercase();
+        if wanted == "zen" || wanted == "opencode" {
+            wanted = "opencode-zen".to_string();
+        }
+        let hit = groups.iter().chain(catalog.iter()).any(|g| {
+            g.id.eq_ignore_ascii_case(&wanted) && (g.models.is_empty() || models_named(g, model))
+        });
+        if hit {
+            return true;
+        }
+    }
+    groups
+        .iter()
+        .chain(catalog.iter())
+        .any(|g| models_named(g, clean))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TokenUsage {
     pub prompt_tokens: u64,
@@ -1598,6 +1680,33 @@ mod tests {
         let show_params = "temperature 0.2\nnum_ctx 8192\nstop <|endoftext|>\n";
         assert_eq!(parse_ollama_num_ctx(show_params), Some(8_192));
         assert_eq!(parse_ollama_num_ctx("temperature 0.2\n"), None);
+    }
+
+    #[test]
+    fn prune_stale_provider_buckets_drops_removed_providers() {
+        let entry = |key: &str| ModelConfigEntry {
+            key: key.to_string(),
+            model_id: key.to_string(),
+            label: key.to_string(),
+            badge: String::new(),
+            desc: String::new(),
+            context_window: None,
+        };
+        let mut cache = HashMap::from([
+            (
+                "opencode-zen".to_string(),
+                vec![entry("deepseek-v4.1-flash")],
+            ),
+            (
+                "gemini-cloud".to_string(),
+                vec![entry("gemini-4-neon-medium")],
+            ),
+        ]);
+        let live = std::collections::HashSet::from(["opencode-zen".to_string()]);
+        assert_eq!(prune_stale_provider_buckets(&mut cache, &live), 1);
+        assert!(cache.contains_key("opencode-zen"));
+        assert!(!cache.contains_key("gemini-cloud"));
+        assert_eq!(prune_stale_provider_buckets(&mut cache, &live), 0);
     }
 
     #[test]
