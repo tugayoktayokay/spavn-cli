@@ -736,6 +736,79 @@ pub(crate) fn rg_binary() -> &'static str {
     "rg"
 }
 
+/// Result-line and per-line column ceilings for `search`, applied to remote and local output
+/// alike. A remote `rg` used to return the raw stream: `--max-count` is per *file*, so a single
+/// call over a documentation tree could return megabytes (one markdown table row measured
+/// 2.7 MB) and shove an entire session past its context window.
+pub(crate) const SEARCH_MAX_LINES: usize = 80;
+pub(crate) const SEARCH_MAX_COLUMNS: usize = 220;
+
+/// Caps `search` output to [`SEARCH_MAX_LINES`] lines of at most [`SEARCH_MAX_COLUMNS`] chars.
+pub(crate) fn clamp_search_lines(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines().take(SEARCH_MAX_LINES) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if line.chars().count() > SEARCH_MAX_COLUMNS {
+            out.extend(line.chars().take(SEARCH_MAX_COLUMNS));
+            out.push('…');
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Runs `search` on a remote host with the same guards the local `rg` branch uses:
+/// depth/file-size/column caps inside `rg`, a line ceiling on the fallback `grep`, and a final
+/// [`clamp_search_lines`] pass so neither branch can flood the model context.
+#[allow(clippy::too_many_arguments)]
+fn remote_search_output(
+    ssh_host: &str,
+    pattern: &str,
+    remote_path: &str,
+    rg_flags: &str,
+    context_lines: usize,
+    file_glob: &str,
+    case_sensitive: bool,
+) -> String {
+    let q_pat = shell_quote_remote_path(pattern);
+    let q_path = shell_quote_remote_path(remote_path);
+    let grep_flags = grep_fallback_flags(context_lines, file_glob, remote_path);
+    let remote_cmd = format!(
+        "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
+         if command -v rg >/dev/null 2>&1; then \
+             rg -n --max-count 10 --max-depth 6 --max-filesize 512K --max-columns {}{} -- {} {}; \
+         else \
+             grep -rnE{}{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n {}; \
+         fi",
+        SEARCH_MAX_COLUMNS,
+        rg_flags,
+        q_pat,
+        q_path,
+        if case_sensitive { "" } else { "i" },
+        grep_flags,
+        q_pat,
+        q_path,
+        SEARCH_MAX_LINES
+    );
+    let out = Command::new("ssh")
+        .args(["-o", "ConnectTimeout=6", ssh_host, &remote_cmd])
+        .output();
+    match out {
+        Ok(o) => {
+            let s = clamp_search_lines(&String::from_utf8_lossy(&o.stdout));
+            if s.trim().is_empty() {
+                "(no matches)".to_string()
+            } else {
+                s
+            }
+        }
+        Err(e) => format!("Remote search error: {}", e),
+    }
+}
+
 pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
     let pattern = get_str_alias(args, &["pattern", "query", "regex", "search"]);
     let raw_path = {
@@ -772,27 +845,15 @@ pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
     }
 
     if let Some((ssh_host, remote_path)) = split_remote_prefix(raw_path) {
-        let q_pat = shell_quote_remote_path(pattern);
-        let q_path = shell_quote_remote_path(remote_path);
-        let grep_flags = grep_fallback_flags(context_lines, file_glob, remote_path);
-        let remote_cmd = format!(
-            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; if command -v rg >/dev/null 2>&1; then rg -n --max-count 10{} -- {} {}; else grep -rnE{}{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n 80; fi",
-            rg_flags, q_pat, q_path, if case_sensitive { "" } else { "i" }, grep_flags, q_pat, q_path
+        return remote_search_output(
+            &ssh_host,
+            pattern,
+            remote_path,
+            &rg_flags,
+            context_lines,
+            file_glob,
+            case_sensitive,
         );
-        let out = Command::new("ssh")
-            .args(["-o", "ConnectTimeout=6", &ssh_host, &remote_cmd])
-            .output();
-        return match out {
-            Ok(o) => {
-                let s = String::from_utf8_lossy(&o.stdout).to_string();
-                if s.trim().is_empty() {
-                    "(no matches)".to_string()
-                } else {
-                    s
-                }
-            }
-            Err(e) => format!("Remote search error: {}", e),
-        };
     }
 
     let target_host = if !explicit_host.is_empty() {
@@ -805,27 +866,15 @@ pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
             return blocked;
         }
         let ssh_host = resolve_ssh_target(target_host);
-        let q_pat = shell_quote_remote_path(pattern);
-        let q_path = shell_quote_remote_path(raw_path);
-        let grep_flags = grep_fallback_flags(context_lines, file_glob, raw_path);
-        let remote_cmd = format!(
-            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; if command -v rg >/dev/null 2>&1; then rg -n --max-count 10{} -- {} {}; else grep -rnE{}{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n 80; fi",
-            rg_flags, q_pat, q_path, if case_sensitive { "" } else { "i" }, grep_flags, q_pat, q_path
+        return remote_search_output(
+            &ssh_host,
+            pattern,
+            raw_path,
+            &rg_flags,
+            context_lines,
+            file_glob,
+            case_sensitive,
         );
-        let out = Command::new("ssh")
-            .args(["-o", "ConnectTimeout=6", &ssh_host, &remote_cmd])
-            .output();
-        return match out {
-            Ok(o) => {
-                let s = String::from_utf8_lossy(&o.stdout).to_string();
-                if s.trim().is_empty() {
-                    "(no matches)".to_string()
-                } else {
-                    s
-                }
-            }
-            Err(e) => format!("Remote search error: {}", e),
-        };
     }
 
     let raw_paths: Vec<&str> = raw_path
@@ -855,8 +904,7 @@ pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
         "512K",
         "--max-columns",
         "220",
-    ]);
-    if !case_sensitive {
+    ]);    if !case_sensitive {
         cmd.arg("-i");
     }
     if context_lines > 0 {
@@ -873,7 +921,11 @@ pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
     match run_command_with_timeout(cmd, 8) {
         Ok((_, stdout, _, timed_out)) => {
             let raw = String::from_utf8_lossy(&stdout);
-            let mut lines: Vec<String> = raw.lines().take(80).map(|s| s.to_owned()).collect();
+            let mut lines: Vec<String> = clamp_search_lines(&raw)
+                .lines()
+                .take(SEARCH_MAX_LINES)
+                .map(|s| s.to_owned())
+                .collect();
             if timed_out {
                 lines.push(
                     crate::config::tr_en(
@@ -1514,6 +1566,29 @@ mod glob_brace_tests {
 #[cfg(test)]
 mod remote_fallback_tests {
     use super::find_filter_expr;
+
+    #[test]
+    fn clamp_search_lines_caps_line_count_and_column_width() {
+        use super::{clamp_search_lines, SEARCH_MAX_COLUMNS, SEARCH_MAX_LINES};
+        // Many short lines: the line ceiling wins.
+        let many = (0..500)
+            .map(|i| format!("f{i}.md:{i}:match"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clamped = clamp_search_lines(&many);
+        assert_eq!(clamped.lines().count(), SEARCH_MAX_LINES);
+        assert!(clamped.starts_with("f0.md:0:match"));
+
+        // One pathological line (the 2.7 MB markdown table row that blew a session).
+        let wide = "x".repeat(2_700_000);
+        let one = clamp_search_lines(&wide);
+        assert_eq!(one.chars().count(), SEARCH_MAX_COLUMNS + 1);
+        assert!(one.ends_with('…'));
+
+        // Short output passes through untouched so normal searches stay lossless.
+        let short = "a.rs:1:fn main()\nb.rs:2:fn run()";
+        assert_eq!(clamp_search_lines(short), short);
+    }
 
     #[test]
     fn find_prune_and_grep_flags() {

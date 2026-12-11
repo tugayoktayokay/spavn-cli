@@ -10,7 +10,7 @@
 //! artifacts in `<spavn_dir>/artifacts/` (those are `<project>.jsonl` and are parsed).
 
 use crate::config::{set_owner_only_mode, spavn_dir};
-use crate::session::safe_utf8_prefix;
+use crate::session::{safe_utf8_prefix, safe_utf8_suffix};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -156,6 +156,36 @@ fn prune_spills_in(dir: &Path, now_ms: u128, max_age_ms: u128, budget_bytes: u64
             total -= size;
         }
     }
+}
+
+/// Hard ceiling for a single tool result that enters the model context.
+///
+/// Every tool caps its own output, but one uncapped producer is enough to wreck a session:
+/// a remote `rg` used to return megabytes in one message, and turn-start Context Shaking
+/// cannot reach output that arrives *mid-turn*. The turn loop therefore clamps every tool
+/// result through [`clamp_tool_result`] as a last line of defence.
+pub const TOOL_RESULT_MAX_BYTES: usize = 48_000;
+
+/// Head/tail split used when clamping a tool result.
+const CLAMP_HEAD_BYTES: usize = 8_000;
+const CLAMP_TAIL_BYTES: usize = 4_000;
+
+/// Clamps one tool result to [`TOOL_RESULT_MAX_BYTES`], keeping a readable head and tail and
+/// spilling the full text so the model can still read it back deliberately.
+pub fn clamp_tool_result(label: &str, text: String) -> String {
+    if text.len() <= TOOL_RESULT_MAX_BYTES {
+        return text;
+    }
+    let head_end = safe_utf8_prefix(&text, CLAMP_HEAD_BYTES).len();
+    let tail_len = safe_utf8_suffix(&text, CLAMP_TAIL_BYTES).len();
+    let tail_start = text.len() - tail_len;
+    let spilled = spill_output(label, &text);
+    format!(
+        "{}\n\n{}\n\n{}",
+        &text[..head_end],
+        truncation_marker(tail_start.saturating_sub(head_end), text.len(), spilled.as_deref()),
+        &text[tail_start..]
+    )
 }
 
 /// The truncation marker: tells the model *where* the missing bytes went and how to
@@ -321,6 +351,28 @@ mod tests {
             "two spills shared a file: {:?}",
             paths
         );
+    }
+
+    #[test]
+    fn clamp_tool_result_passes_small_output_through_untouched() {
+        let small = "hello world".to_string();
+        assert_eq!(clamp_tool_result("search", small.clone()), small);
+    }
+
+    #[test]
+    fn clamp_tool_result_bounds_a_megabyte_result_and_points_at_the_spill() {
+        // Shape of the 8.4 MB remote-grep result that blew a 1M-token session.
+        let huge = format!("{}\n{}", "a".repeat(600_000), "z".repeat(600_000));
+        let clamped = clamp_tool_result("search", huge.clone());
+        assert!(
+            clamped.len() < TOOL_RESULT_MAX_BYTES,
+            "clamped result must stay under the ceiling, got {} bytes",
+            clamped.len()
+        );
+        assert!(clamped.starts_with("aaaa"), "head must be kept");
+        assert!(clamped.ends_with("zzzz"), "tail must be kept");
+        assert!(clamped.contains("SPAVN truncated"));
+        assert!(clamped.len() < huge.len() / 10);
     }
 
     #[test]

@@ -1308,6 +1308,7 @@ pub(crate) fn run_agent_turn(
                     println!("{}", trunc_footer);
                 }
 
+                let tool_output = spavn::spill::clamp_tool_result(&tool_name, tool_output);
                 let tool_msg = ChatMessage::tool_result(tc.id, tool_name, tool_output);
                 append_message(session_file, &tool_msg);
                 messages.push(tool_msg);
