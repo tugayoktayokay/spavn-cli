@@ -913,22 +913,35 @@ fn perform_compact_inner(
             }
         }
         if idx < tail_start && m.role == "tool" {
-            if let Some(c) = &m.content {
-                if c.len() > 350 && !c.contains("[SPAVN Shaken") && !c.contains("...[Compacted") {
-                    let est_tok = c.len() / 4 + 1;
-                    let head = safe_utf8_prefix(c, 180);
-                    let spill_note = crate::spill::spill_output("shaken-tool", c)
-                        .map(|p| format!(" — recover: {}", p.display()))
-                        .unwrap_or_default();
-                    m.content = Some(format!(
-                        "{}\n...[SPAVN Shaken ~{} tokens ({} bytes){}]...",
-                        head,
-                        est_tok,
-                        c.len().saturating_sub(180),
-                        spill_note
-                    ));
-                }
+            let shaken = match m.content.as_deref() {
+                Some(c) if c.len() > 350 => (!c.contains("[SPAVN Shaken")
+                    && !c.contains("...[Compacted"))
+                .then(|| crate::spill::shake_tool_text("shaken-tool", c, 180, 0)),
+                _ => None,
+            };
+            if let Some(s) = shaken {
+                m.content = Some(s);
             }
+        }
+    }
+
+    // The tail is kept verbatim for the next request, but "verbatim" must not mean "unbounded":
+    // the shake above stops at `tail_start`, so one oversized result parked in the tail survives
+    // every other guard and is re-sent on every step. Cap it, keeping the two newest results.
+    let tail_total = messages.len();
+    for (idx, m) in messages.iter_mut().enumerate() {
+        if idx < tail_start || m.role != "tool" || idx + 2 >= tail_total {
+            continue;
+        }
+        let shaken = match m.content.as_deref() {
+            Some(c) if c.len() > crate::spill::TAIL_TOOL_MAX_BYTES => {
+                (!c.contains("[SPAVN Shaken") && !c.contains("...[Compacted"))
+                    .then(|| crate::spill::shake_tool_text("shaken-tool", c, 900, 500))
+            }
+            _ => None,
+        };
+        if let Some(s) = shaken {
+            m.content = Some(s);
         }
     }
 
@@ -1527,6 +1540,39 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("...[Compacted"));
+    }
+
+    #[test]
+    fn compaction_shakes_oversized_tail_results_but_keeps_the_newest() {
+        // Shape of the 4.5M-token session: the flood arrives mid-turn, inside the tail that
+        // compaction preserves verbatim, so nothing except this pass can shrink it.
+        let ep = dummy_local_endpoint();
+        let mut msgs = vec![
+            ChatMessage::system("system"),
+            ChatMessage::user("fix the three bugs"),
+        ];
+        for step in 0..6 {
+            msgs.push(dummy_assistant_tool_call(step));
+            msgs.push(dummy_tool_result(step, 200_000));
+        }
+        perform_manual_compact(&ep, &mut msgs, None);
+        let oversize: Vec<usize> = msgs
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.as_deref().unwrap_or("").len())
+            .filter(|&n| n > 100_000)
+            .collect();
+        assert!(
+            oversize.len() <= 2,
+            "every tail result but the newest two must be shaken, still oversized: {:?}",
+            oversize
+        );
+        let newest = msgs.iter().rev().find(|m| m.role == "tool").unwrap();
+        assert_eq!(
+            newest.content.as_deref().unwrap_or("").len(),
+            200_000,
+            "the newest tool result is what the model is reasoning over"
+        );
     }
 
     #[test]

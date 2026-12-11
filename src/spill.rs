@@ -158,34 +158,97 @@ fn prune_spills_in(dir: &Path, now_ms: u128, max_age_ms: u128, budget_bytes: u64
     }
 }
 
-/// Hard ceiling for a single tool result that enters the model context.
+/// One truncation budget: the ceiling plus how much of the head and tail survive.
+#[derive(Clone, Copy, Debug)]
+pub struct ClampBudget {
+    pub max_bytes: usize,
+    pub head_bytes: usize,
+    pub tail_bytes: usize,
+}
+
+/// Budget for any tool result entering the model context.
 ///
 /// Every tool caps its own output, but one uncapped producer is enough to wreck a session:
 /// a remote `rg` used to return megabytes in one message, and turn-start Context Shaking
 /// cannot reach output that arrives *mid-turn*. The turn loop therefore clamps every tool
 /// result through [`clamp_tool_result`] as a last line of defence.
-pub const TOOL_RESULT_MAX_BYTES: usize = 48_000;
+pub const TOOL_RESULT_BUDGET: ClampBudget = ClampBudget {
+    max_bytes: 48_000,
+    head_bytes: 8_000,
+    tail_bytes: 4_000,
+};
 
-/// Head/tail split used when clamping a tool result.
-const CLAMP_HEAD_BYTES: usize = 8_000;
-const CLAMP_TAIL_BYTES: usize = 4_000;
+/// Tighter budget for `bash`: a 12 KB ceiling keeps a noisy build log from crowding out the
+/// code being edited. The shell used to carry its own copy of this head/tail splice.
+pub const BASH_RESULT_BUDGET: ClampBudget = ClampBudget {
+    max_bytes: 12_000,
+    head_bytes: 6_000,
+    tail_bytes: 4_000,
+};
 
-/// Clamps one tool result to [`TOOL_RESULT_MAX_BYTES`], keeping a readable head and tail and
+/// Ceiling for a single tool result that enters the model context.
+pub const TOOL_RESULT_MAX_BYTES: usize = TOOL_RESULT_BUDGET.max_bytes;
+
+/// Ceiling for a tool result parked in a compaction *tail* (the span kept verbatim for the next
+/// request). Turn-start shaking stops at the tail boundary, so nothing else ever shrinks it.
+pub const TAIL_TOOL_MAX_BYTES: usize = 32_000;
+
+/// Clamps one tool result to [`TOOL_RESULT_BUDGET`], keeping a readable head and tail and
 /// spilling the full text so the model can still read it back deliberately.
 pub fn clamp_tool_result(label: &str, text: String) -> String {
-    if text.len() <= TOOL_RESULT_MAX_BYTES {
+    clamp_with_budget(label, text, TOOL_RESULT_BUDGET)
+}
+
+/// [`clamp_tool_result`] under an explicit budget (e.g. [`BASH_RESULT_BUDGET`]).
+pub fn clamp_with_budget(label: &str, text: String, budget: ClampBudget) -> String {
+    if text.len() <= budget.max_bytes {
         return text;
     }
-    let head_end = safe_utf8_prefix(&text, CLAMP_HEAD_BYTES).len();
-    let tail_len = safe_utf8_suffix(&text, CLAMP_TAIL_BYTES).len();
+    let head_end = safe_utf8_prefix(&text, budget.head_bytes).len();
+    let tail_len = safe_utf8_suffix(&text, budget.tail_bytes).len();
     let tail_start = text.len() - tail_len;
     let spilled = spill_output(label, &text);
     format!(
         "{}\n\n{}\n\n{}",
         &text[..head_end],
-        truncation_marker(tail_start.saturating_sub(head_end), text.len(), spilled.as_deref()),
+        truncation_marker(
+            tail_start.saturating_sub(head_end),
+            text.len(),
+            spilled.as_deref()
+        ),
         &text[tail_start..]
     )
+}
+
+/// Rewrites one oversized tool message: a marker line, the head slice and (when `tail_bytes` is
+/// non-zero) the tail slice.
+///
+/// Both compaction passes used to carry their own inline copy of this format with different
+/// constants. The marker text is what later passes key on to avoid re-shaking, so it stays
+/// identical across call sites.
+pub fn shake_tool_text(label: &str, content: &str, head_bytes: usize, tail_bytes: usize) -> String {
+    let est_tok = content.len() / 4 + 1;
+    let head = safe_utf8_prefix(content, head_bytes);
+    let spill_note = spill_output(label, content)
+        .map(|p| format!(" — recover: {}", p.display()))
+        .unwrap_or_default();
+    if tail_bytes == 0 {
+        format!(
+            "{}\n...[SPAVN Shaken ~{} tokens ({} bytes){}]...",
+            head,
+            est_tok,
+            content.len().saturating_sub(head.len()),
+            spill_note
+        )
+    } else {
+        format!(
+            "{}\n...[SPAVN Shaken ~{} tokens{}]...\n{}",
+            head,
+            est_tok,
+            spill_note,
+            safe_utf8_suffix(content, tail_bytes)
+        )
+    }
 }
 
 /// The truncation marker: tells the model *where* the missing bytes went and how to
@@ -373,6 +436,34 @@ mod tests {
         assert!(clamped.ends_with("zzzz"), "tail must be kept");
         assert!(clamped.contains("SPAVN truncated"));
         assert!(clamped.len() < huge.len() / 10);
+    }
+
+    #[test]
+    fn bash_budget_is_tighter_than_the_generic_tool_budget() {
+        let noisy = format!("{}\n{}", "a".repeat(200_000), "z".repeat(200_000));
+        let clamped = clamp_with_budget("bash-cargo-test", noisy, BASH_RESULT_BUDGET);
+        assert!(clamped.len() < TOOL_RESULT_MAX_BYTES);
+        assert!(
+            clamped.len() < BASH_RESULT_BUDGET.max_bytes,
+            "bash output must stay under the tighter ceiling, got {}",
+            clamped.len()
+        );
+        assert!(clamped.contains("SPAVN truncated"));
+        assert!(clamped.starts_with("aaaa") && clamped.ends_with("zzzz"));
+    }
+
+    #[test]
+    fn shake_tool_text_is_bounded_and_keeps_the_recovery_marker() {
+        let body = format!("{}\n{}", "h".repeat(90_000), "t".repeat(90_000));
+        let shaken = shake_tool_text("shaken-turn", &body, 900, 500);
+        assert!(shaken.contains("[SPAVN Shaken"));
+        assert!(shaken.len() < 4_000, "shaken body must collapse");
+        assert!(shaken.starts_with("hhh") && shaken.ends_with("ttt"));
+        // Head-only variant (compaction tail) says how much it dropped instead of keeping a tail.
+        let head_only = shake_tool_text("shaken-tool", &body, 180, 0);
+        assert!(head_only.contains("bytes)"));
+        assert!(head_only.len() < 1_000);
+        assert!(!head_only.ends_with("ttt"));
     }
 
     #[test]

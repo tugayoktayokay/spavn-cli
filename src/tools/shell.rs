@@ -936,24 +936,12 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
             } else {
                 String::new()
             };
-            if combined.len() > 12_000 {
-                let mut head_end = 6_000.min(combined.len());
-                while head_end > 0 && !combined.is_char_boundary(head_end) {
-                    head_end -= 1;
-                }
-                let mut tail_start = combined.len().saturating_sub(4_000);
-                while tail_start < combined.len() && !combined.is_char_boundary(tail_start) {
-                    tail_start += 1;
-                }
-                let dropped = tail_start.saturating_sub(head_end);
-                let spilled = crate::spill::spill_output(&format!("bash-{command}"), &combined);
-                combined = format!(
-                    "{}\n\n{}\n\n{}",
-                    &combined[..head_end],
-                    crate::spill::truncation_marker(dropped, combined.len(), spilled.as_deref()),
-                    &combined[tail_start..]
-                );
-            }
+            // Same head/tail splice as every other tool, just with the tighter bash budget.
+            combined = crate::spill::clamp_with_budget(
+                &format!("bash-{command}"),
+                combined,
+                crate::spill::BASH_RESULT_BUDGET,
+            );
             if !error_snippets.is_empty() && !combined.contains("<auto_error_context>") {
                 combined.push_str(&error_snippets);
             }

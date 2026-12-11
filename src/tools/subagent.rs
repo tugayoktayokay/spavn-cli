@@ -906,6 +906,10 @@ pub fn run_single_subagent(
                             }
                         }
                     };
+                    // A sub-agent turn is a closed loop: nothing between here and the next request
+                    // compacts or shakes it, so one oversized tool result costs that byte count on
+                    // every remaining step. Clamp before it enters the transcript.
+                    let out = crate::spill::clamp_tool_result(&tname, out);
                     msgs.push(crate::router::ChatMessage::tool_result(tc.id, tname, out));
                 }
 

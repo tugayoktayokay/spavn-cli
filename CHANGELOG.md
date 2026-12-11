@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.2.43 (2026-12-11) — Context Flood Hardening (remote search/glob/read, subagent, tail)
+
+### Context Safety (`src/tools/search.rs`, `src/tools/read.rs`, `src/tools/subagent.rs`, `src/spill.rs`)
+- **Critical, remote `search`/`glob` were unbounded (`src/tools/search.rs`)**: both branches used `Command::output()`, which waits without a deadline and buffers the whole stream before any clamp. `ConnectTimeout` only covers the TCP handshake, so a slow remote `rg` could hang the turn indefinitely, and the raw stream reached the model untouched. They now run through `run_command_with_timeout` (20 s hard deadline, 4 MiB capture cap, process-group kill) via one shared `ssh_run` helper. Measured on a 73 GB home tree: **246,753 B / 2.01 s → 10,048 B / 0.19 s**.
+- **Fix, silent remote failures (`remote_search_result`)**: empty stdout used to mean `(no matches)` even when `ssh` exited 255. Exit 1 is now a miss, anything else surfaces `Remote search failed (ssh <host>, exit <code>): <stderr>`, and a timeout with partial output keeps the matches plus a notice.
+- **Fix, remote `read` streamed whole files (`src/tools/read.rs`)**: `cat` pulled the entire file into memory before any line window applied, so `read host:/var/log/big.log:1-20` paid for the whole log. It is now `head -c 4 MiB` (plus `ls` for directories) under the same 20 s deadline.
+- **Fix, server-side cap for remote `rg`**: the `grep` fallback already ended with `| head -n 80`; the `rg` branch did not, so megabytes still crossed the wire before the client-side clamp. Both branches now cap at `SEARCH_MAX_LINES`.
+- **Fix, `--max-columns` destroyed the match (`--max-columns-preview`)**: a long matching line was replaced by `[Omitted long matching line]`, hiding the evidence with no byte saving. `--max-columns-preview` keeps the prefix at the same cost, and the local branch now uses the `SEARCH_MAX_COLUMNS` constant instead of a literal.
+- **Fix, sub-agent transcripts were never clamped (`src/tools/subagent.rs`)**: a scout/worker tool result entered the message list with no compaction or shaking above it, so one oversized result was re-sent on every remaining step. Results now pass through `clamp_tool_result`.
+- **Refactor, one truncation implementation (`src/spill.rs`, `src/tools/shell.rs`)**: `bash` carried its own 12 KB head/tail splice while the turn loop used a 48 KB one, leaving every 12–48 KB result unguarded in between. Both now share `clamp_with_budget` / `ClampBudget` (`BASH_RESULT_BUDGET` 12 KB, `TOOL_RESULT_BUDGET` 48 KB), and both compaction passes share `shake_tool_text`.
+
+### Compaction (`src/harness.rs`, `src/session.rs`, `src/turn/context.rs`)
+- **Critical, mid-turn token overflow never compacted (`src/harness.rs`)**: `should_full_compact` AND-ed the token threshold with `message_count > MESSAGE_COUNT_HARD_LIMIT`. A single tool result can exceed the window while only six messages exist (the 18 MB remote search that pushed a 1M-token session to 4.5M), so the gate never fired again. Mid-turn now triggers on the token threshold alone; the turn-start path keeps its message-count requirement.
+- **Fix, the compaction tail was untouchable (`src/session.rs`, `src/turn/context.rs`)**: the last four messages were preserved verbatim regardless of size, and shaking skipped everything at/after the active user message. An 18 MB result arriving mid-turn therefore survived every guard. Tail results above 32 KB (`TAIL_TOOL_MAX_BYTES`) are now shaken, while the two newest results always stay intact.
+
+### Providers (`src/router/mod.rs`)
+- **Fix, unreadable `config.json` wiped the model cache**: `load_user_config` falls back to a default with no providers on a parse error, and pruning against that empty set deleted every cached model row plus `last_model`. Pruning is now a no-op when the live provider set is empty (`pruning_is_safe`).
+
+### Tests
+- New: `remote_search_result_separates_a_miss_from_a_failure`, `mid_turn_token_overflow_compacts_even_with_few_messages`, `compaction_shakes_oversized_tail_results_but_keeps_the_newest`, `mid_turn_oversize_results_are_shaken_but_the_newest_two_stay`, `bash_budget_is_tighter_than_the_generic_tool_budget`, `shake_tool_text_is_bounded_and_keeps_the_recovery_marker`, `pruning_never_runs_against_an_unreadable_config`.
+- `cargo test` 443 lib + 30 integration/bin tests green, `cargo clippy -- -D warnings` clean, `cargo fmt --check` clean, live remote `search`/`glob` re-verified against `noospire-server`.
+
 ## v0.2.42 (2026-12-11) — Configurable Agent Name (`agentName`)
 
 ### Identity (`src/config.rs`, `src/memory.rs`, `src/hud/menus.rs`)

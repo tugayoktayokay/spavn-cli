@@ -168,7 +168,10 @@ pub fn should_full_compact(
         (effective_tok >= compact_threshold || message_count > MESSAGE_COUNT_SOFT_LIMIT)
             && message_count > MESSAGE_COUNT_HARD_LIMIT
     } else {
-        effective_tok >= compact_threshold && message_count > MESSAGE_COUNT_HARD_LIMIT
+        // Mid-turn the message-count gate must not gate the token threshold: a single tool result
+        // can blow the window while `messages.len()` is still small (an 18 MB remote `search`
+        // pushed a 1M-token session to 4.5M with six messages in play).
+        effective_tok >= compact_threshold
     }
 }
 
@@ -1713,6 +1716,15 @@ mod tests {
             MESSAGE_COUNT_SOFT_LIMIT + 1,
             thr
         ));
+    }
+
+    #[test]
+    fn mid_turn_token_overflow_compacts_even_with_few_messages() {
+        let thr = 80_000;
+        // An 18 MB tool result lands mid-turn while `messages.len()` is 6 (below the hard count
+        // limit): the token gate must fire on its own, otherwise the session never compacts again.
+        assert!(should_full_compact(1, 4_500_000, 6, thr));
+        assert!(!should_full_compact(1, 10_000, 6, thr));
     }
 
     #[test]

@@ -347,6 +347,36 @@ pub fn is_likely_chat_model_id(id: &str) -> bool {
     !non_chat_markers.iter().any(|m| low.contains(m))
 }
 
+/// Rejects catalog rows whose explicit `type`/`model_type`/`kind` advertises something other
+/// than a chat model (OpenCode Zen lists `"type": "decision"` and `"type": "embedding"`).
+/// Rows without the field are left to `is_likely_chat_model_id` name heuristics, so catalogs
+/// that never advertise a type keep behaving exactly as before.
+pub(crate) fn is_non_chat_catalog_item(item: &Value) -> bool {
+    const NON_CHAT_TYPES: [&str; 16] = [
+        "embedding",
+        "embeddings",
+        "rerank",
+        "reranker",
+        "reranking",
+        "tts",
+        "speech",
+        "stt",
+        "transcribe",
+        "transcription",
+        "audio",
+        "image",
+        "images",
+        "moderation",
+        "decision",
+        "classifier",
+    ];
+    ["type", "model_type", "kind"]
+        .iter()
+        .filter_map(|field| item.get(*field).and_then(|v| v.as_str()))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .any(|t| !t.is_empty() && NON_CHAT_TYPES.contains(&t.as_str()))
+}
+
 pub fn fetch_remote_models(
     base_url: &str,
     api_key: Option<&str>,
@@ -395,6 +425,9 @@ pub fn fetch_remote_models(
         let mut out: Vec<String> = Vec::new();
         if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
             for item in arr {
+                if is_non_chat_catalog_item(item) {
+                    continue;
+                }
                 if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
                     let clean_id = id.trim().strip_prefix("models/").unwrap_or(id.trim());
                     if is_likely_chat_model_id(clean_id) && !out.iter().any(|x| x == clean_id) {
@@ -404,6 +437,9 @@ pub fn fetch_remote_models(
             }
         } else if let Some(arr) = val.get("models").and_then(|d| d.as_array()) {
             for item in arr {
+                if is_non_chat_catalog_item(item) {
+                    continue;
+                }
                 let id_opt = item
                     .get("id")
                     .or_else(|| item.get("name"))
@@ -520,6 +556,9 @@ pub fn fetch_remote_model_entries(
         };
         let mut out: Vec<ModelConfigEntry> = Vec::new();
         for item in arr {
+            if is_non_chat_catalog_item(item) {
+                continue;
+            }
             let Some(raw_id) = item
                 .get("id")
                 .or_else(|| item.get("name"))
@@ -630,12 +669,24 @@ pub(crate) fn prune_stale_provider_buckets(
     before - cache.len()
 }
 
+/// Whether the discovery cache may be pruned against this live-provider set.
+///
+/// `load_user_config` falls back to an empty default (no providers) when `config.json` fails to
+/// parse, so an empty set means "config unreadable", never "every provider was deleted".
+fn pruning_is_safe(live: &std::collections::HashSet<String>) -> bool {
+    !live.is_empty()
+}
+
 /// Prunes `provider_models_cache.json` buckets whose provider was deleted from
 /// `config.json` and returns how many were removed. Writes only when something changed,
 /// so it is cheap enough to run on every startup.
 pub fn prune_stale_provider_cache(cfg: &crate::config::SpavnUserConfig) -> usize {
+    let live = live_provider_ids(cfg);
+    if !pruning_is_safe(&live) {
+        return 0;
+    }
     let mut cache = crate::config::load_auto_discovered_provider_entries();
-    let removed = prune_stale_provider_buckets(&mut cache, &live_provider_ids(cfg));
+    let removed = prune_stale_provider_buckets(&mut cache, &live);
     if removed > 0 {
         crate::config::save_auto_discovered_provider_entries(&cache);
     }
@@ -1707,6 +1758,33 @@ mod tests {
         assert!(cache.contains_key("opencode-zen"));
         assert!(!cache.contains_key("gemini-cloud"));
         assert_eq!(prune_stale_provider_buckets(&mut cache, &live), 0);
+    }
+
+    #[test]
+    fn pruning_never_runs_against_an_unreadable_config() {
+        // A parse failure yields an empty provider list; pruning against it would wipe every
+        // cached model row and the user's last selection.
+        assert!(!pruning_is_safe(&std::collections::HashSet::new()));
+        let one = std::collections::HashSet::from(["opencode-zen".to_string()]);
+        assert!(pruning_is_safe(&one));
+    }
+
+    #[test]
+    fn non_chat_catalog_types_are_rejected_but_untyped_rows_survive() {
+        let item = |raw: &str| serde_json::from_str::<Value>(raw).unwrap();
+        assert!(is_non_chat_catalog_item(&item(
+            r#"{"id":"jev-1.14","type":"decision"}"#
+        )));
+        assert!(is_non_chat_catalog_item(&item(
+            r#"{"id":"text-embedding-3-small","type":"embedding"}"#
+        )));
+        assert!(is_non_chat_catalog_item(&item(
+            r#"{"id":"bge-m3","kind":" Reranker "}"#
+        )));
+        assert!(!is_non_chat_catalog_item(&item(
+            r#"{"id":"deepseek-v4.1-flash","type":"chat"}"#
+        )));
+        assert!(!is_non_chat_catalog_item(&item(r#"{"id":"qwen4-max"}"#)));
     }
 
     #[test]

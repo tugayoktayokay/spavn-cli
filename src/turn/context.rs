@@ -319,25 +319,37 @@ pub(super) fn maybe_shake_older_tool_outputs(
             m.role == "user" && !m.content.as_deref().unwrap_or("").starts_with("[SPAVN ")
         })
         .unwrap_or(messages.len());
+    let total = messages.len();
     let mut shaken_any = false;
     for (idx, m) in messages.iter_mut().enumerate().skip(1) {
-        if idx >= active_u_idx || m.role != "tool" {
+        if m.role != "tool" {
             continue;
         }
-        if let Some(c) = &m.content {
-            if c.len() > 3200 && !c.contains("[SPAVN Shaken") && !c.contains("...[Compacted") {
-                let est_tok = c.len() / 4 + 1;
-                let head = safe_utf8_prefix(c, 900);
-                let tail = safe_utf8_suffix(c, 500);
-                let spill_note = spavn::spill::spill_output("shaken-turn", c)
-                    .map(|p| format!(" — recover: {}", p.display()))
-                    .unwrap_or_default();
-                m.content = Some(format!(
-                    "{}\n...[SPAVN Shaken ~{} tokens{}]...\n{}",
-                    head, est_tok, spill_note, tail
-                ));
-                shaken_any = true;
+        let in_tail = idx >= active_u_idx;
+        // Inside the active turn only oversized results go, and the two newest always stay: they
+        // are what the model is currently reasoning over. Without this pass, output that arrives
+        // mid-turn (after the tail boundary) is never shaken at all.
+        if in_tail && idx + 2 >= total {
+            continue;
+        }
+        let threshold = if in_tail {
+            spavn::spill::TAIL_TOOL_MAX_BYTES
+        } else {
+            3200
+        };
+        let shaken = match m.content.as_deref() {
+            Some(c)
+                if c.len() > threshold
+                    && !c.contains("[SPAVN Shaken")
+                    && !c.contains("...[Compacted") =>
+            {
+                Some(spavn::spill::shake_tool_text("shaken-turn", c, 900, 500))
             }
+            _ => None,
+        };
+        if let Some(s) = shaken {
+            m.content = Some(s);
+            shaken_any = true;
         }
     }
     if shaken_any {
@@ -415,4 +427,45 @@ pub(super) fn prepare_context_window(
     inject_runtime_access_context(&mut view_messages, ctx.access, ctx.phase, &ctx.default_host);
     let view_tok = hud::estimate_messages_tokens(&view_messages);
     (view_messages, view_tok)
+}
+
+#[cfg(test)]
+mod shake_tests {
+    use super::*;
+
+    fn tool_msg(id: &str, len: usize) -> ChatMessage {
+        ChatMessage::tool_result(id, "read", "x".repeat(len))
+    }
+
+    #[test]
+    fn mid_turn_oversize_results_are_shaken_but_the_newest_two_stay() {
+        // The flood that pushed a 1M-token session to 4.5M arrived *after* the last user message,
+        // i.e. inside the span the old pass skipped entirely.
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("do the work"),
+            tool_msg("tc1", 200_000),
+            tool_msg("tc2", 200_000),
+            tool_msg("tc3", 200_000),
+            tool_msg("tc4", 200_000),
+        ];
+        let path = std::env::temp_dir().join(format!("spavn-shake-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(maybe_shake_older_tool_outputs(&mut msgs, &path));
+        assert!(msgs[2]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("[SPAVN Shaken"));
+        assert!(msgs[3]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("[SPAVN Shaken"));
+        assert_eq!(msgs[4].content.as_deref().unwrap().len(), 200_000);
+        assert_eq!(msgs[5].content.as_deref().unwrap().len(), 200_000);
+        // Second pass must be a no-op: the marker is the idempotence key.
+        assert!(!maybe_shake_older_tool_outputs(&mut msgs, &path));
+        let _ = std::fs::remove_file(&path);
+    }
 }

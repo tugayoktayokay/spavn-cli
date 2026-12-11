@@ -760,8 +760,69 @@ pub(crate) fn clamp_search_lines(raw: &str) -> String {
     out
 }
 
+/// Deadline for one remote `search`/`glob`/`read` round trip. `ConnectTimeout` only covers the TCP
+/// handshake, so a remote `rg` crawling a huge tree would hang the turn forever.
+pub(crate) const REMOTE_CMD_TIMEOUT_SEC: u64 = 20;
+
+/// One `ssh <host> <cmd>` run with a bounded wait and a bounded capture.
+///
+/// `Command::output()` buffered the whole stream for as long as the remote side kept streaming, so
+/// a single remote search could both hang the turn and pull megabytes into memory before any clamp
+/// ran. `run_command_with_timeout` caps the capture at [`crate::tools::MAX_CAPTURE_BYTES`] and kills
+/// the whole process group on expiry.
+fn ssh_run(ssh_host: &str, remote_cmd: &str) -> Result<(i32, String, String, bool), String> {
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-o", "ConnectTimeout=6", ssh_host, remote_cmd]);
+    run_command_with_timeout(cmd, REMOTE_CMD_TIMEOUT_SEC).map(|(code, out, err, timed_out)| {
+        (
+            code,
+            String::from_utf8_lossy(&out).to_string(),
+            String::from_utf8_lossy(&err).to_string(),
+            timed_out,
+        )
+    })
+}
+
+/// Interprets one remote `search` result.
+///
+/// `rg` exits 1 when nothing matches, so empty stdout alone cannot distinguish a miss from a failed
+/// ssh/rg invocation — the old branch reported both as `(no matches)` and hid real errors.
+fn remote_search_result(
+    ssh_host: &str,
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+    timed_out: bool,
+) -> String {
+    let mut out = clamp_search_lines(stdout);
+    if out.trim().is_empty() {
+        if timed_out {
+            return format!(
+                "(no matches before the {}s remote timeout)",
+                REMOTE_CMD_TIMEOUT_SEC
+            );
+        }
+        if code <= 1 {
+            return "(no matches)".to_string();
+        }
+        return format!(
+            "Remote search failed (ssh {}, exit {}): {}",
+            ssh_host,
+            code,
+            stderr.trim()
+        );
+    }
+    if timed_out {
+        out.push_str(&format!(
+            "\n[SPAVN Search: remote {}s limit reached, showing initial matches]",
+            REMOTE_CMD_TIMEOUT_SEC
+        ));
+    }
+    out
+}
+
 /// Runs `search` on a remote host with the same guards the local `rg` branch uses:
-/// depth/file-size/column caps inside `rg`, a line ceiling on the fallback `grep`, and a final
+/// depth/file-size/column caps inside `rg`, a server-side line ceiling, and a final
 /// [`clamp_search_lines`] pass so neither branch can flood the model context.
 #[allow(clippy::too_many_arguments)]
 fn remote_search_output(
@@ -779,7 +840,8 @@ fn remote_search_output(
     let remote_cmd = format!(
         "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
          if command -v rg >/dev/null 2>&1; then \
-             rg -n --max-count 10 --max-depth 6 --max-filesize 512K --max-columns {}{} -- {} {}; \
+             rg -n --max-count 10 --max-depth 6 --max-filesize 512K \
+                --max-columns {} --max-columns-preview{} -- {} {} | head -n {}; \
          else \
              grep -rnE{}{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n {}; \
          fi",
@@ -787,25 +849,81 @@ fn remote_search_output(
         rg_flags,
         q_pat,
         q_path,
+        SEARCH_MAX_LINES,
         if case_sensitive { "" } else { "i" },
         grep_flags,
         q_pat,
         q_path,
         SEARCH_MAX_LINES
     );
-    let out = Command::new("ssh")
-        .args(["-o", "ConnectTimeout=6", ssh_host, &remote_cmd])
-        .output();
-    match out {
-        Ok(o) => {
-            let s = clamp_search_lines(&String::from_utf8_lossy(&o.stdout));
-            if s.trim().is_empty() {
-                "(no matches)".to_string()
-            } else {
-                s
-            }
+    match ssh_run(ssh_host, &remote_cmd) {
+        Ok((code, stdout, stderr, timed_out)) => {
+            remote_search_result(ssh_host, code, &stdout, &stderr, timed_out)
         }
         Err(e) => format!("Remote search error: {}", e),
+    }
+}
+
+/// `glob` over ssh. Both call sites (an explicit `host:` prefix and the default remote host) used
+/// to duplicate this command string *and* the unbounded `output()` wait.
+fn remote_glob_output(
+    ssh_host: &str,
+    pattern: &str,
+    remote_path: &str,
+    limit: usize,
+    hidden: bool,
+) -> String {
+    let q_pat = shell_quote_remote_path(pattern);
+    let q_path = shell_quote_remote_path(remote_path);
+    // The positive glob goes first so the negations below still win (rg is last-match-wins).
+    // `--hidden` is the only thing that re-admits dotfiles.
+    let remote_cmd = format!(
+        "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
+         if command -v rg >/dev/null 2>&1; then \
+             rg --files --color never {} -g {} -- {} | head -n {}; \
+         else \
+             find {} {} {} -print | head -n {}; \
+         fi",
+        if hidden { "--hidden" } else { "" },
+        q_pat,
+        q_path,
+        limit,
+        q_path,
+        find_prune_expr(hidden),
+        find_filter_expr(pattern),
+        limit
+    );
+    match ssh_run(ssh_host, &remote_cmd) {
+        Ok((code, stdout, stderr, timed_out)) => {
+            let listing: String = stdout
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .take(limit)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if listing.is_empty() {
+                if timed_out {
+                    return format!(
+                        "(no files match `{}` in {}:{} before the {}s remote timeout)",
+                        pattern, ssh_host, remote_path, REMOTE_CMD_TIMEOUT_SEC
+                    );
+                }
+                if code <= 1 {
+                    return format!(
+                        "(no files match `{}` in {}:{})",
+                        pattern, ssh_host, remote_path
+                    );
+                }
+                return format!(
+                    "Remote glob failed (ssh {}, exit {}): {}",
+                    ssh_host,
+                    code,
+                    stderr.trim()
+                );
+            }
+            listing
+        }
+        Err(e) => format!("Remote glob error: {}", e),
     }
 }
 
@@ -903,8 +1021,10 @@ pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
         "--max-filesize",
         "512K",
         "--max-columns",
-        "220",
-    ]);    if !case_sensitive {
+        &SEARCH_MAX_COLUMNS.to_string(),
+        "--max-columns-preview",
+    ]);
+    if !case_sensitive {
         cmd.arg("-i");
     }
     if context_lines > 0 {
@@ -981,43 +1101,7 @@ pub(crate) fn exec_glob(ctx: &mut ToolContext, args: &Value) -> String {
     let explicit_host = get_str_alias(args, &["host", "target"]);
 
     if let Some((ssh_host, remote_path)) = split_remote_prefix(raw_path) {
-        let q_pat = shell_quote_remote_path(pattern);
-        let q_path = shell_quote_remote_path(remote_path);
-        // The positive glob goes first so the negations below still win (rg is
-        // last-match-wins). `--hidden` is the only thing that re-admits dotfiles.
-        let remote_cmd = format!(
-            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
-             if command -v rg >/dev/null 2>&1; then \
-                 rg --files --color never {} -g {} -- {} | head -n {}; \
-             else \
-                 find {} {} {} -print | head -n {}; \
-             fi",
-            if hidden { "--hidden" } else { "" },
-            q_pat,
-            q_path,
-            limit,
-            q_path,
-            find_prune_expr(hidden),
-            find_filter_expr(pattern),
-            limit
-        );
-        let out = Command::new("ssh")
-            .args(["-o", "ConnectTimeout=6", &ssh_host, &remote_cmd])
-            .output();
-        return match out {
-            Ok(o) => {
-                let s = String::from_utf8_lossy(&o.stdout).to_string();
-                if s.trim().is_empty() {
-                    format!(
-                        "(no files match `{}` in {}:{})",
-                        pattern, ssh_host, remote_path
-                    )
-                } else {
-                    s
-                }
-            }
-            Err(e) => format!("Remote glob error: {}", e),
-        };
+        return remote_glob_output(&ssh_host, pattern, remote_path, limit, hidden);
     }
 
     let target_host = if !explicit_host.is_empty() {
@@ -1030,41 +1114,7 @@ pub(crate) fn exec_glob(ctx: &mut ToolContext, args: &Value) -> String {
             return blocked;
         }
         let ssh_host = resolve_ssh_target(target_host);
-        let q_pat = shell_quote_remote_path(pattern);
-        let q_path = shell_quote_remote_path(raw_path);
-        let remote_cmd = format!(
-            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
-             if command -v rg >/dev/null 2>&1; then \
-                 rg --files --color never {} -g {} -- {} | head -n {}; \
-             else \
-                 find {} {} {} -print | head -n {}; \
-             fi",
-            if hidden { "--hidden" } else { "" },
-            q_pat,
-            q_path,
-            limit,
-            q_path,
-            find_prune_expr(hidden),
-            find_filter_expr(pattern),
-            limit
-        );
-        let out = Command::new("ssh")
-            .args(["-o", "ConnectTimeout=6", &ssh_host, &remote_cmd])
-            .output();
-        return match out {
-            Ok(o) => {
-                let s = String::from_utf8_lossy(&o.stdout).to_string();
-                if s.trim().is_empty() {
-                    format!(
-                        "(no files match `{}` in {}:{})",
-                        pattern, ssh_host, raw_path
-                    )
-                } else {
-                    s
-                }
-            }
-            Err(e) => format!("Remote glob error: {}", e),
-        };
+        return remote_glob_output(&ssh_host, pattern, raw_path, limit, hidden);
     }
 
     if let Err(blocked) = ctx.enforce_path(raw_path, false, "glob") {
@@ -1588,6 +1638,27 @@ mod remote_fallback_tests {
         // Short output passes through untouched so normal searches stay lossless.
         let short = "a.rs:1:fn main()\nb.rs:2:fn run()";
         assert_eq!(clamp_search_lines(short), short);
+    }
+
+    #[test]
+    fn remote_search_result_separates_a_miss_from_a_failure() {
+        use super::remote_search_result;
+        // rg exits 1 on "no match", so empty stdout + exit 1 is a genuine miss…
+        assert_eq!(
+            remote_search_result("h", 1, "", "", false),
+            "(no matches)".to_string()
+        );
+        // …while a transport/auth failure must not masquerade as one.
+        let failed = remote_search_result("h", 255, "", "ssh: Could not resolve hostname h", false);
+        assert!(failed.contains("Remote search failed"));
+        assert!(failed.contains("Could not resolve hostname"));
+        assert!(!failed.contains("(no matches)"));
+        // A silent timeout says so instead of claiming there were no matches.
+        assert!(remote_search_result("h", -1, "", "", true).contains("remote timeout"));
+        // Partial output plus a timeout keeps the matches and appends the notice.
+        let partial = remote_search_result("h", -1, "a.rs:1:hit", "", true);
+        assert!(partial.starts_with("a.rs:1:hit"));
+        assert!(partial.contains("limit reached"));
     }
 
     #[test]

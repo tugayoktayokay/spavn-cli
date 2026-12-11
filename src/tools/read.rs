@@ -648,32 +648,44 @@ pub(crate) fn exec_read(ctx: &mut ToolContext, args: &Value) -> String {
         .or(inline_end);
     if let Some((ssh_host, remote_path)) = split_remote_prefix(raw_path) {
         let quoted = shell_quote_remote_path(remote_path);
+        // `cat` streamed the whole file into memory before any line window was applied, so
+        // `read host:/var/log/big.log:1-20` still paid for the entire file over the wire.
         let remote_cmd = format!(
-            "if [ -d {q} ]; then ls -1p {q} | head -n 200; else cat -- {q}; fi",
-            q = quoted
+            "if [ -d {q} ]; then ls -1p {q} | head -n 200; else head -c {cap} -- {q}; fi",
+            q = quoted,
+            cap = MAX_CAPTURE_BYTES
         );
-        let out = Command::new("ssh")
-            .args(["-o", "ConnectTimeout=5", &ssh_host, &remote_cmd])
-            .output();
-        return match out {
-            Ok(o) if o.status.success() => {
-                let text = String::from_utf8_lossy(&o.stdout);
-                let (eff_s, eff_e) = if let Some(n) = tail_count {
-                    let total = text.lines().count().max(1);
-                    (
-                        Some(total.saturating_sub(n.saturating_sub(1)).max(1)),
-                        Some(total),
+        let mut cmd = Command::new("ssh");
+        cmd.args(["-o", "ConnectTimeout=5", &ssh_host, &remote_cmd]);
+        return match run_command_with_timeout(cmd, search::REMOTE_CMD_TIMEOUT_SEC) {
+            Ok((code, stdout, stderr, timed_out)) => {
+                if code != 0 && !timed_out {
+                    format!(
+                        "Remote read error ({}): {}",
+                        ssh_host,
+                        String::from_utf8_lossy(&stderr).trim()
                     )
                 } else {
-                    (start_line, end_line)
-                };
-                format_lines(&text, eff_s, eff_e)
+                    let text = String::from_utf8_lossy(&stdout);
+                    let (eff_s, eff_e) = if let Some(n) = tail_count {
+                        let total = text.lines().count().max(1);
+                        (
+                            Some(total.saturating_sub(n.saturating_sub(1)).max(1)),
+                            Some(total),
+                        )
+                    } else {
+                        (start_line, end_line)
+                    };
+                    let mut out = format_lines(&text, eff_s, eff_e);
+                    if timed_out {
+                        out.push_str(&format!(
+                            "\n[SPAVN Read: remote {}s limit reached, showing partial content]",
+                            search::REMOTE_CMD_TIMEOUT_SEC
+                        ));
+                    }
+                    out
+                }
             }
-            Ok(o) => format!(
-                "Remote read error ({}): {}",
-                ssh_host,
-                String::from_utf8_lossy(&o.stderr)
-            ),
             Err(e) => format!("SSH error: {}", e),
         };
     }
