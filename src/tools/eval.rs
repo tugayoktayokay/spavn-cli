@@ -548,6 +548,9 @@ mod tests {
             return;
         }
         let prev = std::env::var("OPENAI_API_KEY").ok();
+        // Crate-wide env lock: the sandbox scrubs every secret-looking variable, so this test must
+        // not overlap another test that reads or writes the environment.
+        let _env = crate::test_support::lock_env();
         std::env::set_var("OPENAI_API_KEY", "sk-spavn-test-secret-should-be-scrubbed");
         let dir = std::env::temp_dir();
         let mut ctx =

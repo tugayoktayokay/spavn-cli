@@ -436,6 +436,9 @@ You are **{agent_name}** (`spavn.dev`), an elite autonomous software engineering
 mod tests {
     #[test]
     fn symbol_map_stays_within_budget() {
+        // The prompt embeds `~/.spavn/PROFILE.md`, resolved through `spavn_dir()` on every build;
+        // holding the crate-wide env lock keeps another test's `SPAVN_HOME` swap out of it.
+        let _env = crate::test_support::lock_env();
         let p = super::build_system_prompt(".", false);
         let sym = p.split("## Symbol Map").nth(1).unwrap_or("");
         let sym = sym.split("\n#").next().unwrap_or("");
@@ -444,6 +447,7 @@ mod tests {
 
     #[test]
     fn cached_prompt_is_byte_identical_until_invalidated() {
+        let _env = crate::test_support::lock_env();
         super::invalidate_system_prompt_cache();
         let a = super::cached_system_prompt_for_lang(".", true, true);
         let b = super::cached_system_prompt_for_lang(".", true, true);

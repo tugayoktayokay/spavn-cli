@@ -1248,17 +1248,10 @@ pub fn format_compact_done_banner(before_tok: usize, after_tok: usize, saved_pct
 mod tests {
     use super::*;
 
-    // `new_session_path` and `latest_session_path` both route through
-    // `spavn_dir()`, which reads the global `SPAVN_HOME` env var. Tests that
-    // override it must not run concurrently, so serialize them with a lock.
-    static SPAVN_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn with_spavn_home(home: &Path, f: impl FnOnce()) {
-        let _guard = SPAVN_HOME_LOCK.lock().unwrap();
-        std::env::set_var("SPAVN_HOME", home);
-        f();
-        std::env::remove_var("SPAVN_HOME");
-    }
+    // `new_session_path`/`latest_session_path` route through `spavn_dir()`, which reads the
+    // process-global `SPAVN_HOME`. The lock is the crate-wide one: prompt-building tests read the
+    // same variable, and a module-local lock let them observe a swapped root mid-build.
+    use crate::test_support::with_spavn_home;
 
     #[test]
     fn session_model_sidecar_is_scoped_per_session() {

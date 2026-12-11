@@ -259,8 +259,14 @@ shasum -a 256 -c ./*.sha256
 
 ```sh
 git clone https://github.com/tugayoktayokay/spavn-cli && cd spavn-cli
-cargo build --release      # target/release/spavn
+cargo build --release            # target/release/spavn
+./install.sh --local             # stages a fresh inode, ad-hoc signs, probes, links `spvn`
 ```
+
+**Never `cp` the new binary onto a running install.** Writing over the same inode leaves a stale
+code signature in the macOS kernel cache and the next `execve()` is SIGKILLed (137) with no output.
+`install.sh` stages a temporary file, signs it, then `mv`s it into place — that is why the last step
+is the installer and not a copy.
 
 ---
 
@@ -792,6 +798,7 @@ Nothing is rebuilt per channel: one tag, three distribution paths.
 | `search` tool errors | `ripgrep` missing | `brew install ripgrep` / `apt install ripgrep` |
 | Approval prompt never appears | No TTY (pipe, CI, `script`) | Run interactively, or use `safe`/`auto` with a TTY |
 | Installer refuses the binary | Killed on `execve` (quarantine, arch mismatch) | `cp` it to `/tmp` and run `--version` there |
+| `spavn` dies instantly with `[1] killed` (137) after you copied a new build over it | `cp` reused the inode, so the kernel still holds the old signature | `./install.sh --local` (fresh inode + ad-hoc sign), never `cp` onto the installed path |
 | `PLAN` phase blocks a write | Phase is locked read-only | `/code` |
 | Model emits `⚠️ NO TOOL CALL` | Model can't hold the tool format | `/bench` it, pick another |
 | Remote host shows 🔴 | `ssh` target unreachable | `/host`, then check `ssh_target` |

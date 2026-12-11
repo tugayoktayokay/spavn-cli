@@ -941,6 +941,31 @@ mod tests {
         assert!(triple.contains("darwin") || triple.contains("linux"));
     }
 
+    /// The installer is the public entry point and the one place a user lands after a release.
+    /// `cp` onto `$INSTALL_DIR/spavn` leaves a stale code signature on that inode and the next
+    /// `execve()` is SIGKILLed (137) with no message — the regression lock is therefore on the
+    /// shell script itself, not just on [`crate::slash_commands::stage_binary`].
+    #[test]
+    fn install_script_stages_a_fresh_inode_instead_of_copying_in_place() {
+        let script = include_str!("../install.sh");
+        assert!(
+            script.contains(".spavn.tmp."),
+            "install.sh must stage a temporary file before installing"
+        );
+        assert!(
+            script.contains("mv -f \"$_tmp\" \"$INSTALL_DIR/spavn\""),
+            "install.sh must rename the staged file into place"
+        );
+        assert!(
+            !script.contains("cp \"$_src\" \"$INSTALL_DIR/spavn\""),
+            "cp over the installed binary invalidates the macOS signature"
+        );
+        assert!(
+            script.contains("\"$INSTALL_DIR/spavn\" --version"),
+            "install.sh must prove the installed path execs before claiming success"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn target_triple_is_none_on_windows_tarball_channel() {

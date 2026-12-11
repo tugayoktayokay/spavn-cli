@@ -47,6 +47,8 @@ pub mod slash_commands;
 pub mod spavn_engine;
 pub mod spill;
 pub mod state;
+#[cfg(test)]
+mod test_support;
 pub mod tools;
 pub mod update;
 

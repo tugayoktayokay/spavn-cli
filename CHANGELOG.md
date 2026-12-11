@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.2.44 (2026-12-11) — Installer Contract + Remote Search Fidelity
+
+### Remote `search`/`glob` (`src/tools/search.rs`)
+- **Critical, a failed remote search still read as `(no matches)`**: the server-side cap is `rg … | head -n 80`, and a pipeline reports `head`'s status, so `rg`'s exit 2 (missing path, unreadable tree, bad regex) arrived as exit 0 with empty stdout. The parked-status wrapper (`capped_remote_pipe`) now records the real status in a temp file on the left side of the pipe and re-emits it as the shell exit code, so `Remote search failed (ssh <host>, exit 2): <stderr>` finally reaches the model. Live-verified: a nonexistent remote path reports `rg: … No such file or directory` instead of "no matches".
+- **Fix, remote `glob` leaked `.git` internals**: `rg --files -g '**/*'` *overrides* the gitignore and hidden filters, so a glob over a project root returned `.git/objects/**`, `node_modules`, `target`. The remote branch now mirrors the local one: brace-expanded positives first, then `-g '!**/.*'` (unless `hidden`), then the shared `RG_IGNORE_GLOBS` negations. Measured on `litellm-go`: 38 noisy paths → 7 real files.
+- **Fix, remote `search` ignored the shared denylist**: it descended `node_modules`/`target`/`.git` even though the local branch excludes them. Both remote branches now share `remote_ignore_glob_args()`.
+- **Fix, `--max-columns-preview` was unconditional**: ripgrep < 12 rejects the flag with exit 2 and *no output*, so every `search` on an older distro package looked like a miss. The local branch probes `rg --help` once per process (`rg_supports_max_columns_preview`, `OnceLock`), the remote branch probes on the host, and a build without the flag simply runs without it.
+
+### Installer Contract (`install.sh`, `src/update.rs`)
+- **Test, the inode rule is now locked**: `install_script_stages_a_fresh_inode_instead_of_copying_in_place` fails if `install.sh` ever stops staging (`.spavn.tmp.*` + `mv -f`) or starts `cp`-ing onto `$INSTALL_DIR/spavn`, and requires the `--version` probe. `cp` over a live binary leaves a stale code signature on that inode and the next `execve()` is SIGKILLed (137) with no output.
+- **Docs (`README.md`)**: the "From source" recipe ends with `./install.sh --local`, and Troubleshooting explains the `[1] killed` (137) symptom instead of leaving it to guesswork.
+
+### Test Suite Isolation (`src/test_support.rs`, `src/session.rs`, `src/memory.rs`, `src/tools/eval.rs`)
+- **Fix, a flaky prompt test exposed a real race**: `session` tests swapped the process-global `SPAVN_HOME` under a module-local lock while `memory::tests::cached_prompt_is_byte_identical_until_invalidated` read the same variable through `spavn_dir()`. The prompt lost `~/.spavn/PROFILE.md` mid-assertion and the suite failed depending on timing. A crate-wide `ENV_LOCK` now serializes every env mutation (`with_spavn_home`, `with_var`, restoring on unwind) against every env-dependent assertion.
+
+### Tests
+- New: `capped_remote_pipe_keeps_the_exit_status_and_the_cap`, `remote_search_command_guards_the_preview_flag`, `local_preview_probe_matches_the_installed_rg`, `remote_glob_excludes_vcs_and_build_trees`, `install_script_stages_a_fresh_inode_instead_of_copying_in_place`, `with_var_restores_the_previous_value_after_a_panic`, `with_spavn_home_points_the_root_at_the_given_directory`; the live `remote_live_search_and_glob` now also asserts that a broken remote path is reported as a failure.
+- `cargo test` 451 lib + 30 integration/bin tests green (repeated 3× for the race), `cargo clippy --all-targets -- -D warnings` clean, `cargo fmt --check` clean, live `search`/`glob` re-verified against `noospire-server` (rg 15.2.0).
+
 ## v0.2.43 (2026-12-11) — Context Flood Hardening (remote search/glob/read, subagent, tail)
 
 ### Context Safety (`src/tools/search.rs`, `src/tools/read.rs`, `src/tools/subagent.rs`, `src/spill.rs`)

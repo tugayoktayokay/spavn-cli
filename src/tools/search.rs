@@ -736,6 +736,25 @@ pub(crate) fn rg_binary() -> &'static str {
     "rg"
 }
 
+/// True when the local `rg` understands `--max-columns-preview`.
+///
+/// The flag only exists in ripgrep ≥ 12. An unknown flag makes `rg` exit 2 with an empty stdout,
+/// so on an older distro package every `search` would have looked like `(no matches)`. Probing the
+/// help text answers "does this build know the flag" directly; a version comparison would need a
+/// hand-maintained cutoff table and still miss distro backports. Cached: one process, one probe.
+pub(crate) fn rg_supports_max_columns_preview() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        Command::new(rg_binary())
+            .arg("--help")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).contains("--max-columns-preview"))
+            .unwrap_or(false)
+    })
+}
+
 /// Result-line and per-line column ceilings for `search`, applied to remote and local output
 /// alike. A remote `rg` used to return the raw stream: `--max-count` is per *file*, so a single
 /// call over a documentation tree could return megabytes (one markdown table row measured
@@ -821,6 +840,75 @@ fn remote_search_result(
     out
 }
 
+/// Builds the ssh payload behind a remote `search`.
+///
+/// Split out of [`remote_search_output`] so the shell text can be syntax-checked and asserted in
+/// tests without an ssh round trip. The `--max-columns-preview` capability is probed *on the
+/// remote side*: the local `rg` version says nothing about the binary installed on the host, and an
+/// unknown flag would make `rg` exit 2 with no matches at all.
+fn remote_search_command(
+    pattern: &str,
+    remote_path: &str,
+    rg_flags: &str,
+    context_lines: usize,
+    file_glob: &str,
+    case_sensitive: bool,
+) -> String {
+    let q_pat = shell_quote_remote_path(pattern);
+    let q_path = shell_quote_remote_path(remote_path);
+    let grep_flags = grep_fallback_flags(context_lines, file_glob, remote_path);
+    let rg_cmd = format!(
+        "rgp=; rg --help 2>/dev/null | grep -q -- --max-columns-preview && rgp=--max-columns-preview; \
+         rg -n --max-count 10 --max-depth 6 --max-filesize 512K \
+            --max-columns {} $rgp{}{} -- {} {}",
+        SEARCH_MAX_COLUMNS,
+        rg_flags,
+        remote_ignore_glob_args(),
+        q_pat,
+        q_path
+    );
+    let grep_cmd = format!(
+        "grep -rnE{}{} --exclude-dir=node_modules --exclude-dir=.git \
+            --exclude-dir=target --exclude-dir=dist -- {} {}",
+        if case_sensitive { "" } else { "i" },
+        grep_flags,
+        q_pat,
+        q_path
+    );
+    format!(
+        "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
+         if command -v rg >/dev/null 2>&1; then {}; else {}; fi",
+        capped_remote_pipe(&rg_cmd, SEARCH_MAX_LINES),
+        capped_remote_pipe(&grep_cmd, SEARCH_MAX_LINES)
+    )
+}
+
+/// `-g` arguments for the remote branches, mirroring [`RG_IGNORE_GLOBS`].
+///
+/// The local branches already exclude build/VCS trees, but a remote `rg ... -g '**/*'` *overrides*
+/// the gitignore and hidden filters, so a `glob` over a project root came back as
+/// `.git/objects/...` and the model paid for every one of those lines in context.
+fn remote_ignore_glob_args() -> String {
+    RG_IGNORE_GLOBS
+        .iter()
+        .map(|pat| format!(" -g {}", shell_quote_remote_path(pat)))
+        .collect()
+}
+
+/// Runs one remote command and caps its output at `limit` lines **without losing its exit status**.
+///
+/// `cmd | head -n N` reports `head`'s status, so a failed `rg` (exit 2: missing path, unreadable
+/// tree, bad regex) reached the caller as exit 0 with empty stdout — the exact "miss vs failure"
+/// distinction [`remote_search_result`] exists to preserve. The left side of the pipe parks its own
+/// status in a temp file, and that value becomes the shell's exit code.
+fn capped_remote_pipe(cmd: &str, limit: usize) -> String {
+    format!(
+        "st=$(mktemp 2>/dev/null || echo \"/tmp/spavn-rc.$$\"); \
+         {{ ( {cmd} ) ; echo $? > \"$st\"; }} | head -n {limit}; \
+         rc=$(cat \"$st\" 2>/dev/null || echo 0); rm -f \"$st\"; exit $rc"
+    )
+}
+
 /// Runs `search` on a remote host with the same guards the local `rg` branch uses:
 /// depth/file-size/column caps inside `rg`, a server-side line ceiling, and a final
 /// [`clamp_search_lines`] pass so neither branch can flood the model context.
@@ -834,27 +922,13 @@ fn remote_search_output(
     file_glob: &str,
     case_sensitive: bool,
 ) -> String {
-    let q_pat = shell_quote_remote_path(pattern);
-    let q_path = shell_quote_remote_path(remote_path);
-    let grep_flags = grep_fallback_flags(context_lines, file_glob, remote_path);
-    let remote_cmd = format!(
-        "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
-         if command -v rg >/dev/null 2>&1; then \
-             rg -n --max-count 10 --max-depth 6 --max-filesize 512K \
-                --max-columns {} --max-columns-preview{} -- {} {} | head -n {}; \
-         else \
-             grep -rnE{}{} --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=target --exclude-dir=dist -- {} {} | head -n {}; \
-         fi",
-        SEARCH_MAX_COLUMNS,
+    let remote_cmd = remote_search_command(
+        pattern,
+        remote_path,
         rg_flags,
-        q_pat,
-        q_path,
-        SEARCH_MAX_LINES,
-        if case_sensitive { "" } else { "i" },
-        grep_flags,
-        q_pat,
-        q_path,
-        SEARCH_MAX_LINES
+        context_lines,
+        file_glob,
+        case_sensitive,
     );
     match ssh_run(ssh_host, &remote_cmd) {
         Ok((code, stdout, stderr, timed_out)) => {
@@ -873,25 +947,35 @@ fn remote_glob_output(
     limit: usize,
     hidden: bool,
 ) -> String {
-    let q_pat = shell_quote_remote_path(pattern);
     let q_path = shell_quote_remote_path(remote_path);
-    // The positive glob goes first so the negations below still win (rg is last-match-wins).
-    // `--hidden` is the only thing that re-admits dotfiles.
-    let remote_cmd = format!(
-        "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
-         if command -v rg >/dev/null 2>&1; then \
-             rg --files --color never {} -g {} -- {} | head -n {}; \
-         else \
-             find {} {} {} -print | head -n {}; \
-         fi",
+    // Mirrors the local branch (see [`exec_glob`]): brace-expanded positives first, then the
+    // negations that must win over them, because ripgrep globs are last-match-wins and a positive
+    // glob also bypasses the implicit hidden filter.
+    let mut glob_args = String::new();
+    for expanded in expand_glob_braces(pattern) {
+        glob_args.push_str(&format!(" -g {}", shell_quote_remote_path(&expanded)));
+    }
+    if !hidden {
+        glob_args.push_str(&format!(" -g {}", shell_quote_remote_path("!**/.*")));
+    }
+    glob_args.push_str(&remote_ignore_glob_args());
+    let rg_cmd = format!(
+        "rg --files --color never {} {} -- {}",
         if hidden { "--hidden" } else { "" },
-        q_pat,
-        q_path,
-        limit,
+        glob_args,
+        q_path
+    );
+    let find_cmd = format!(
+        "find {} {} {} -print",
         q_path,
         find_prune_expr(hidden),
-        find_filter_expr(pattern),
-        limit
+        find_filter_expr(pattern)
+    );
+    let remote_cmd = format!(
+        "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
+         if command -v rg >/dev/null 2>&1; then {}; else {}; fi",
+        capped_remote_pipe(&rg_cmd, limit),
+        capped_remote_pipe(&find_cmd, limit)
     );
     match ssh_run(ssh_host, &remote_cmd) {
         Ok((code, stdout, stderr, timed_out)) => {
@@ -1022,8 +1106,10 @@ pub(crate) fn exec_search(ctx: &mut ToolContext, args: &Value) -> String {
         "512K",
         "--max-columns",
         &SEARCH_MAX_COLUMNS.to_string(),
-        "--max-columns-preview",
     ]);
+    if rg_supports_max_columns_preview() {
+        cmd.arg("--max-columns-preview");
+    }
     if !case_sensitive {
         cmd.arg("-i");
     }
@@ -1662,6 +1748,107 @@ mod remote_fallback_tests {
     }
 
     #[test]
+    fn remote_search_command_guards_the_preview_flag() {
+        use super::{remote_search_command, SEARCH_MAX_COLUMNS};
+        let cmd = remote_search_command("fn main", "/repo", " -i", 0, "", false);
+        // The flag is gated on the *remote* rg advertising it: an unknown flag makes rg exit 2
+        // with empty stdout, which the caller can only report as a failed search.
+        assert!(cmd.contains("rg --help 2>/dev/null | grep -q -- --max-columns-preview"));
+        assert!(cmd.contains(&format!("--max-columns {} $rgp", SEARCH_MAX_COLUMNS)));
+        assert!(
+            cmd.contains("$rgp -i"),
+            "the caller flags must still follow: {cmd}"
+        );
+        assert!(
+            !cmd.contains(&format!("{} --max-columns-preview", SEARCH_MAX_COLUMNS)),
+            "the preview flag must never be passed unconditionally: {cmd}"
+        );
+        // `rg`'s status has to survive the `head` cap, or exit 2 reads as "no matches".
+        assert!(
+            cmd.contains("echo $? > \"$st\""),
+            "status must be parked: {cmd}"
+        );
+        assert!(
+            cmd.contains("exit $rc"),
+            "the parked status must become the exit code: {cmd}"
+        );
+        // The payload is handed to `ssh <host> <cmd>`, so it has to parse as POSIX sh.
+        let parsed = std::process::Command::new("sh")
+            .args(["-n", "-c", &cmd])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("sh -n must be available on every Unix host");
+        assert!(
+            parsed.status.success(),
+            "remote search payload is not valid sh: {}",
+            String::from_utf8_lossy(&parsed.stderr)
+        );
+    }
+
+    #[test]
+    fn capped_remote_pipe_keeps_the_exit_status_and_the_cap() {
+        use super::capped_remote_pipe;
+        let run = |cmd: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", &capped_remote_pipe(cmd, 5)])
+                .output()
+                .expect("sh")
+        };
+        // 0 = match, 1 = miss, 2 = failure: all three must reach the caller intact.
+        for (cmd, want) in [
+            ("printf 'a\\nb\\nc\\n'", 0),
+            ("exit 1", 1),
+            ("echo boom >&2; exit 2", 2),
+        ] {
+            let out = run(cmd);
+            assert_eq!(out.status.code(), Some(want), "`{cmd}` lost its status");
+        }
+        // The cap still applies: ten lines in, five out, status untouched.
+        let capped = run("seq 1 10");
+        assert_eq!(capped.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&capped.stdout).lines().count(), 5);
+    }
+
+    #[test]
+    fn remote_glob_excludes_vcs_and_build_trees() {
+        // `rg --files -g '**/*'` overrides the gitignore *and* hidden filters, so without these
+        // negations a `glob` over a project root listed `.git/objects/**` into the context.
+        let args = super::remote_ignore_glob_args();
+        for needle in ["!**/.git/**", "!**/node_modules/**", "!**/target/**"] {
+            assert!(
+                args.contains(&format!("-g '{needle}'")),
+                "missing {needle} in {args}"
+            );
+        }
+        assert!(
+            !args.contains("??"),
+            "every pattern must be shell-quoted: {args}"
+        );
+    }
+
+    #[test]
+    fn local_preview_probe_matches_the_installed_rg() {
+        use super::{rg_binary, rg_supports_max_columns_preview};
+        let Ok(help) = std::process::Command::new(rg_binary())
+            .arg("--help")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        if !help.status.success() {
+            return; // no usable rg on this host: the tool falls back to the native walker
+        }
+        let advertised = String::from_utf8_lossy(&help.stdout).contains("--max-columns-preview");
+        assert_eq!(
+            rg_supports_max_columns_preview(),
+            advertised,
+            "the cached probe must agree with what this rg advertises"
+        );
+    }
+
+    #[test]
     fn find_prune_and_grep_flags() {
         use super::{find_prune_expr, grep_fallback_flags};
         let shown = find_prune_expr(true);
@@ -1725,6 +1912,17 @@ mod remote_fallback_tests {
         );
         println!("SEARCH>>>\n{s}");
         assert!(!s.contains("(no matches)"), "remote search found nothing");
+        // A path that does not exist must be reported as a failure, not as a miss: `| head` used to
+        // swallow rg's exit 2 and turn every broken search into "(no matches)".
+        let bad = super::exec_search(
+            &mut ctx,
+            &serde_json::json!({"path": format!("{host}:{dir}/no-such-tree-zzz"), "pattern": pat}),
+        );
+        println!("SEARCH_BAD>>>\n{bad}");
+        assert!(
+            bad.contains("Remote search failed"),
+            "a broken remote path must not masquerade as a miss: {bad}"
+        );
         let g = super::exec_glob(
             &mut ctx,
             &serde_json::json!({"path": format!("{host}:{dir}"), "pattern": "**/*"}),
