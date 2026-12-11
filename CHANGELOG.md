@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.42 (2026-12-11) — Configurable Agent Name (`agentName`)
+
+### Identity (`src/config.rs`, `src/memory.rs`, `src/hud/menus.rs`)
+- **Feature, `agentName` config key**: The agent's self-name is now user configuration, not a hardcode. `{"agentName": "Neo"}` in `~/.spavn/config.json` makes the `# Identity & Role` line and the command-menu title read `Neo`; unset keeps the built-in `SPAVN` name, so nothing changes for existing installs. `agent_name` works as an alias and an unset value is never written back to the file.
+- **Hardening, name sanitisation (`sanitize_agent_name`)**: Control characters and newlines collapse to spaces (a crafted name cannot forge an extra prompt section), the value is trimmed, and it is capped at 32 characters on character boundaries so an overlong value cannot bloat every system prompt.
+- **Caching, prompt key (`PromptCacheEntry`)**: The resolved name is part of the system-prompt cache key, so editing `agentName` takes effect on the next turn instead of after a restart.
+- **HUD (`src/hud/menus.rs`)**: The command-menu header now renders the configured name and the real crate version instead of a hardcoded `SPAVN v0.1` string.
+
+### Tests
+- **`tests/agent_name.rs` (new)**: Six integration tests against a scratch `SPAVN_HOME` covering the unset default, the configured name reaching the prompt, live edits to `config.json`, prompt-injection attempts via newlines, the 32-character cap, and blank values. Unit tests cover the sanitiser boundaries (empty, whitespace, control characters, exact cap, truncation without trailing space, non-ASCII) plus serde round-trip and alias handling.
+- Fixed a `needless_borrow` clippy error in `src/harness.rs` that blocked `clippy -D warnings`.
+
 ## v0.2.41 (2026-12-09) — Per-Ecosystem Denylist Verification Harness
 
 ### Verification Harness (`src/harness.rs`)

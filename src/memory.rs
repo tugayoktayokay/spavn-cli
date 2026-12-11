@@ -1,4 +1,4 @@
-use crate::config::load_user_profile_markdown;
+use crate::config::{agent_display_name, load_user_profile_markdown};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -262,9 +262,10 @@ const PROFILE_BUDGET_COMPACT: usize = 500;
 /// long sessions. Caching once per `(cwd, compact, language)` keeps the prefix byte-identical
 /// until the session is compacted or reset, which is when [`invalidate_system_prompt_cache`] runs.
 ///
-/// The language is part of the key, not ambient state: `/lang` changes it process-wide, and
-/// without it in the key a switch would keep serving the previous language's prompt.
-type PromptCacheEntry = (String, bool, bool, String, String);
+/// The language and the configured agent name are part of the key, not ambient state: `/lang`
+/// changes the language process-wide and `agentName` can be edited in `config.json` between
+/// turns, and without them in the key a change would keep serving the previous prompt.
+type PromptCacheEntry = (String, bool, bool, String, String, String);
 
 static SYSTEM_PROMPT_CACHE: std::sync::Mutex<Option<PromptCacheEntry>> =
     std::sync::Mutex::new(None);
@@ -283,7 +284,10 @@ pub fn cached_system_prompt_ready(cwd: &str, compact: bool) -> String {
         Err(poisoned) => poisoned.into_inner(),
     };
     let today = crate::spavn_engine::today_ymd();
-    if let Some((cached_cwd, cached_compact, cached_en, cached_today, text)) = slot.as_ref() {
+    let agent_name = agent_display_name();
+    if let Some((cached_cwd, cached_compact, cached_en, cached_today, cached_name, text)) =
+        slot.as_ref()
+    {
         let missing_mcp =
             !mcp_instructions.is_empty() && !text.contains("# MCP Server Instructions");
         if !missing_mcp
@@ -291,12 +295,20 @@ pub fn cached_system_prompt_ready(cwd: &str, compact: bool) -> String {
             && *cached_compact == compact
             && *cached_en == en
             && cached_today == &today
+            && cached_name == &agent_name
         {
             return text.clone();
         }
     }
-    let built = build_prompt_with_mcp(cwd, compact, en, &mcp_instructions);
-    *slot = Some((cwd.to_string(), compact, en, today, built.clone()));
+    let built = build_prompt_with_mcp(cwd, compact, en, &mcp_instructions, &agent_name);
+    *slot = Some((
+        cwd.to_string(),
+        compact,
+        en,
+        today,
+        agent_name,
+        built.clone(),
+    ));
     built
 }
 
@@ -306,17 +318,28 @@ pub(crate) fn cached_system_prompt_for_lang(cwd: &str, compact: bool, en: bool) 
         Err(poisoned) => poisoned.into_inner(),
     };
     let today = crate::spavn_engine::today_ymd();
-    if let Some((cached_cwd, cached_compact, cached_en, cached_today, text)) = slot.as_ref() {
+    let agent_name = agent_display_name();
+    if let Some((cached_cwd, cached_compact, cached_en, cached_today, cached_name, text)) =
+        slot.as_ref()
+    {
         if cached_cwd == cwd
             && *cached_compact == compact
             && *cached_en == en
             && cached_today == &today
+            && cached_name == &agent_name
         {
             return text.clone();
         }
     }
-    let built = build_prompt(cwd, compact, en);
-    *slot = Some((cwd.to_string(), compact, en, today, built.clone()));
+    let built = build_prompt(cwd, compact, en, &agent_name);
+    *slot = Some((
+        cwd.to_string(),
+        compact,
+        en,
+        today,
+        agent_name,
+        built.clone(),
+    ));
     built
 }
 
@@ -329,15 +352,24 @@ pub fn invalidate_system_prompt_cache() {
     *slot = None;
 }
 
+/// Display name for the `# Identity & Role` line, resolved from `agentName` in `config.json`.
+/// Sanitisation lives in [`crate::config::sanitize_agent_name`] so the HUD and the prompt cannot
+/// disagree about what the agent is called.
 pub fn build_system_prompt(cwd: &str, compact: bool) -> String {
-    build_prompt(cwd, compact, crate::config::is_en())
+    build_prompt(
+        cwd,
+        compact,
+        crate::config::is_en(),
+        &crate::config::agent_display_name(),
+    )
 }
 
-/// Builds the prompt for an explicit language, so the bytes are a pure function of the inputs.
-/// Uses non-blocking cached MCP instructions so TUI startup never stalls on cold MCP discovery.
-fn build_prompt(cwd: &str, compact: bool, en: bool) -> String {
+/// Builds the prompt for an explicit language and agent name, so the bytes are a pure function of
+/// the inputs. Uses non-blocking cached MCP instructions so TUI startup never stalls on cold MCP
+/// discovery.
+fn build_prompt(cwd: &str, compact: bool, en: bool, agent_name: &str) -> String {
     let mcp_instructions = crate::tools::mcp_subagent::try_cached_mcp_instructions();
-    build_prompt_with_mcp(cwd, compact, en, &mcp_instructions)
+    build_prompt_with_mcp(cwd, compact, en, &mcp_instructions, agent_name)
 }
 
 fn build_prompt_with_mcp(
@@ -345,6 +377,7 @@ fn build_prompt_with_mcp(
     compact: bool,
     en: bool,
     mcp_instructions: &[(String, String)],
+    agent_name: &str,
 ) -> String {
     let repo_map = build_workspace_repo_map(cwd, compact);
     let profile_budget = if compact {
@@ -389,7 +422,7 @@ fn build_prompt_with_mcp(
     };
     format!(
         r#"# Identity & Role
-You are **SPAVN** (`spavn.dev`), an elite autonomous software engineering agent.
+You are **{agent_name}** (`spavn.dev`), an elite autonomous software engineering agent.
 {lang_rule}
 - Presentation: Use clean Markdown (`### Heading`, `- **Key**: detail`), fenced code blocks, and tables for comparisons.
 - Current Date: `{today}`
@@ -423,18 +456,34 @@ mod tests {
         // mid-run, so pin the language instead of reading it twice and racing them.
         for en in [false, true] {
             assert_eq!(
-                super::build_prompt(".", true, en),
-                super::build_prompt(".", true, en),
+                super::build_prompt(".", true, en, "SPAVN"),
+                super::build_prompt(".", true, en, "SPAVN"),
                 "same inputs must build the same bytes (en={})",
                 en
             );
         }
         assert_ne!(
-            super::build_prompt(".", true, false),
-            super::build_prompt(".", true, true),
+            super::build_prompt(".", true, false, "SPAVN"),
+            super::build_prompt(".", true, true, "SPAVN"),
             "the language must be part of the prompt"
         );
+        assert_ne!(
+            super::build_prompt(".", true, true, "SPAVN"),
+            super::build_prompt(".", true, true, "Neo"),
+            "the agent name must be part of the prompt"
+        );
         super::invalidate_system_prompt_cache();
+    }
+
+    #[test]
+    fn identity_line_uses_configured_agent_name() {
+        let named = super::build_prompt(".", true, false, "Neo");
+        assert!(
+            named.contains("You are **Neo** (`spavn.dev`)"),
+            "configured agent name missing from the identity line"
+        );
+        let upstream = super::build_prompt(".", true, false, "SPAVN");
+        assert!(upstream.contains("You are **SPAVN** (`spavn.dev`)"));
     }
 
     #[test]

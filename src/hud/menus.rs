@@ -677,14 +677,13 @@ pub fn interactive_select_slash_command() -> Option<String> {
             desc: tr_en("Oturumu kaydederek çık", "Save session and exit").to_string(),
         },
     ];
-    select_interactive_menu(
-        tr_en(
-            "⚡ SPAVN v0.1 KOMUT MENÜSÜ (spavn.dev)",
-            "⚡ SPAVN v0.1 COMMAND MENU (spavn.dev)",
-        ),
-        &items,
-        0,
-    )
+    let title = format!(
+        "⚡ {} v{} {}(spavn.dev)",
+        crate::config::agent_display_name(),
+        env!("CARGO_PKG_VERSION"),
+        tr_en("KOMUT MENÜSÜ ", "COMMAND MENU "),
+    );
+    select_interactive_menu(&title, &items, 0)
 }
 
 struct ModelPickerItem {

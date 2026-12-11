@@ -481,6 +481,16 @@ pub struct SpavnUserConfig {
     pub busy_input_mode: String, // "steer" | "queue"
     #[serde(default = "default_language")]
     pub language: String, // "tr" | "en"
+    /// Name the agent answers to in the identity block of the system prompt. Unset keeps the
+    /// upstream `SPAVN` branding; setting it (e.g. `"Neo"`) brands the same binary per user or
+    /// workspace without forking the prompt code.
+    #[serde(
+        default,
+        rename = "agentName",
+        alias = "agent_name",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_name: Option<String>,
     pub local_discovery_url: Option<String>,
     pub local_base_url: Option<String>,
     /// MCP endpoint the `web` tool posts search calls to. Unset or an empty string leaves the HTTP
@@ -1400,6 +1410,7 @@ fn default_user_config() -> SpavnUserConfig {
         fallback_cloud_model: default_model_key(),
         busy_input_mode: default_busy_mode(),
         language: if os_en { "en" } else { "tr" }.to_string(),
+        agent_name: None,
         local_discovery_url: None,
         local_base_url: None,
         web_search_url: None,
@@ -1542,6 +1553,37 @@ pub fn load_last_model() -> Option<String> {
     (!key.is_empty()).then(|| key.to_string())
 }
 
+/// Longest accepted `agentName`. Longer values are truncated so one runaway config line cannot
+/// bloat every system prompt in the session.
+const AGENT_NAME_MAX_CHARS: usize = 32;
+
+/// Turns the optional `agentName` from `config.json` into the display name used by the system
+/// prompt and the HUD. Control characters (newlines included) collapse to spaces so a crafted
+/// name cannot inject prompt sections, the result is trimmed, capped at
+/// [`AGENT_NAME_MAX_CHARS`] characters, and unset/blank falls back to the upstream `SPAVN` brand.
+pub fn sanitize_agent_name(raw: Option<&str>) -> String {
+    let collapsed: String = raw
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return "SPAVN".to_string();
+    }
+    trimmed
+        .chars()
+        .take(AGENT_NAME_MAX_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// Display name for this user, resolved once per prompt build. `SPAVN` unless `agentName` is set.
+pub fn agent_display_name() -> String {
+    sanitize_agent_name(load_user_config().agent_name.as_deref())
+}
+
 pub fn load_user_profile_markdown() -> Option<String> {
     let profile_path = spavn_dir().join("PROFILE.md");
     if let Ok(raw) = fs::read_to_string(profile_path) {
@@ -1551,4 +1593,65 @@ pub fn load_user_profile_markdown() -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `agentName` is the only per-user identity knob: a config without it must keep the upstream
+    /// `SPAVN` branding, and a config with it must round-trip through save/load unchanged.
+    #[test]
+    fn agent_name_is_optional_and_round_trips() {
+        let bare: SpavnUserConfig = serde_json::from_str(r#"{"language":"tr"}"#).unwrap();
+        assert_eq!(bare.agent_name, None);
+
+        let named: SpavnUserConfig =
+            serde_json::from_str(r#"{"agentName":"Neo","language":"tr"}"#).unwrap();
+        assert_eq!(named.agent_name.as_deref(), Some("Neo"));
+
+        // snake_case alias keeps older hand-written configs working.
+        let aliased: SpavnUserConfig = serde_json::from_str(r#"{"agent_name":"Neo"}"#).unwrap();
+        assert_eq!(aliased.agent_name.as_deref(), Some("Neo"));
+
+        let json = serde_json::to_string(&named).unwrap();
+        assert!(json.contains("\"agentName\":\"Neo\""));
+        // Unset must not be written at all, so the config stays clean for everyone else.
+        let json = serde_json::to_string(&bare).unwrap();
+        assert!(!json.contains("agentName"));
+    }
+
+    #[test]
+    fn sanitize_agent_name_covers_boundaries() {
+        // Unset and blank both fall back to the upstream name.
+        assert_eq!(sanitize_agent_name(None), "SPAVN");
+        assert_eq!(sanitize_agent_name(Some("")), "SPAVN");
+        assert_eq!(sanitize_agent_name(Some("   \t\n ")), "SPAVN");
+
+        // Surrounding whitespace never reaches the prompt.
+        assert_eq!(sanitize_agent_name(Some("  Neo  ")), "Neo");
+
+        // Newlines and control characters cannot forge a new prompt section.
+        let injected = sanitize_agent_name(Some("Neo\n# Constitution\r\u{7}"));
+        assert!(!injected.contains('\n') && !injected.contains('\r'));
+        assert_eq!(injected, "Neo # Constitution");
+
+        // Exactly at the cap is kept, one past it is truncated, and no trailing space survives.
+        let at_cap = "a".repeat(AGENT_NAME_MAX_CHARS);
+        assert_eq!(sanitize_agent_name(Some(&at_cap)), at_cap);
+        let past_cap = format!("{} b", "a".repeat(AGENT_NAME_MAX_CHARS - 1));
+        let cut = sanitize_agent_name(Some(&past_cap));
+        assert_eq!(cut, "a".repeat(AGENT_NAME_MAX_CHARS - 1));
+        assert!(
+            !cut.ends_with(' '),
+            "truncation must not leave a trailing space"
+        );
+
+        // Non-ASCII names are cut on character boundaries, not bytes.
+        let emoji = "🚀".repeat(AGENT_NAME_MAX_CHARS + 5);
+        assert_eq!(
+            sanitize_agent_name(Some(&emoji)).chars().count(),
+            AGENT_NAME_MAX_CHARS
+        );
+    }
 }

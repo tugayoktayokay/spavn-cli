@@ -819,7 +819,7 @@ fn test_invocations(cmd: &str, modified_files: &[String]) -> Vec<Vec<String>> {
         .filter(|part| classify_single_subcommand(part, modified_files) == VerificationLevel::Test)
         .map(|part| {
             let cleaned = strip_env_vars_and_wrappers(part);
-            normalize_test_tokens(&cleaned)
+            normalize_test_tokens(cleaned)
         })
         .filter(|tokens| !tokens.is_empty())
         .collect()
@@ -885,12 +885,10 @@ enum TestEcosystem {
 
 impl TestEcosystem {
     fn from_tokens<S: AsRef<str>>(tokens: &[S]) -> Option<Self> {
-        let first = tokens
-            .first()
-            .map(|s| {
-                let raw = s.as_ref();
-                raw.rsplit('/').next().unwrap_or(raw)
-            })?;
+        let first = tokens.first().map(|s| {
+            let raw = s.as_ref();
+            raw.rsplit('/').next().unwrap_or(raw)
+        })?;
         match first {
             "cargo" => Some(Self::Rust),
             "go" => Some(Self::Go),
@@ -1006,9 +1004,17 @@ impl TestEcosystem {
         match self {
             Self::Rust => {
                 matches!(tok, "--doc" | "--ignored" | "--include-ignored" | "--exact")
-                    || ["-p=", "--test=", "--bin=", "--example=", "--skip=", "-E=", "--filter-expr="]
-                        .iter()
-                        .any(|p| tok.starts_with(p))
+                    || [
+                        "-p=",
+                        "--test=",
+                        "--bin=",
+                        "--example=",
+                        "--skip=",
+                        "-E=",
+                        "--filter-expr=",
+                    ]
+                    .iter()
+                    .any(|p| tok.starts_with(p))
             }
             Self::Go => {
                 tok == "-short"
@@ -1042,8 +1048,7 @@ impl TestEcosystem {
             .iter()
             .any(|p| tok.starts_with(p)),
             Self::Elixir => {
-                tok == "--stale"
-                    || ["--only=", "--exclude="].iter().any(|p| tok.starts_with(p))
+                tok == "--stale" || ["--only=", "--exclude="].iter().any(|p| tok.starts_with(p))
             }
             Self::Jvm => ["-Dtest=", "--tests="].iter().any(|p| tok.starts_with(p)),
             Self::Ruby => ["--example=", "-e=", "--tag=", "-t="]
@@ -1062,7 +1067,10 @@ impl TestEcosystem {
                 "-p" | "--test" | "--bin" | "--example" | "--skip" | "-E" | "--filter-expr"
             ),
             Self::Go => matches!(tok, "-run" | "-skip" | "-bench" | "-fuzz" | "-tags"),
-            Self::Python => matches!(tok, "-k" | "-m" | "--ignore" | "--ignore-glob" | "--deselect"),
+            Self::Python => matches!(
+                tok,
+                "-k" | "-m" | "--ignore" | "--ignore-glob" | "--deselect"
+            ),
             Self::JsTs => matches!(
                 tok,
                 "-t" | "--testNamePattern"
@@ -1148,14 +1156,27 @@ impl TestEcosystem {
             ),
             Self::Ctest => matches!(
                 tok,
-                "-j" | "--parallel" | "--timeout" | "--repeat" | "--test-dir" | "-C" | "--build-config"
+                "-j" | "--parallel"
+                    | "--timeout"
+                    | "--repeat"
+                    | "--test-dir"
+                    | "-C"
+                    | "--build-config"
             ),
-            Self::Elixir => matches!(tok, "--max-failures" | "--seed" | "--timeout" | "--formatter"),
+            Self::Elixir => matches!(
+                tok,
+                "--max-failures" | "--seed" | "--timeout" | "--formatter"
+            ),
             Self::Jvm => matches!(tok, "--console" | "-T" | "--threads"),
             Self::Ruby => matches!(tok, "--format" | "-f" | "--order" | "--seed"),
             Self::Dotnet => matches!(
                 tok,
-                "-v" | "--verbosity" | "-c" | "--configuration" | "--logger" | "--results-directory" | "-r"
+                "-v" | "--verbosity"
+                    | "-c"
+                    | "--configuration"
+                    | "--logger"
+                    | "--results-directory"
+                    | "-r"
             ),
         }
     }
@@ -1165,7 +1186,10 @@ impl TestEcosystem {
         let s: Vec<&str> = tokens.iter().map(String::as_str).collect();
         let is_glob_all = |arg: &str| arg.contains('*');
         match self {
-            Self::Rust => matches!(s.as_slice(), ["cargo", "test"] | ["cargo", "nextest", "run"]),
+            Self::Rust => matches!(
+                s.as_slice(),
+                ["cargo", "test"] | ["cargo", "nextest", "run"]
+            ),
             Self::Go => matches!(s.as_slice(), ["go", "test"] | ["go", "test", "./..."]),
             Self::Python => matches!(
                 s.as_slice(),
@@ -1259,7 +1283,9 @@ impl TestEcosystem {
                         && !run_target.starts_with('-')
                     {
                         if let Some(rest) = failed_target.strip_prefix(run_target.as_str()) {
-                            if rest.starts_with("::") || (run_target.ends_with('/') && !rest.is_empty()) {
+                            if rest.starts_with("::")
+                                || (run_target.ends_with('/') && !rest.is_empty())
+                            {
                                 return true;
                             }
                         }
@@ -2149,7 +2175,11 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         let mut runs = FailedTestRuns::default();
 
         // Rust: `-p` is package-narrowing (NEVER stripped like Go's `-p`), `--package=X` normalizes to `-p X`.
-        runs.observe(&call("cargo test -p core_crate parser -- --nocapture"), false, &mods);
+        runs.observe(
+            &call("cargo test -p core_crate parser -- --nocapture"),
+            false,
+            &mods,
+        );
         assert!(runs.is_open());
         assert_eq!(runs.describe(), "cargo test -p core_crate parser");
         // Different crate does NOT clear core_crate failure
@@ -2194,7 +2224,11 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         assert!(!runs.is_open());
 
         // Python: `pytest tests/test_a.py` clears `tests/test_a.py::test_slow`, `-rA -s -v` normalize
-        runs.observe(&call("pytest -v -s -rA tests/test_a.py::test_slow"), false, &mods);
+        runs.observe(
+            &call("pytest -v -s -rA tests/test_a.py::test_slow"),
+            false,
+            &mods,
+        );
         assert!(runs.is_open());
         assert_eq!(
             runs.observe(&call("pytest -v --tb=short tests/test_a.py"), true, &mods),
@@ -2249,7 +2283,11 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         assert!(!runs.is_open());
 
         // Ruby RSpec: file run clears line-scoped failure
-        runs.observe(&call("bundle exec rspec spec/auth_spec.rb:18"), false, &mods);
+        runs.observe(
+            &call("bundle exec rspec spec/auth_spec.rb:18"),
+            false,
+            &mods,
+        );
         assert_eq!(
             runs.observe(
                 &call("bundle exec rspec spec/auth_spec.rb --format documentation"),

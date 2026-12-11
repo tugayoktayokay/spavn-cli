@@ -9,7 +9,9 @@ use spavn::hud::{
     PromptEvent,
 };
 use spavn::memory::{cached_system_prompt, current_workdir};
-use spavn::router::{is_known_model_key, prune_stale_provider_cache, resolve_endpoint, ChatMessage};
+use spavn::router::{
+    is_known_model_key, prune_stale_provider_cache, resolve_endpoint, ChatMessage,
+};
 use spavn::session::{
     append_message, fork_session, latest_session_path, load_session, load_session_model,
     new_session_path, repair_interrupted_session, rewrite_session, save_session_model,
