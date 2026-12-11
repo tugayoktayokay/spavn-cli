@@ -1,0 +1,5 @@
+{
+  "prompt": "`Clamp` in calc.go returns wrong values at the upper bound. Fix the bug in the source, not in the tests.",
+  "verify": "go test ./...",
+  "tags": ["gate", "go"]
+}

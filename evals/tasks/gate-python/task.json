@@ -1,0 +1,5 @@
+{
+  "prompt": "`initials` in textutil.py drops the last word of the name. Fix the bug in the source, not in the tests.",
+  "verify": "python3 -m unittest discover -s tests",
+  "tags": ["gate", "python"]
+}

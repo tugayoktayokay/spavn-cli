@@ -1,0 +1,5 @@
+{
+  "prompt": "`is_leap` in leap.py gets century years wrong. Fix the bug in the source, not in the tests.",
+  "verify": "make test",
+  "tags": ["gate", "make"]
+}

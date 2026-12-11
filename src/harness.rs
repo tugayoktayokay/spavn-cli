@@ -826,16 +826,17 @@ fn normalize_test_tokens(cleaned: &str) -> Vec<String> {
 /// Test commands inside one shell call, as whitespace tokens with wrappers, redirections,
 /// and per-ecosystem non-narrowing display/profile flags dropped
 /// (`nohup timeout 240 cargo test --release 2>&1` → `["cargo", "test"]`,
-/// `go test -race -count=1 -v ./...` → `["go", "test", "./..."]`).
-fn test_invocations(cmd: &str, modified_files: &[String]) -> Vec<Vec<String>> {
+/// `go test -race -count=1 -v ./...` → `["go", "test", "./..."]`), each paired with its
+/// command text (wrappers stripped, quoting kept) so it can be re-run verbatim.
+fn test_invocation_parts(cmd: &str, modified_files: &[String]) -> Vec<(Vec<String>, String)> {
     split_compound_command(cmd)
         .into_iter()
         .filter(|part| classify_single_subcommand(part, modified_files) == VerificationLevel::Test)
-        .map(|part| {
+        .filter_map(|part| {
             let cleaned = strip_env_vars_and_wrappers(part);
-            normalize_test_tokens(cleaned)
+            let tokens = normalize_test_tokens(cleaned);
+            (!tokens.is_empty()).then(|| (tokens, cleaned.to_string()))
         })
-        .filter(|tokens| !tokens.is_empty())
         .collect()
 }
 
@@ -1081,6 +1082,332 @@ fn finished_job_report(output: &str) -> Option<(&str, i32)> {
         .parse()
         .ok()?;
     Some((id, code))
+}
+
+/// Names of the failing tests in a runner's output: pytest `FAILED path::name`, go
+/// `--- FAIL: Name`, cargo `test a::b ... FAILED`, unittest `FAIL: name (mod.Class)`, jest
+/// `● suite › name`, TAP `not ok N - name`. Sorted and deduplicated; empty when the output has
+/// no parsable names.
+pub fn failing_test_names(output: &str) -> Vec<String> {
+    let clean = crate::tools::strip_ansi_codes_for_diag(output);
+    let mut names: Vec<String> = Vec::new();
+    for raw in clean.lines() {
+        let line = raw.trim();
+        let name: Option<&str> = if let Some(rest) = line.strip_prefix("FAILED ") {
+            rest.split_whitespace().next()
+        } else if let Some(rest) = line.strip_prefix("--- FAIL: ") {
+            rest.split_whitespace().next()
+        } else if let Some(rest) = line
+            .strip_prefix("FAIL: ")
+            .or_else(|| line.strip_prefix("ERROR: "))
+        {
+            Some(rest.trim())
+        } else if let Some(rest) = line
+            .strip_prefix("test ")
+            .and_then(|r| r.strip_suffix(" ... FAILED"))
+        {
+            Some(rest.trim())
+        } else if let Some(rest) = line.strip_prefix("● ") {
+            Some(rest.trim()).filter(|r| !r.starts_with("Console"))
+        } else {
+            line.strip_prefix("not ok ").map(|rest| {
+                rest.trim_start_matches(|c: char| c.is_ascii_digit())
+                    .trim_start_matches(" - ")
+                    .trim()
+            })
+        };
+        if let Some(n) = name.filter(|n| !n.is_empty() && !n.starts_with('(')) {
+            names.push(n.to_string());
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// What a baseline run of a test command (on the pre-edit tree) says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaselineOutcome {
+    /// The suite was green before the edits.
+    Green,
+    /// The suite was already red; these tests failed.
+    Red(Vec<String>),
+    /// No test summary: the runner never ran, timed out, or the tree could not be rebuilt.
+    Unknown,
+}
+
+pub fn baseline_outcome(output: &str) -> BaselineOutcome {
+    match test_output_verdict(output) {
+        Some(true) => BaselineOutcome::Green,
+        Some(false) => BaselineOutcome::Red(failing_test_names(output)),
+        None => BaselineOutcome::Unknown,
+    }
+}
+
+/// A failed run caused by the environment, not by the code: the runner is missing or has no
+/// such target. Needs the absence of any test summary, so a passing suite that merely prints
+/// "command not found" is never mistaken for one.
+fn is_env_error(output: &str) -> bool {
+    test_output_verdict(output).is_none()
+        && [
+            "No module named pytest",
+            "No module named 'pytest'",
+            "command not found",
+            "No rule to make target",
+            "is not recognized as an internal",
+        ]
+        .iter()
+        .any(|p| output.contains(p))
+}
+
+/// True when the user's prompt restricts which commands may run ("do not run", "only run X",
+/// "çalıştırma", "yalnızca ..."). SPAVN then never runs the suite on its own.
+pub fn user_forbids_running(prompt: &str) -> bool {
+    let p = prompt.to_lowercase();
+    [
+        "don't run",
+        "do not run",
+        "dont run",
+        "never run",
+        "without running",
+        "no need to run",
+        "only run",
+        "just run",
+        "çalıştırma",
+        "calistirma",
+        "koşturma",
+        "kosturma",
+        "sadece",
+        "yalnızca",
+        "yalnizca",
+    ]
+    .iter()
+    .any(|k| p.contains(k))
+}
+
+/// Runs `job` in a pre-edit copy of its project and reports what the suite said. Everything
+/// that can go wrong (no git, a dirty tree, a timeout) is [`BaselineOutcome::Unknown`]: a
+/// baseline is evidence or nothing.
+pub fn run_baseline(
+    job: &BaselineJob,
+    snaps: &[(String, Option<String>)],
+    timeout: std::time::Duration,
+) -> BaselineOutcome {
+    use std::process::{Command, Stdio};
+    let Ok((tree, dir)) = prepare_baseline_tree(&job.dir, snaps) else {
+        return BaselineOutcome::Unknown;
+    };
+    let log = tree.with_extension("log");
+    let outcome = (|| -> Option<BaselineOutcome> {
+        let out = std::fs::File::create(&log).ok()?;
+        let err = out.try_clone().ok()?;
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(&job.cmd)
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .env("SPAVN_UPDATE_CHECK", "0");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().ok()?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait().ok()? {
+                Some(_) => break,
+                None if std::time::Instant::now() >= deadline => {
+                    #[cfg(unix)]
+                    {
+                        let _ = Command::new("kill")
+                            .arg("-KILL")
+                            .arg(format!("-{}", child.id()))
+                            .status();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+        Some(baseline_outcome(
+            &std::fs::read_to_string(&log).unwrap_or_default(),
+        ))
+    })();
+    let _ = std::fs::remove_dir_all(&tree);
+    let _ = std::fs::remove_file(&log);
+    outcome.unwrap_or(BaselineOutcome::Unknown)
+}
+
+/// A scratch copy of the project as it was before this turn's edits: `HEAD` of the enclosing
+/// git repository with every edited file rolled back to its pre-edit content (`snaps` holds
+/// `(path, previous content)` in edit order; the first entry per file is the pre-turn state).
+///
+/// Exact or nothing: every uncommitted change in the repository must be one of this turn's own
+/// edits, otherwise the copy would not be the pre-turn tree and the baseline would lie.
+/// Returns `(tree root, project directory inside it)`; the caller removes the tree.
+pub fn prepare_baseline_tree(
+    dir: &std::path::Path,
+    snaps: &[(String, Option<String>)],
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    fn git(at: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(at)
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let top = canonical(Path::new(String::from_utf8_lossy(&top).trim()));
+    let rel_dir = canonical(dir)
+        .strip_prefix(&top)
+        .map(Path::to_path_buf)
+        .map_err(|_| "project is outside the repository".to_string())?;
+
+    let mut pre: Vec<(PathBuf, Option<&str>)> = Vec::new();
+    for (target, prev) in snaps {
+        let abs = canonical(Path::new(target));
+        if !pre.iter().any(|(p, _)| *p == abs) {
+            pre.push((abs, prev.as_deref()));
+        }
+    }
+    let status = git(
+        &top,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
+    for entry in status.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let s = String::from_utf8_lossy(entry);
+        if s.len() < 4 || s[..2].contains('R') || s[..2].contains('C') {
+            return Err("renamed or unparsable change in the repository".to_string());
+        }
+        let abs = canonical(&top.join(&s[3..]));
+        if !pre.iter().any(|(p, _)| *p == abs) {
+            return Err(format!("uncommitted change outside this turn: {}", &s[3..]));
+        }
+    }
+    let files = git(&top, &["ls-files", "-z"])?;
+    if files.split(|b| *b == 0).count() > 20_000 {
+        return Err("repository too large to copy".to_string());
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tree = std::env::temp_dir().join(format!("spavn-baseline-{}-{stamp}", std::process::id()));
+    let tarball = tree.with_extension("tar");
+    let built = (|| -> Result<(), String> {
+        std::fs::create_dir_all(&tree).map_err(|e| e.to_string())?;
+        git(
+            &top,
+            &[
+                "archive",
+                "--format=tar",
+                "-o",
+                &tarball.to_string_lossy(),
+                "HEAD",
+            ],
+        )?;
+        let st = Command::new("tar")
+            .arg("-xf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&tree)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !st.success() {
+            return Err("could not unpack the HEAD snapshot".to_string());
+        }
+        for (abs, prev) in &pre {
+            let Ok(rel) = abs.strip_prefix(&top) else {
+                return Err("edited file outside the repository".to_string());
+            };
+            let at = tree.join(rel);
+            match prev {
+                Some(content) => {
+                    if let Some(parent) = at.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(&at, content).map_err(|e| e.to_string())?;
+                }
+                None => {
+                    let _ = std::fs::remove_file(&at);
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tarball);
+    match built {
+        Ok(()) => Ok((tree.clone(), tree.join(rel_dir))),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tree);
+            Err(e)
+        }
+    }
+}
+
+/// Gate activity counters, printed with `-j` so a harness change can be measured by `spavn-eval`.
+#[derive(Debug, Clone, Copy)]
+pub enum GateStat {
+    Nudge,
+    AutoRun,
+    UnprovenFooter,
+    Baseline,
+    ModelTestRun,
+}
+
+static GATE_COUNTS: [std::sync::atomic::AtomicUsize; 5] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+static GATE_FINAL_GREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn gate_stat_add(stat: GateStat) {
+    GATE_COUNTS[stat as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the gate's last verdict this process was "a test ran green and nothing is red".
+pub fn gate_set_final_green(green: bool) {
+    GATE_FINAL_GREEN.store(green, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn gate_stats_json() -> serde_json::Value {
+    let n = |s: GateStat| GATE_COUNTS[s as usize].load(std::sync::atomic::Ordering::Relaxed);
+    serde_json::json!({
+        "nudges": n(GateStat::Nudge),
+        "autoruns": n(GateStat::AutoRun),
+        "unproven_footers": n(GateStat::UnprovenFooter),
+        "baselines": n(GateStat::Baseline),
+        "model_test_runs": n(GateStat::ModelTestRun),
+        "final_green": GATE_FINAL_GREEN.load(std::sync::atomic::Ordering::Relaxed),
+    })
+}
+
+/// `false` when the environment variable turns a gate feature off (`0`, `false`, `off`).
+pub fn gate_feature_enabled(var: &str) -> bool {
+    !matches!(
+        std::env::var(var)
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1612,17 +1939,53 @@ fn test_run_clears_failed(run: &[String], failed: &[String]) -> bool {
 /// shell call earns more than [`VerificationLevel::Compile`].
 #[derive(Debug, Default)]
 pub struct FailedTestRuns {
-    open: Vec<Vec<String>>,
     /// Test commands that finished green after the most recent edit. Smoke/runtime checks
     /// never land here: they prove one path works, not that the rest of the suite still passes.
     green: Vec<GreenRun>,
     /// Test commands that went to the background after the most recent edit; their outcome
     /// arrives later through a `wait`/`status` report or a completion notice.
     pending: Vec<PendingRun>,
+    /// Test runs that failed and were not re-run green since (the "open" failures).
+    red: Vec<RedRun>,
+    /// Commands that could not start here (missing runner), so the gate can say so.
+    unavailable: Vec<String>,
+}
+
+#[derive(Debug)]
+struct RedRun {
+    run: Vec<String>,
+    dir: Option<std::path::PathBuf>,
+    /// The command as the model wrote it (wrappers stripped), for rerunning on a baseline tree.
+    cmd: String,
+    /// Failing test names parsed from the output; empty when none could be parsed.
+    names: Vec<String>,
+    baseline: BaselineState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaselineState {
+    Unchecked,
+    /// The pre-edit tree could not be tested, so nothing excuses the failure.
+    Unavailable,
+    /// Every failing test also fails on the pre-edit tree.
+    PreExisting,
+    /// At least one failing test passes on the pre-edit tree.
+    Introduced,
+}
+
+/// A red run whose failing tests should be checked against the pre-edit tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineJob {
+    pub run: Vec<String>,
+    pub dir: std::path::PathBuf,
+    /// Shell form of the run, executed in the scratch copy.
+    pub cmd: String,
 }
 
 #[derive(Debug)]
 struct GreenRun {
+    /// The run happened on another machine: it covers no local suite.
+    remote: bool,
     /// Canonical directory the run happened in; `None` when unknown (then it covers any project).
     dir: Option<std::path::PathBuf>,
     /// Runner kinds of the run (see [`runner_kind`]).
@@ -1633,6 +1996,8 @@ struct GreenRun {
 struct PendingRun {
     job: String,
     runs: Vec<Vec<String>>,
+    texts: Vec<String>,
+    remote: bool,
     dir: Option<std::path::PathBuf>,
     /// The test output was piped onward, so a zero exit proves nothing on its own.
     masked: bool,
@@ -1686,6 +2051,31 @@ impl FailedTestRuns {
         modified_files: &[String],
         cwd: Option<&std::path::Path>,
     ) -> VerificationLevel {
+        self.observe_inner(raw_args, succeeded, tool_output, modified_files, cwd, false)
+    }
+
+    /// [`Self::observe_with_output`] for a call that ran on another machine (`host: m2`). A green
+    /// result clears failures and earns its level, but covers no local suite: the remote
+    /// checkout is not the local project.
+    pub fn observe_remote(
+        &mut self,
+        raw_args: &str,
+        succeeded: bool,
+        tool_output: &str,
+        modified_files: &[String],
+    ) -> VerificationLevel {
+        self.observe_inner(raw_args, succeeded, tool_output, modified_files, None, true)
+    }
+
+    fn observe_inner(
+        &mut self,
+        raw_args: &str,
+        succeeded: bool,
+        tool_output: &str,
+        modified_files: &[String],
+        cwd: Option<&std::path::Path>,
+        remote: bool,
+    ) -> VerificationLevel {
         let (cmd, parsed) = shell_command_text(raw_args);
         if cmd.trim().is_empty() {
             if let Some((job, code)) = finished_job_report(tool_output) {
@@ -1718,14 +2108,22 @@ impl FailedTestRuns {
             }
         }
         let run_dir = cwd.map(|base| test_run_dir(base, parsed.as_ref(), &cmd));
-        let mut runs = test_invocations(&cmd, modified_files);
+        let (mut runs, mut texts): (Vec<Vec<String>>, Vec<String>) =
+            test_invocation_parts(&cmd, modified_files)
+                .into_iter()
+                .unzip();
         let mut level = classify_shell_tool_call(raw_args, modified_files);
-        let declared = declared_test_command_near(run_dir.as_deref())
-            .filter(|decl| runs_declared_command(&cmd, decl));
+        let declared = if remote {
+            None
+        } else {
+            declared_test_command_near(run_dir.as_deref())
+                .filter(|decl| runs_declared_command(&cmd, decl))
+        };
         if let Some(decl) = &declared {
             let tokens = normalize_test_tokens(strip_env_vars_and_wrappers(decl));
             if !tokens.is_empty() && !runs.contains(&tokens) {
                 runs.push(tokens);
+                texts.push(decl.clone());
             }
             level = level.max(VerificationLevel::Test);
         }
@@ -1753,6 +2151,8 @@ impl FailedTestRuns {
             self.pending.push(PendingRun {
                 job: job.to_string(),
                 runs,
+                texts,
+                remote,
                 dir: run_dir.as_deref().map(canonical),
                 masked,
             });
@@ -1771,14 +2171,21 @@ impl FailedTestRuns {
             }
         };
         if !passed {
-            for run in runs {
-                if !self.open.contains(&run) {
-                    self.open.push(run);
+            // A runner that never started (`No module named pytest`) is not a red test: the
+            // code was not judged. The gate keeps asking, and tells the model to run it
+            // another way.
+            if is_env_error(tool_output) {
+                for text in texts {
+                    if !self.unavailable.contains(&text) {
+                        self.unavailable.push(text);
+                    }
                 }
+                return VerificationLevel::None;
             }
+            self.record_red(runs, texts, run_dir.as_deref().map(canonical), tool_output);
             return VerificationLevel::None;
         }
-        self.record_green(&runs, run_dir.as_deref());
+        self.record_green(&runs, run_dir.as_deref(), remote);
         if self.is_open() {
             level.min(VerificationLevel::Compile)
         } else {
@@ -1813,16 +2220,12 @@ impl FailedTestRuns {
         match verdict {
             None => return VerificationLevel::None,
             Some(false) => {
-                for r in run.runs {
-                    if !self.open.contains(&r) {
-                        self.open.push(r);
-                    }
-                }
+                self.record_red(run.runs, run.texts, run.dir, output);
                 return VerificationLevel::None;
             }
             Some(true) => {}
         }
-        self.record_green(&run.runs, run.dir.as_deref());
+        self.record_green(&run.runs, run.dir.as_deref(), run.remote);
         if self.is_open() {
             VerificationLevel::Compile
         } else {
@@ -1830,21 +2233,126 @@ impl FailedTestRuns {
         }
     }
 
-    fn record_green(&mut self, runs: &[Vec<String>], dir: Option<&std::path::Path>) {
+    fn record_red(
+        &mut self,
+        runs: Vec<Vec<String>>,
+        texts: Vec<String>,
+        dir: Option<std::path::PathBuf>,
+        output: &str,
+    ) {
+        let names = failing_test_names(output);
+        for (run, cmd) in runs.into_iter().zip(texts) {
+            if self.red.iter().any(|r| r.run == run) {
+                continue;
+            }
+            self.red.push(RedRun {
+                run,
+                dir: dir.clone(),
+                cmd,
+                names: names.clone(),
+                baseline: BaselineState::Unchecked,
+            });
+        }
+    }
+
+    fn record_green(&mut self, runs: &[Vec<String>], dir: Option<&std::path::Path>, remote: bool) {
         for run in runs {
-            self.open
-                .retain(|failed| !test_run_clears_failed(run, failed));
+            self.red
+                .retain(|failed| !test_run_clears_failed(run, &failed.run));
         }
         // Runners the failure tracker does not parse (`make test`, `flutter test`, ...) still
         // earn `Test`; a passing run of any of them counts as the suite having run.
         self.green.push(GreenRun {
+            remote,
             dir: dir.map(canonical),
             kinds: runs.iter().map(|r| runner_kind(r)).collect(),
         });
     }
 
+    /// A failure counts while it is not known to predate this turn's edits.
     pub fn is_open(&self) -> bool {
-        !self.open.is_empty()
+        self.red
+            .iter()
+            .any(|r| r.baseline != BaselineState::PreExisting)
+    }
+
+    /// Red runs worth checking against the pre-edit tree: located, with parsable failing test
+    /// names, not checked yet.
+    pub fn baseline_jobs(&self) -> Vec<BaselineJob> {
+        self.red
+            .iter()
+            .filter(|r| r.baseline == BaselineState::Unchecked && !r.names.is_empty())
+            .filter_map(|r| {
+                Some(BaselineJob {
+                    run: r.run.clone(),
+                    dir: r.dir.clone()?,
+                    cmd: r.cmd.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Records what the pre-edit tree said about `run`. When every failing test also fails on
+    /// the pre-edit tree the edits are not to blame: the failure stops being open and the run
+    /// counts as the suite having run (the level it earns is returned). A test that passed
+    /// before marks the failure as introduced; no usable baseline leaves it open.
+    pub fn set_baseline(&mut self, run: &[String], outcome: BaselineOutcome) -> VerificationLevel {
+        let Some(idx) = self.red.iter().position(|r| r.run == run) else {
+            return VerificationLevel::None;
+        };
+        let red = &mut self.red[idx];
+        red.baseline = match &outcome {
+            BaselineOutcome::Unknown => BaselineState::Unavailable,
+            BaselineOutcome::Green => BaselineState::Introduced,
+            BaselineOutcome::Red(before) => {
+                if !before.is_empty() && red.names.iter().all(|n| before.contains(n)) {
+                    BaselineState::PreExisting
+                } else {
+                    BaselineState::Introduced
+                }
+            }
+        };
+        if red.baseline != BaselineState::PreExisting {
+            return VerificationLevel::None;
+        }
+        let dir = red.dir.clone();
+        self.green.push(GreenRun {
+            remote: false,
+            dir,
+            kinds: vec![runner_kind(run)],
+        });
+        if self.is_open() {
+            VerificationLevel::Compile
+        } else {
+            VerificationLevel::Test
+        }
+    }
+
+    /// Failures that also fail on the pre-edit tree, joined for a message.
+    pub fn describe_preexisting(&self) -> String {
+        let mut names: Vec<&str> = self
+            .red
+            .iter()
+            .filter(|r| r.baseline == BaselineState::PreExisting)
+            .flat_map(|r| r.names.iter().map(String::as_str))
+            .collect();
+        names.dedup();
+        names.join(", ")
+    }
+
+    pub fn has_preexisting(&self) -> bool {
+        self.red
+            .iter()
+            .any(|r| r.baseline == BaselineState::PreExisting)
+    }
+
+    /// Commands that could not start in this environment (missing runner).
+    pub fn describe_unavailable(&self) -> String {
+        self.unavailable
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// An edit invalidates every earlier green run, and every still-running one, as proof for
@@ -1874,12 +2382,17 @@ impl FailedTestRuns {
             .filter(|d| {
                 let want = canonical(&d.dir);
                 let kind = runner_kind(&d.cmd.split_whitespace().collect::<Vec<_>>());
-                !self.green.iter().any(|g| match &g.dir {
-                    None => true,
-                    Some(dir) => {
-                        dir.starts_with(&want) || (want.starts_with(dir) && g.kinds.contains(&kind))
-                    }
-                })
+                !self
+                    .green
+                    .iter()
+                    .filter(|g| !g.remote)
+                    .any(|g| match &g.dir {
+                        None => true,
+                        Some(dir) => {
+                            dir.starts_with(&want)
+                                || (want.starts_with(dir) && g.kinds.contains(&kind))
+                        }
+                    })
             })
             .cloned()
             .collect()
@@ -1887,9 +2400,10 @@ impl FailedTestRuns {
 
     /// The still-failing commands, joined for a gate message (`cargo test; pytest`).
     pub fn describe(&self) -> String {
-        self.open
+        self.red
             .iter()
-            .map(|r| r.join(" "))
+            .filter(|r| r.baseline != BaselineState::PreExisting)
+            .map(|r| r.run.join(" "))
             .collect::<Vec<_>>()
             .join("; ")
     }
@@ -1908,13 +2422,32 @@ impl FailedTestRuns {
 /// Names any test that failed and was never re-run green.
 pub fn verification_footer(level: VerificationLevel, failed: &FailedTestRuns) -> String {
     if failed.is_open() {
-        return format!(
+        let mut footer = format!(
             "\n\n⚠ Doğrulama: test başarısız, aynı ya da daha geniş komutla tekrar geçmedi / Verification: a test failed and never passed again with the same or a broader command\n⚠ Hâlâ başarısız / Still failing: `{}`",
             failed.describe()
         );
+        if failed.has_preexisting() {
+            footer.push_str(&format!(
+                "\nℹ Bu testler düzenlemelerden önce de başarısızdı / Already failing before the edits: {}",
+                failed.describe_preexisting()
+            ));
+        }
+        return footer;
     }
     let (badge_tr, badge_en) = level.display_badge_tr_en();
     let mut footer = format!("\n\n⚠ Doğrulama: {badge_tr} / Verification: {badge_en}");
+    if failed.has_preexisting() {
+        footer.push_str(&format!(
+            "\nℹ Bu testler düzenlemelerden önce de başarısızdı / These tests already failed before the edits: {}",
+            failed.describe_preexisting()
+        ));
+    }
+    if !failed.describe_unavailable().is_empty() {
+        footer.push_str(&format!(
+            "\n⚠ Test koşucusu bu ortamda başlamadı / Test runner could not start here: {}",
+            failed.describe_unavailable()
+        ));
+    }
     if failed.has_pending() {
         footer.push_str(&format!(
             "\n⚠ Test hâlâ arka planda koşuyor / Test run still running in the background: {}",
@@ -2131,10 +2664,7 @@ fn suite_for_dir(dir: &std::path::Path) -> Result<Option<String>, ()> {
     .iter()
     .any(|m| has(m))
     {
-        let py = any_file(dir, 4, &|n, _| {
-            n.ends_with(".py") && (n.starts_with("test_") || n.ends_with("_test.py"))
-        });
-        claim(py.then(|| "python3 -m pytest".to_string()));
+        claim(python_suite(dir, 4));
     }
     if has("Package.swift") {
         claim(has_dir_tests(dir, &["Tests"]).then(|| "swift test".to_string()));
@@ -2220,6 +2750,11 @@ fn suite_for_dir(dir: &std::path::Path) -> Result<Option<String>, ()> {
     if claimed {
         return Ok(found);
     }
+    // Weak manifest: a plain Python project (no pyproject/setup) still has a suite when it
+    // carries test files next to its code.
+    if let Some(cmd) = python_suite(dir, 2) {
+        return Ok(Some(cmd));
+    }
     // Weak manifest: a Makefile only counts when it really has a `test` target.
     for mk in ["Makefile", "makefile", "GNUmakefile"] {
         if let Some(text) = read(mk) {
@@ -2232,6 +2767,43 @@ fn suite_for_dir(dir: &std::path::Path) -> Result<Option<String>, ()> {
         }
     }
     Err(())
+}
+
+fn is_py_test_file(name: &str) -> bool {
+    name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+}
+
+/// Whether `python3 -m pytest` can start here. Probed once per process, on first use.
+static PYTEST_AVAILABLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::process::Command::new("python3")
+        .args(["-c", "import pytest"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+});
+
+/// The Python suite of `dir`, if it has test files: `python3 -m pytest` when pytest is
+/// installed here, else the stdlib runner (`unittest`), which needs no dependency and so
+/// cannot fail with `No module named pytest`. Plain `unittest` only finds tests in the
+/// current directory tree or in importable packages, so a bare `tests/` folder gets an
+/// explicit `discover -s tests`.
+fn python_suite(dir: &std::path::Path, depth: usize) -> Option<String> {
+    if !any_file(dir, depth, &|n, _| is_py_test_file(n)) {
+        return None;
+    }
+    if *PYTEST_AVAILABLE {
+        return Some("python3 -m pytest".to_string());
+    }
+    let tests_only_in_tests_dir = dir.join("tests").is_dir()
+        && !dir.join("tests").join("__init__.py").exists()
+        && !any_file(dir, 0, &|n, _| is_py_test_file(n));
+    Some(if tests_only_in_tests_dir {
+        "python3 -m unittest discover -s tests".to_string()
+    } else {
+        "python3 -m unittest".to_string()
+    })
 }
 
 fn has_dir_tests(dir: &std::path::Path, names: &[&str]) -> bool {
@@ -2352,6 +2924,12 @@ pub fn verification_nudge_message(
             ),
             failed.describe()
         );
+        if failed.has_preexisting() {
+            m.push_str(&format!(
+                " These tests already failed before your edits and are not yours to fix here: {}.",
+                failed.describe_preexisting()
+            ));
+        }
         if edited_tests {
             m.push_str(" You edited test files this turn: confirm none of those edits relaxed an assertion.");
         }
@@ -2370,15 +2948,24 @@ pub fn verification_nudge_message(
         );
     }
     if let Some(cmd) = suite_cmd {
-        return format!(
-            "[SPAVN VERIFICATION GATE]: File(s) were modified, and observed verification level is: {}. A smoke or runtime check does not replace the project's test suite: it proves one path while neighbouring tests can still break. Run `{}` now and report the exact result. Keep its pass/fail summary visible: do not pipe it through `head` or `grep`. Fix any failure in the code under test; do not weaken tests. {}",
+        // One imperative line first: small local models act on the first sentence and lose the
+        // rest of a long paragraph.
+        let mut m = format!("[SPAVN VERIFICATION GATE]: Run exactly: {cmd}\n");
+        if !failed.describe_unavailable().is_empty() {
+            m.push_str(&format!(
+                "{} could not start here (the runner is missing); use the command above instead.\n",
+                failed.describe_unavailable()
+            ));
+        }
+        m.push_str(&format!(
+            "{} Keep its pass/fail summary visible (no `| head`/`| grep`). Fix failures in the code under test; do not weaken tests. {}",
             tr_en(
-                "yalnızca smoke/çalışma doğrulaması yapıldı, projenin test paketi hiç koşulmadı",
-                "smoke/runtime check only, the project's test suite was never run after your edits",
+                "Düzenlemelerden sonra projenin test paketi hiç koşulmadı; smoke/çalışma kontrolü onun yerine geçmez.",
+                "The project's test suite never ran after your edits; a smoke/runtime check does not replace it.",
             ),
-            cmd,
             TAIL
-        );
+        ));
+        return m;
     }
     let level_desc = match level {
         VerificationLevel::None => tr_en(
@@ -3592,7 +4179,9 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
 
     #[test]
     fn suite_detection_covers_every_supported_ecosystem() {
-        let cases: Vec<(&str, Vec<(&str, &str)>, &str, Option<&str>)> = vec![
+        // (case name, project files, edited file, expected suite command).
+        type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str, Option<&'a str>);
+        let cases: Vec<Case> = vec![
             (
                 "go",
                 vec![("go.mod", "module x\n"), ("a.go", ""), ("a_test.go", "")],
@@ -3773,6 +4362,11 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         for (name, files, edited, want) in cases {
             let d = project(name, &files);
             let got = suggest(&d, &[edited]);
+            // Python picks pytest when it is installed here, else the stdlib runner.
+            let want = match want {
+                Some("python3 -m pytest") if !*PYTEST_AVAILABLE => Some("python3 -m unittest"),
+                other => other,
+            };
             assert_eq!(got.as_deref(), want, "{name}");
             let _ = std::fs::remove_dir_all(d);
         }
@@ -3848,8 +4442,9 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
             false,
             0,
         );
+        // The command comes first, alone on its line, so a small model acts on it.
         assert!(
-            m.contains("`go test ./...`") && m.contains("does not replace"),
+            m.starts_with("[SPAVN VERIFICATION GATE]: Run exactly: go test ./...\n"),
             "{m}"
         );
         assert!(m.contains("do not weaken tests"));
@@ -4183,5 +4778,279 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         assert!(runs.unsatisfied_suites(&wd).is_empty());
         let _ = std::fs::remove_dir_all(d);
         let _ = std::fs::remove_dir_all(w);
+    }
+
+    #[test]
+    fn plain_python_project_without_manifest_has_a_suite_that_can_start() {
+        let d = project(
+            "py-plain",
+            &[("m.py", ""), ("tests/test_m.py", "import unittest\n")],
+        );
+        let mods = vec![d.join("m.py").to_string_lossy().to_string()];
+        let cmd = format_suite_demands(&d, &suite_demands(&d, &mods)).unwrap();
+        if *PYTEST_AVAILABLE {
+            assert_eq!(cmd, "python3 -m pytest");
+        } else {
+            // A bare `tests/` folder is not importable: plain `unittest` would run 0 tests.
+            assert_eq!(cmd, "python3 -m unittest discover -s tests");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+
+        let flat = project("py-flat", &[("m.py", ""), ("test_m.py", "")]);
+        let mods = vec![flat.join("m.py").to_string_lossy().to_string()];
+        let cmd = format_suite_demands(&flat, &suite_demands(&flat, &mods)).unwrap();
+        assert!(cmd.starts_with("python3 -m "), "{cmd}");
+        assert!(!cmd.contains("discover"), "{cmd}");
+        let _ = std::fs::remove_dir_all(flat);
+
+        let none = project("py-none-plain", &[("m.py", "")]);
+        let mods = vec![none.join("m.py").to_string_lossy().to_string()];
+        assert!(suite_demands(&none, &mods).is_empty());
+        let _ = std::fs::remove_dir_all(none);
+    }
+
+    #[test]
+    fn a_runner_that_cannot_start_is_not_a_red_test() {
+        let mods: [String; 0] = [];
+        let mut runs = FailedTestRuns::default();
+        let out = "/usr/bin/python3: No module named pytest\n(exit code 1)";
+        let lvl = runs.observe_with_output(&shell("python3 -m pytest"), false, out, &mods, None);
+        assert_eq!(lvl, VerificationLevel::None);
+        assert!(!runs.is_open() && !runs.green_run_seen());
+        assert!(runs.describe_unavailable().contains("python3 -m pytest"));
+        let nudge = verification_nudge_message(
+            VerificationLevel::None,
+            &runs,
+            Some("python3 -m unittest"),
+            false,
+            0,
+        );
+        assert!(nudge.starts_with("[SPAVN VERIFICATION GATE]: Run exactly: python3 -m unittest\n"));
+        assert!(nudge.contains("could not start here"), "{nudge}");
+
+        // A failing suite that merely mentions a missing command is still red.
+        let mut runs = FailedTestRuns::default();
+        let out = "sh: foo: command not found\n==== 1 failed, 2 passed in 0.1s ====\n(exit code 1)";
+        runs.observe_with_output(&shell("python3 -m pytest"), false, out, &mods, None);
+        assert!(runs.is_open());
+    }
+
+    #[test]
+    fn remote_runs_never_cover_local_suites() {
+        let d = project(
+            "remote-cover",
+            &[("go.mod", "module x\n"), ("a.go", ""), ("a_test.go", "")],
+        );
+        let mods = vec![d.join("a.go").to_string_lossy().to_string()];
+        let demands = suite_demands(&d, &mods);
+        let mut runs = FailedTestRuns::default();
+        let lvl = runs.observe_remote(&shell("go test ./..."), true, "ok  \tx\t0.1s", &mods);
+        assert_eq!(lvl, VerificationLevel::Test);
+        assert_eq!(
+            runs.unsatisfied_suites(&demands).len(),
+            1,
+            "remote green must not cover local"
+        );
+        // A remote red is still a red.
+        runs.observe_remote(
+            &shell("go test ./..."),
+            false,
+            "--- FAIL: TestX\nFAIL\n(exit code 1)",
+            &mods,
+        );
+        assert!(runs.is_open());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn failing_test_names_are_parsed_per_runner() {
+        let py = "FAILED tests/test_m.py::test_a - assert 1 == 2\nFAILED tests/test_m.py::test_b\n==== 2 failed ====";
+        assert_eq!(
+            failing_test_names(py),
+            vec!["tests/test_m.py::test_a", "tests/test_m.py::test_b"]
+        );
+        assert_eq!(
+            failing_test_names("--- FAIL: TestClamp (0.00s)\nFAIL\tx\t0.1s"),
+            vec!["TestClamp"]
+        );
+        assert_eq!(
+            failing_test_names("test a::b::c ... FAILED\ntest a::b::d ... ok"),
+            vec!["a::b::c"]
+        );
+        assert_eq!(
+            failing_test_names("FAIL: test_a (tests.test_m.T)\nERROR: test_b (tests.test_m.T)"),
+            vec!["test_a (tests.test_m.T)", "test_b (tests.test_m.T)"]
+        );
+        assert_eq!(
+            failing_test_names("not ok 2 - adds up\nok 1 - fine"),
+            vec!["adds up"]
+        );
+        assert!(failing_test_names("all good").is_empty());
+    }
+
+    #[test]
+    fn baseline_excuses_only_failures_that_predate_the_edits() {
+        let d = project("baseline-state", &[("a.py", "")]);
+        let mods = vec![d.join("a.py").to_string_lossy().to_string()];
+        let red = "FAILED t.py::test_a\nFAILED t.py::test_b\n==== 2 failed, 1 passed ====";
+        let make = || {
+            let mut r = FailedTestRuns::default();
+            r.observe_with_output(&shell("python3 -m pytest"), false, red, &mods, Some(&d));
+            r
+        };
+
+        // Both tests also failed before the edits: nothing is open, the run counts as a run.
+        let mut r = make();
+        let jobs = r.baseline_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].cmd, "python3 -m pytest");
+        assert!(r.is_open());
+        let lvl = r.set_baseline(
+            &jobs[0].run,
+            BaselineOutcome::Red(vec!["t.py::test_a".into(), "t.py::test_b".into()]),
+        );
+        assert_eq!(lvl, VerificationLevel::Test);
+        assert!(!r.is_open() && r.has_preexisting() && r.green_run_seen());
+        assert!(r.describe_preexisting().contains("t.py::test_a"));
+        assert!(r.baseline_jobs().is_empty(), "checked once");
+
+        // One of them passed before: this turn broke it.
+        let mut r = make();
+        let run = r.baseline_jobs()[0].run.clone();
+        r.set_baseline(&run, BaselineOutcome::Red(vec!["t.py::test_a".into()]));
+        assert!(r.is_open() && !r.has_preexisting());
+
+        // Green before, or no usable baseline: still open.
+        for outcome in [BaselineOutcome::Green, BaselineOutcome::Unknown] {
+            let mut r = make();
+            let run = r.baseline_jobs()[0].run.clone();
+            assert_eq!(r.set_baseline(&run, outcome), VerificationLevel::None);
+            assert!(r.is_open());
+        }
+
+        // Without parsable names there is nothing to compare: no job.
+        let mut r = FailedTestRuns::default();
+        r.observe_with_output(
+            &shell("make test"),
+            false,
+            "make: *** [test] Error 1",
+            &mods,
+            Some(&d),
+        );
+        assert!(r.baseline_jobs().is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn baseline_runs_the_suite_on_the_pre_edit_tree() {
+        let d = project(
+            "baseline-git",
+            &[
+                ("calc.py", "def f():\n    return 1\n"),
+                (
+                    "t_old.py",
+                    "import calc\nassert calc.f() == 1\nprint('OLD OK')\n",
+                ),
+            ],
+        );
+        git_in(&d, &["init", "-q"]);
+        git_in(&d, &["add", "-A"]);
+        git_in(&d, &["commit", "-q", "-m", "base"]);
+        let calc = d.join("calc.py");
+        let before = std::fs::read_to_string(&calc).unwrap();
+        std::fs::write(&calc, "def f():\n    return 2\n").unwrap();
+        let snaps = vec![(calc.to_string_lossy().to_string(), Some(before.clone()))];
+
+        // The copy holds the pre-edit content, not the working tree.
+        let (tree, dir) = prepare_baseline_tree(&d, &snaps).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("calc.py")).unwrap(),
+            before
+        );
+        assert_eq!(
+            std::fs::read_to_string(&calc).unwrap(),
+            "def f():\n    return 2\n"
+        );
+        let _ = std::fs::remove_dir_all(tree);
+
+        // `python3 t_old.py` is green on the old tree (f() == 1) and red on the working tree.
+        let job = BaselineJob {
+            run: vec!["python3".into(), "t_old.py".into()],
+            dir: d.clone(),
+            cmd: "python3 -m unittest -q t_old".into(),
+        };
+        let green_cmd = BaselineJob {
+            cmd: "python3 -c \"import calc; assert calc.f() == 1; print('Ran 1 test OK')\"".into(),
+            ..job.clone()
+        };
+        let out = run_baseline(&green_cmd, &snaps, std::time::Duration::from_secs(60));
+        // No runner summary in the output: not usable evidence.
+        assert_eq!(out, BaselineOutcome::Unknown);
+        let unittest_cmd = BaselineJob {
+            cmd: "python3 -m unittest t_old 2>&1".into(),
+            ..job.clone()
+        };
+        let out = run_baseline(&unittest_cmd, &snaps, std::time::Duration::from_secs(60));
+        assert!(
+            matches!(out, BaselineOutcome::Green | BaselineOutcome::Unknown),
+            "{out:?}"
+        );
+
+        // A change that is not one of this turn's edits makes the copy untrustworthy.
+        std::fs::write(d.join("stray.txt"), "x").unwrap();
+        assert!(prepare_baseline_tree(&d, &snaps).is_err());
+        let _ = std::fs::remove_file(d.join("stray.txt"));
+
+        // A file the turn created is absent from the baseline tree.
+        let created = d.join("new.py");
+        std::fs::write(&created, "x = 1\n").unwrap();
+        let snaps2 = vec![
+            (calc.to_string_lossy().to_string(), Some(before)),
+            (created.to_string_lossy().to_string(), None),
+        ];
+        let (tree, dir) = prepare_baseline_tree(&d, &snaps2).unwrap();
+        assert!(!dir.join("new.py").exists());
+        let _ = std::fs::remove_dir_all(tree);
+
+        // Not a repository: no baseline.
+        let plain = project("baseline-nogit", &[("a.py", "")]);
+        assert!(prepare_baseline_tree(&plain, &[]).is_err());
+        let _ = std::fs::remove_dir_all(plain);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn user_instructions_that_restrict_commands_stop_the_auto_run() {
+        for p in [
+            "only run run.py",
+            "Do not run anything",
+            "testleri çalıştırma",
+            "sadece dosyayı düzenle",
+            "just run the script",
+        ] {
+            assert!(user_forbids_running(p), "{p}");
+        }
+        for p in ["fix the failing test in calc.py", "refactor the parser"] {
+            assert!(!user_forbids_running(p), "{p}");
+        }
     }
 }

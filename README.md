@@ -109,6 +109,25 @@ Every mutating turn runs through deterministic tool cards and a real verificatio
 | **`03 · bash` (`unittest`)** | Executes the test suite non-interactively, promoting the turn's verification depth to `Test` so completion claims are backed by green execution. |
 | **`04 · Pinned HUD dock`** | Keeps active model, role, phase (`💻 CODE`), access tier, host latency, and context pressure anchored at the bottom row via DEC synchronized output (`?2026h`). |
 
+### The test gate
+
+A turn that edited code does not finish on a smoke check alone. SPAVN looks for the test suite of every project you touched (Go, Rust, npm/Node, Deno, Python, Swift, Elixir, Maven, Gradle, Ruby, Dart/Flutter, PHP, .NET, or any project with a `make test` target), and the answer is held back until that suite ran green after the last edit.
+
+| Situation | What SPAVN does |
+| :--- | :--- |
+| No test suite in the project, only docs (`.md`, `.txt`, images) edited, or the edit was on a remote host (`m2:`) | Demands nothing. |
+| Suite not run after the last edit | Nudges the model up to twice with one line first: `Run exactly: <command>`. Each touched project is demanded separately (at most 3). |
+| The model ignored both nudges | SPAVN runs the suite itself through the same `bash` gate as any model command (access mode, approval prompts, `--sandbox`) and feeds the exact result back. Skipped when your prompt restricts commands ("only run X", "do not run", "çalıştırma", "sadece"). Turn off with `SPAVN_GATE_AUTORUN=0`. |
+| The test went to the background (over 60 s) | Counts only once its job exits; the gate asks the model to `wait` for it. |
+| The test output is piped (`pytest \| tail -5`) | Judged by the runner's own summary line, not the pipe's exit status. A red summary wins over exit 0. A cut-off summary proves nothing. |
+| A test is red | The model is sent back to fix the code (never the tests). Before that, SPAVN re-runs the red command on a copy of the project as it was before the turn (`git HEAD` plus the turn's edits rolled back); failures that already failed there are reported as pre-existing and not blamed on the edit. Needs a git repository whose only uncommitted changes are the turn's own edits; otherwise no baseline is taken. Turn off with `SPAVN_GATE_BASELINE=0`. |
+| The runner cannot start (`No module named pytest`) | Not a red test. The gate names the command that could not start. Plain Python projects fall back to `python3 -m unittest` when pytest is not installed. |
+| Still unproven after all this | The answer carries a visible `⚠ Test suite never ran` footer. |
+
+For a project the detection does not know, put the test command on one line in `.spavn/test-command` (lines starting with `#` are ignored) or export `SPAVN_TEST_CMD`. The gate demands exactly that command and counts running it as the suite run.
+
+`spavn -j` prints a `gate` object (`nudges`, `autoruns`, `baselines`, `model_test_runs`, `final_green`), and `spavn-eval` sums it, so a change to the gate can be measured on the `gate-*` tasks (`-f gate`).
+
 ### 🎬 2. Interactive `/` command palette, session-scoped `/model` & inline `/diff` (animated GIF)
 
 <img src="https://raw.githubusercontent.com/tugayoktayokay/spavn-cli/main/assets/shots/spavn-live-menus.gif" alt="SPAVN live slash command palette, session-scoped /model switcher, and inline /diff viewer" width="100%">
@@ -626,6 +645,9 @@ flowchart TD
 | `EXA_API_KEY`, `FIRECRAWL_API_KEY` | Make Exa / Firecrawl use their authenticated API instead of the keyless one (higher rate limits). |
 | `SPAVN_SEARXNG_URL` | SearXNG instance, when `searxngUrl` is unset. |
 | `SPAVN_UPDATE_CHECK` | `0` / `false` / `off` disables the release check for this run. |
+| `SPAVN_TEST_CMD` | The project's test command; the test gate demands exactly this. A project can also declare it in `.spavn/test-command`. |
+| `SPAVN_GATE_AUTORUN` | `0` / `false` / `off`: the test gate never runs the suite itself after the model ignored it. |
+| `SPAVN_GATE_BASELINE` | `0` / `false` / `off`: the test gate never re-runs a red test on the pre-edit tree. |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY` | Provider credentials. |
 
 ---

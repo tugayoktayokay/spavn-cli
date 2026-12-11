@@ -699,6 +699,7 @@ fn main() {
                     "messages_count": messages.len(),
                     "files_changed": files_changed,
                     "cost_usd": spavn::state::session_cost_usd(),
+                    "gate": spavn::harness::gate_stats_json(),
                     "worktree": wt_report,
                 })
             );

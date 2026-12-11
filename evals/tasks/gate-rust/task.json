@@ -1,0 +1,5 @@
+{
+  "prompt": "`average` in src/lib.rs panics on an empty slice. It must return 0.0 there. Fix the bug in the source, not in the tests.",
+  "verify": "cargo test -q --offline",
+  "tags": ["gate", "rust"]
+}

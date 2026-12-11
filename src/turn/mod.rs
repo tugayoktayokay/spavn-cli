@@ -241,6 +241,9 @@ pub(crate) fn run_agent_turn(
     let mut highest_verification_level = VerificationLevel::None;
     let mut failed_tests = FailedTestRuns::default();
     let mut verification_nudges = 0usize;
+    let mut suite_auto_ran = false;
+    // Edits before this turn are not part of the baseline comparison.
+    let undo_floor = ctx.undo_stack.len();
     let mut modified_files_in_turn: Vec<String> = Vec::new();
     let mut unverified_edits_per_file: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -1209,23 +1212,41 @@ pub(crate) fn run_agent_turn(
                     let succeeded = !tool_output.contains("(exit code ")
                         && !tool_output.contains("<auto_error_context>")
                         && !tools::has_compiler_or_test_error_signature(&tool_output);
-                    let remote_host =
+                    // An explicit `host` argument wins over the session's default host.
+                    let explicit_host =
                         serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
                             .ok()
                             .and_then(|v| {
-                                ["host", "target"]
-                                    .iter()
-                                    .find_map(|k| v.get(*k).and_then(|h| h.as_str()).map(str::trim))
-                                    .map(|h| !h.is_empty() && h != "local")
-                            })
-                            .unwrap_or(false);
-                    let cmd_level = failed_tests.observe_with_output(
-                        &tc.function.arguments,
-                        succeeded,
-                        &tool_output,
-                        &modified_files_in_turn,
-                        shell_cwd_before.as_deref().filter(|_| !remote_host),
-                    );
+                                ["host", "target"].iter().find_map(|k| {
+                                    v.get(*k)
+                                        .and_then(|h| h.as_str())
+                                        .map(str::trim)
+                                        .filter(|h| !h.is_empty())
+                                        .map(str::to_string)
+                                })
+                            });
+                    let is_remote_call = explicit_host
+                        .as_deref()
+                        .map_or(ctx.default_host != "local", |h| h != "local");
+                    let cmd_level = if is_remote_call {
+                        failed_tests.observe_remote(
+                            &tc.function.arguments,
+                            succeeded,
+                            &tool_output,
+                            &modified_files_in_turn,
+                        )
+                    } else {
+                        failed_tests.observe_with_output(
+                            &tc.function.arguments,
+                            succeeded,
+                            &tool_output,
+                            &modified_files_in_turn,
+                            shell_cwd_before.as_deref(),
+                        )
+                    };
+                    if cmd_level >= VerificationLevel::Test {
+                        gate_stat_add(GateStat::ModelTestRun);
+                    }
                     if cmd_level > highest_verification_level {
                         highest_verification_level = cmd_level;
                     }
@@ -1591,6 +1612,37 @@ pub(crate) fn run_agent_turn(
         // (or if the user asked not to run commands), accept the answer and append the factual
         // verification footer.
         if turn_had_mutations {
+            // A red run may predate this turn's edits: re-run it on the pre-edit tree (exact
+            // or nothing) so the model is not sent to "fix" a failure it did not cause.
+            if gate_feature_enabled("SPAVN_GATE_BASELINE") {
+                let jobs = failed_tests.baseline_jobs();
+                if !jobs.is_empty() {
+                    let snaps: Vec<(String, Option<String>)> = ctx
+                        .undo_stack
+                        .iter()
+                        .skip(undo_floor)
+                        .map(|u| (u.target.clone(), u.previous_content.clone()))
+                        .collect();
+                    for job in jobs {
+                        if !quiet {
+                            println!(
+                                "\n{}⚡ [SPAVN {}: `{}`]{}",
+                                YELLOW,
+                                tr_en("Eski sürüm karşılaştırması", "BASELINE CHECK"),
+                                job.cmd,
+                                RESET
+                            );
+                        }
+                        gate_stat_add(GateStat::Baseline);
+                        let outcome =
+                            run_baseline(&job, &snaps, std::time::Duration::from_secs(240));
+                        let lvl = failed_tests.set_baseline(&job.run, outcome);
+                        if lvl > highest_verification_level && !failed_tests.is_open() {
+                            highest_verification_level = lvl;
+                        }
+                    }
+                }
+            }
             // A smoke/runtime pass is not proof the suite is green; for every touched project
             // whose suite no test command covered after the last edit, the gate asks for it
             // by name. A test run still in the background is not proof either.
@@ -1609,7 +1661,13 @@ pub(crate) fn run_agent_turn(
                 suite_unproven,
             ) {
                 let strong = failed_tests.is_open() || suite_unproven;
-                if verification_nudge_allowed(verification_nudges, strong) {
+                // "Do not run anything" binds the gate too: it neither nudges for a suite nor
+                // runs one, and the answer carries the unproven-suite footer instead.
+                let user_forbids = !failed_tests.is_open()
+                    && !failed_tests.has_pending()
+                    && suite_cmd.is_some()
+                    && user_forbids_running(&ctx.current_prompt);
+                if !user_forbids && verification_nudge_allowed(verification_nudges, strong) {
                     let edited_tests = modified_files_in_turn.iter().any(|f| is_test_like_path(f));
                     let msg = verification_nudge_message(
                         highest_verification_level,
@@ -1619,6 +1677,7 @@ pub(crate) fn run_agent_turn(
                         verification_nudges,
                     );
                     verification_nudges += 1;
+                    gate_stat_add(GateStat::Nudge);
                     if !quiet {
                         println!(
                             "\n{}⚡ [SPAVN {}: {:?}]{}",
@@ -1632,10 +1691,67 @@ pub(crate) fn run_agent_turn(
                     append_message(session_file, &nudge);
                     messages.push(nudge);
                     continue;
+                } else if let Some(cmd) = suite_cmd.as_deref().filter(|_| {
+                    !suite_auto_ran
+                        && !failed_tests.is_open()
+                        && !failed_tests.has_pending()
+                        && gate_feature_enabled("SPAVN_GATE_AUTORUN")
+                        && !user_forbids
+                }) {
+                    // The model ignored the nudges. Run the suite ourselves, through the same
+                    // bash gate (access mode, approval, sandbox) as any model command, and hand
+                    // the exact result back as a tool-style message.
+                    suite_auto_ran = true;
+                    gate_stat_add(GateStat::AutoRun);
+                    if !quiet {
+                        println!(
+                            "\n{}⚡ [SPAVN {}: `{}`]{}",
+                            YELLOW,
+                            tr_en("Otomatik test koşusu", "AUTO TEST RUN"),
+                            cmd,
+                            RESET
+                        );
+                    }
+                    let args =
+                        serde_json::json!({ "command": cmd, "timeout_sec": 300 }).to_string();
+                    let cwd_before = if ctx.last_cwd.is_dir() {
+                        ctx.last_cwd.clone()
+                    } else {
+                        ctx.policy.cwd.clone()
+                    };
+                    let out = execute_tool(ctx, "bash", &args);
+                    let out = spavn::spill::clamp_tool_result("bash", out);
+                    let ok = !out.contains("(exit code ")
+                        && !out.contains("<auto_error_context>")
+                        && !tools::has_compiler_or_test_error_signature(&out);
+                    let lvl = failed_tests.observe_with_output(
+                        &args,
+                        ok,
+                        &out,
+                        &modified_files_in_turn,
+                        Some(cwd_before.as_path()),
+                    );
+                    if lvl > highest_verification_level {
+                        highest_verification_level = lvl;
+                    }
+                    let note = ChatMessage::user(format!(
+                        "[SPAVN AUTO TEST RUN — you did not run the suite, so SPAVN ran `{}`]:\n{}\n{}",
+                        cmd,
+                        out,
+                        if failed_tests.is_open() {
+                            "The suite is RED. Fix the cause in the code under test (do not weaken tests), then re-run it."
+                        } else {
+                            "Report this exact result to the user."
+                        }
+                    ));
+                    append_message(session_file, &note);
+                    messages.push(note);
+                    continue;
                 } else {
                     let mut footer = verification_footer(highest_verification_level, &failed_tests);
                     if let Some(cmd) = &suite_cmd {
                         footer.push_str(&suite_unrun_footer(cmd));
+                        gate_stat_add(GateStat::UnprovenFooter);
                     }
                     if let Some(c) = &mut assistant_msg.content {
                         if !c.contains("⚠ ") {
@@ -1655,6 +1771,9 @@ pub(crate) fn run_agent_turn(
             }
         }
 
+        if turn_had_mutations {
+            gate_set_final_green(!failed_tests.is_open() && failed_tests.green_run_seen());
+        }
         if !quiet && (content_started.get() || result.usage.total_tokens > 0) {
             render_assistant_footer(
                 &step_endpoint.key,

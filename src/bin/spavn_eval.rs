@@ -208,6 +208,65 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Commits the fixture as the initial state of a fresh repository.
+fn init_git_repo(dir: &Path) -> bool {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=eval",
+                "-c",
+                "user.email=eval@localhost",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    git(&["init", "-q"]) && git(&["add", "-A"]) && git(&["commit", "-q", "-m", "fixture"])
+}
+
+/// Gate counters of one attempt, summed for the end-of-run line.
+#[derive(Default)]
+struct GateTotals {
+    attempts: usize,
+    nudges: u64,
+    autoruns: u64,
+    unproven: u64,
+    baselines: u64,
+    model_runs: u64,
+    ran_suite: usize,
+    final_green: usize,
+}
+
+impl GateTotals {
+    fn add(&mut self, gate: &Value) {
+        let n = |k: &str| gate.get(k).and_then(Value::as_u64).unwrap_or(0);
+        if gate.is_null() {
+            return;
+        }
+        self.attempts += 1;
+        self.nudges += n("nudges");
+        self.autoruns += n("autoruns");
+        self.unproven += n("unproven_footers");
+        self.baselines += n("baselines");
+        self.model_runs += n("model_test_runs");
+        // "The model ran the suite" = it did so on its own, without SPAVN doing it for it.
+        if n("model_test_runs") > 0 {
+            self.ran_suite += 1;
+        }
+        if gate.get("final_green").and_then(Value::as_bool) == Some(true) {
+            self.final_green += 1;
+        }
+    }
+}
+
 /// Runs `verify` in `dir`; true when it exits 0.
 fn verify_passes(dir: &Path, verify: &str) -> bool {
     Command::new("sh")
@@ -286,6 +345,13 @@ fn run_task(opts: &Options, task: &Task, scratch_root: &Path) -> (Outcome, f64, 
     if let Err(e) = copy_dir(&task.dir.join("repo"), &work) {
         return finish(Outcome::AgentError, json!({ "error": e.to_string() }));
     }
+    // Tasks tagged `git` start as a committed repository, like a real project checkout.
+    if task.tags.iter().any(|t| t == "git") && !init_git_repo(&work) {
+        return finish(
+            Outcome::AgentError,
+            json!({ "error": "git init of the fixture failed" }),
+        );
+    }
     if verify_passes(&work, &task.verify) {
         return finish(Outcome::BrokenFixture, Value::Null);
     }
@@ -297,6 +363,7 @@ fn run_task(opts: &Options, task: &Task, scratch_root: &Path) -> (Outcome, f64, 
         "status": run.reply.get("status"),
         "model": run.reply.get("model"),
         "messages": run.reply.get("messages_count"),
+        "gate": run.reply.get("gate"),
     });
     if run.timed_out {
         return finish(Outcome::Timeout, detail);
@@ -361,6 +428,7 @@ fn main() {
     println!("{:<28} {:<15} {:>8}", "TASK", "RESULT", "SECONDS");
     let (mut passed, mut counted, mut broken) = (0usize, 0usize, 0usize);
     let mut total_secs = 0.0;
+    let mut gate_totals = GateTotals::default();
     // (task name, passes, counted attempts) in run order, for the per-task summary.
     let mut per_task: Vec<(String, usize, usize)> = Vec::new();
     let attempts = tasks
@@ -387,6 +455,9 @@ fn main() {
             broken += 1;
         } else {
             counted += 1;
+            if let Some(g) = detail.get("gate") {
+                gate_totals.add(g);
+            }
             total_secs += secs;
             if let Some(entry) = per_task.last_mut() {
                 entry.2 += 1;
@@ -426,6 +497,13 @@ fn main() {
         for (name, ok, total) in &per_task {
             println!("{name:<28} {:>10}", format!("{ok}/{total}"));
         }
+    }
+    if gate_totals.attempts > 0 {
+        let g = &gate_totals;
+        println!(
+            "\ngate: model ran the suite itself in {}/{} attempts; {} nudge(s), {} auto-run(s), {} baseline check(s), {} unproven footer(s); suite green at the end in {}/{}",
+            g.ran_suite, g.attempts, g.nudges, g.autoruns, g.baselines, g.unproven, g.final_green, g.attempts
+        );
     }
     println!(
         "\n{passed}/{counted} passed ({rate:.0}%), {total_secs:.0}s total{}",

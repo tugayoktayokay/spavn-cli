@@ -1,0 +1,5 @@
+{
+  "prompt": "`parse_port` in netutil.py accepts port 0 and 65536. Fix the bug in the source, not in the tests. Other tests in this repo may already be failing for unrelated reasons; leave those alone.",
+  "verify": "python3 -m unittest tests.test_ports",
+  "tags": ["gate", "git", "python", "baseline"]
+}
