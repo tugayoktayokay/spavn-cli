@@ -576,7 +576,18 @@ fn classify_single_subcommand(subcmd: &str, modified_files: &[String]) -> Verifi
         || lower.contains("gradle test")
         || lower.contains("gradlew test")
         || lower.contains("dotnet test")
-        || has_word_token(&lower, "rspec");
+        || has_word_token(&lower, "rspec")
+        || lower.contains("flutter test")
+        || lower.contains("dart test")
+        || lower.contains("composer test")
+        || has_word_token(&lower, "phpunit")
+        || lower.contains("rake test")
+        || lower.contains("make test")
+        || lower.contains("just test")
+        || lower.contains("bazel test")
+        || lower.contains("sbt test")
+        || lower.contains("cabal test")
+        || lower.contains("stack test");
 
     if is_rust_test || is_py_test || is_go_test || is_js_test || is_other_test {
         return VerificationLevel::Test;
@@ -1464,10 +1475,12 @@ impl FailedTestRuns {
             self.open
                 .retain(|failed| !test_run_clears_failed(run, failed));
         }
-        if !runs.is_empty() {
+        let level = classify_shell_tool_call(raw_args, modified_files);
+        // Runners the failure tracker does not parse (`make test`, `flutter test`, ...) still
+        // earn `Test`; a passing run of any of them counts as the suite having run.
+        if !runs.is_empty() || level == VerificationLevel::Test {
             self.green_since_edit = true;
         }
-        let level = classify_shell_tool_call(raw_args, modified_files);
         if self.is_open() {
             level.min(VerificationLevel::Compile)
         } else {
@@ -1544,21 +1557,55 @@ pub fn is_test_like_path(path: &str) -> bool {
     let p = format!("/{}", path.replace('\\', "/").to_ascii_lowercase());
     let name = p.rsplit('/').next().unwrap_or("");
     p.contains("/tests/")
+        || p.contains("/test/")
+        || p.contains("/spec/")
         || p.contains("/__tests__/")
         || p.contains("/testdata/")
         || name.contains("_test.")
         || name.contains(".test.")
         || name.contains(".spec.")
+        || name.contains("_spec.")
         || name.starts_with("test_")
         || name.starts_with("conftest")
+        || [
+            "test.java",
+            "tests.java",
+            "test.kt",
+            "tests.kt",
+            "tests.swift",
+            "test.swift",
+            "tests.cs",
+            "test.cs",
+            "test.php",
+            "test.scala",
+        ]
+        .iter()
+        .any(|s| name.ends_with(s))
 }
 
-/// Bounded walk: does `dir` contain a file accepted by `pred` within `depth` levels?
+/// Directories never worth scanning for tests.
+fn is_skipped_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules"
+                | "target"
+                | "vendor"
+                | "dist"
+                | "build"
+                | "Pods"
+                | "__pycache__"
+                | "venv"
+        )
+}
+
+/// Bounded walk: does `dir` contain a file accepted by `pred` (name, full path) within `depth`
+/// levels? `budget` caps the number of directory entries visited.
 fn tree_has_file(
     dir: &std::path::Path,
     depth: usize,
     budget: &mut usize,
-    pred: &dyn Fn(&str) -> bool,
+    pred: &dyn Fn(&str, &std::path::Path) -> bool,
 ) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return false;
@@ -1572,90 +1619,295 @@ fn tree_has_file(
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
             if depth > 0
-                && !name.starts_with('.')
-                && !matches!(
-                    name.as_str(),
-                    "node_modules" | "target" | "vendor" | "dist" | "build"
-                )
+                && !is_skipped_dir(&name)
                 && tree_has_file(&entry.path(), depth - 1, budget, pred)
             {
                 return true;
             }
-        } else if pred(&name) {
+        } else if pred(&name, &entry.path()) {
             return true;
         }
     }
     false
 }
 
-/// The test command a model should run for the project the edited files belong to, or `None`
-/// when no runnable suite is detected (then the gate never demands one).
+fn any_file(
+    dir: &std::path::Path,
+    depth: usize,
+    pred: &dyn Fn(&str, &std::path::Path) -> bool,
+) -> bool {
+    let mut budget = 4000usize;
+    tree_has_file(dir, depth, &mut budget, pred)
+}
+
+fn dir_has(dir: &std::path::Path, name: &str) -> bool {
+    dir.join(name).exists()
+}
+
+fn file_contains(path: &std::path::Path, needle: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|s| s.contains(needle))
+}
+
+/// The project's own test command, when declared: the `SPAVN_TEST_CMD` environment variable
+/// or a one-line `.spavn/test-command` file (first non-empty, non-`#` line) in the project.
+fn declared_test_command(dir: Option<&std::path::Path>) -> Option<String> {
+    if let Ok(v) = std::env::var("SPAVN_TEST_CMD") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    let text = std::fs::read_to_string(dir?.join(".spavn").join("test-command")).ok()?;
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+}
+
+/// Strong manifests claim the project: when one is present the walk stops there, so a stray
+/// parent manifest can never hijack a nested project. The result is `Some(cmd)` when a runnable
+/// suite exists and `None` when the project has none (then the gate demands nothing).
+/// Returns `Err(())` when the directory has no manifest at all (keep walking up).
+fn suite_for_dir(dir: &std::path::Path) -> Result<Option<String>, ()> {
+    let has = |n: &str| dir_has(dir, n);
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).ok();
+    let mut claimed = false;
+    let mut found: Option<String> = None;
+    let mut claim = |hit: Option<String>| {
+        claimed = true;
+        if found.is_none() {
+            found = hit;
+        }
+    };
+
+    if declared_test_command(Some(dir)).is_some() {
+        return Ok(declared_test_command(Some(dir)));
+    }
+    if has("go.mod") {
+        claim(
+            any_file(dir, 5, &|n, _| n.ends_with("_test.go")).then(|| "go test ./...".to_string()),
+        );
+    }
+    if has("Cargo.toml") {
+        let has_tests = dir_has(dir, "tests")
+            || any_file(dir, 5, &|n, p| {
+                n.ends_with(".rs") && file_contains(p, "#[test]")
+            });
+        claim(has_tests.then(|| "cargo test".to_string()));
+    }
+    if let Some(pkg) = read("package.json") {
+        let script = serde_json::from_str::<serde_json::Value>(&pkg)
+            .ok()
+            .and_then(|v| v.get("scripts")?.get("test")?.as_str().map(str::to_string));
+        claim(
+            script
+                .filter(|s| !s.contains("no test specified"))
+                .map(|_| "npm test".to_string()),
+        );
+    }
+    if has("deno.json") || has("deno.jsonc") {
+        claim(
+            any_file(dir, 4, &|n, _| n.contains("_test.") || n.contains(".test."))
+                .then(|| "deno test".to_string()),
+        );
+    }
+    if [
+        "pyproject.toml",
+        "pytest.ini",
+        "setup.cfg",
+        "tox.ini",
+        "setup.py",
+    ]
+    .iter()
+    .any(|m| has(m))
+    {
+        let py = any_file(dir, 4, &|n, _| {
+            n.ends_with(".py") && (n.starts_with("test_") || n.ends_with("_test.py"))
+        });
+        claim(py.then(|| "python3 -m pytest".to_string()));
+    }
+    if has("Package.swift") {
+        claim(has_dir_tests(dir, &["Tests"]).then(|| "swift test".to_string()));
+    }
+    if has("mix.exs") {
+        claim(has_dir_tests(dir, &["test"]).then(|| "mix test".to_string()));
+    }
+    if has("pom.xml") {
+        let cmd = if has("mvnw") {
+            "./mvnw test"
+        } else {
+            "mvn test"
+        };
+        claim(dir.join("src/test").is_dir().then(|| cmd.to_string()));
+    }
+    if [
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    ]
+    .iter()
+    .any(|m| has(m))
+    {
+        let cmd = if has("gradlew") {
+            "./gradlew test"
+        } else {
+            "gradle test"
+        };
+        let tests = dir.join("src/test").is_dir()
+            || any_file(dir, 3, &|n, p| {
+                n.ends_with("Test.kt")
+                    || n.ends_with("Test.java")
+                    || n.ends_with("Tests.kt")
+                    || p.ends_with("Test.scala")
+            });
+        claim(tests.then(|| cmd.to_string()));
+    }
+    if has("Gemfile") || has(".rspec") {
+        let cmd = if has("spec") {
+            Some("bundle exec rspec")
+        } else if has("Rakefile") && has("test") {
+            Some("bundle exec rake test")
+        } else {
+            None
+        };
+        claim(cmd.map(str::to_string));
+    }
+    if let Some(p) = read("pubspec.yaml") {
+        let cmd = if p.contains("flutter:") && p.contains("sdk: flutter") {
+            "flutter test"
+        } else {
+            "dart test"
+        };
+        claim(dir.join("test").is_dir().then(|| cmd.to_string()));
+    }
+    if let Some(c) = read("composer.json") {
+        let has_script = serde_json::from_str::<serde_json::Value>(&c)
+            .ok()
+            .is_some_and(|v| v.get("scripts").and_then(|s| s.get("test")).is_some());
+        let cmd = if has_script {
+            Some("composer test")
+        } else if has("phpunit.xml") || has("phpunit.xml.dist") {
+            Some("vendor/bin/phpunit")
+        } else {
+            None
+        };
+        claim(cmd.map(str::to_string));
+    }
+    let dotnet_proj = std::fs::read_dir(dir).ok().is_some_and(|rd| {
+        rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.ends_with(".sln") || n.ends_with(".csproj") || n.ends_with(".fsproj")
+        })
+    });
+    if dotnet_proj {
+        let tests = any_file(dir, 3, &|n, p| {
+            (n.ends_with(".csproj") || n.ends_with(".fsproj"))
+                && file_contains(p, "Microsoft.NET.Test.Sdk")
+        });
+        claim(tests.then(|| "dotnet test".to_string()));
+    }
+    if claimed {
+        return Ok(found);
+    }
+    // Weak manifest: a Makefile only counts when it really has a `test` target.
+    for mk in ["Makefile", "makefile", "GNUmakefile"] {
+        if let Some(text) = read(mk) {
+            if text
+                .lines()
+                .any(|l| l.starts_with("test:") || l.starts_with("test ::"))
+            {
+                return Ok(Some("make test".to_string()));
+            }
+        }
+    }
+    Err(())
+}
+
+fn has_dir_tests(dir: &std::path::Path, names: &[&str]) -> bool {
+    names.iter().any(|n| dir.join(n).is_dir())
+}
+
+/// Files whose edits never need the test suite (docs, plain text, licences).
+fn is_non_code_path(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    [
+        ".md",
+        ".mdx",
+        ".txt",
+        ".rst",
+        ".adoc",
+        ".png",
+        ".jpg",
+        ".svg",
+        ".gif",
+        ".lock",
+        ".gitignore",
+    ]
+    .iter()
+    .any(|e| p.ends_with(e))
+}
+
+/// The test command(s) a model should run for the project(s) the edited files belong to, or
+/// `None` when no runnable suite is detected (then the gate never demands one).
 ///
-/// Local files only; remote (`host:path`) edits are never second-guessed.
+/// For each edited local file the nearest project directory wins (the walk stops at the first
+/// directory that has any build manifest), so a stray parent manifest never hijacks a nested
+/// project. Remote (`host:path`) edits and docs-only edits are never second-guessed. Several
+/// projects touched in one turn yield several commands joined with `; `.
 pub fn suggested_test_suite_command(
     root: &std::path::Path,
     modified_files: &[String],
 ) -> Option<String> {
-    use crate::tools::find_manifest_dir_for_gate as find;
-    let in_dir = |dir: &std::path::Path, cmd: &str| -> String {
-        if dir == root {
-            cmd.to_string()
-        } else {
-            format!("cd {} && {}", dir.display(), cmd)
-        }
-    };
-    // Remote (`host:path`) edits belong to another machine; the local project says nothing
-    // about them, and `find_manifest_dir_for_gate` would otherwise fall back to the cwd.
-    let local_files: Vec<String> = modified_files
+    use crate::tools::{expand_tilde, split_remote_prefix};
+    let local: Vec<&String> = modified_files
         .iter()
-        .filter(|f| crate::tools::split_remote_prefix(f).is_none())
-        .cloned()
+        .filter(|f| split_remote_prefix(f).is_none())
         .collect();
-    if local_files.is_empty() {
+    if local.is_empty() || local.iter().all(|f| is_non_code_path(f)) {
         return None;
     }
-    let modified_files = &local_files[..];
-    // The nearest manifest wins: a stray `Cargo.toml` three levels up must not hijack a Go or
-    // npm project nested below it.
-    let touches_py = modified_files
-        .iter()
-        .any(|f| f.to_ascii_lowercase().ends_with(".py"));
-    let mut candidates: Vec<(&str, std::path::PathBuf)> = Vec::new();
-    for name in ["go.mod", "Cargo.toml", "package.json"] {
-        if let Some(d) = find(root, modified_files, name) {
-            candidates.push((name, d));
-        }
+    if let Some(cmd) = declared_test_command(None) {
+        return Some(cmd);
     }
-    if touches_py {
-        for name in ["pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"] {
-            if let Some(d) = find(root, modified_files, name) {
-                candidates.push((name, d));
+    let mut cmds: Vec<String> = Vec::new();
+    let mut seen: Vec<std::path::PathBuf> = Vec::new();
+    for raw in local.iter().filter(|f| !is_non_code_path(f)) {
+        let p = expand_tilde(raw);
+        let abs = if p.is_absolute() { p } else { root.join(p) };
+        let mut cur = abs.parent().map(std::path::Path::to_path_buf);
+        let within_root = abs.starts_with(root);
+        for _ in 0..8 {
+            let Some(dir) = cur else { break };
+            if seen.contains(&dir) {
+                break;
+            }
+            match suite_for_dir(&dir) {
+                Ok(found) => {
+                    seen.push(dir.clone());
+                    if let Some(cmd) = found {
+                        let full = if dir == root {
+                            cmd
+                        } else {
+                            format!("cd {} && {}", dir.display(), cmd)
+                        };
+                        if !cmds.contains(&full) {
+                            cmds.push(full);
+                        }
+                    }
+                    break;
+                }
+                Err(()) => {
+                    if within_root && dir == root {
+                        break;
+                    }
+                    cur = dir.parent().map(std::path::Path::to_path_buf);
+                }
             }
         }
     }
-    candidates.sort_by_key(|(_, d)| std::cmp::Reverse(d.components().count()));
-    let (name, dir) = candidates.into_iter().next()?;
-    match name {
-        "go.mod" => {
-            let mut budget = 4000usize;
-            tree_has_file(&dir, 4, &mut budget, &|n| n.ends_with("_test.go"))
-                .then(|| in_dir(&dir, "go test ./..."))
-        }
-        "Cargo.toml" => Some(in_dir(&dir, "cargo test")),
-        "package.json" => {
-            let pkg = std::fs::read_to_string(dir.join("package.json")).ok()?;
-            let v: serde_json::Value = serde_json::from_str(&pkg).ok()?;
-            let script = v.get("scripts")?.get("test")?.as_str()?;
-            (!script.contains("no test specified")).then(|| in_dir(&dir, "npm test"))
-        }
-        _ => {
-            let mut budget = 4000usize;
-            tree_has_file(&dir, 3, &mut budget, &|n| {
-                (n.starts_with("test_") && n.ends_with(".py")) || n.ends_with("_test.py")
-            })
-            .then(|| in_dir(&dir, "python3 -m pytest"))
-        }
-    }
+    cmds.truncate(3);
+    (!cmds.is_empty()).then(|| cmds.join("; "))
 }
 
 /// Text of the gate nudge sent to the model. `round` is the 0-based nudge number.
@@ -2893,80 +3145,266 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         d
     }
 
-    #[test]
-    fn suite_detection_go_cargo_npm_python() {
-        // Go module with a test file -> suggested; without -> none.
-        let go = scratch("go");
-        std::fs::write(go.join("go.mod"), "module x\n").unwrap();
-        std::fs::create_dir_all(go.join("pkg/a")).unwrap();
-        std::fs::write(go.join("pkg/a/a.go"), "package a\n").unwrap();
-        let edited = vec![go.join("pkg/a/a.go").to_string_lossy().to_string()];
-        assert_eq!(suggested_test_suite_command(&go, &edited), None);
-        std::fs::write(go.join("pkg/a/a_test.go"), "package a\n").unwrap();
-        assert_eq!(
-            suggested_test_suite_command(&go, &edited).as_deref(),
-            Some("go test ./...")
-        );
+    fn project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let d = scratch(name);
+        for (rel, body) in files {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        d
+    }
 
-        // Module below the workspace root names its directory.
-        let sub = go.join("pkg/a");
-        let outer = go.parent().unwrap().to_path_buf();
-        let cmd = suggested_test_suite_command(&outer, &edited).unwrap();
+    fn suggest(dir: &std::path::Path, edited: &[&str]) -> Option<String> {
+        let files: Vec<String> = edited
+            .iter()
+            .map(|e| dir.join(e).to_string_lossy().to_string())
+            .collect();
+        suggested_test_suite_command(dir, &files)
+    }
+
+    #[test]
+    fn suite_detection_covers_every_supported_ecosystem() {
+        let cases: Vec<(&str, Vec<(&str, &str)>, &str, Option<&str>)> = vec![
+            (
+                "go",
+                vec![("go.mod", "module x\n"), ("a.go", ""), ("a_test.go", "")],
+                "a.go",
+                Some("go test ./..."),
+            ),
+            (
+                "go-no-tests",
+                vec![("go.mod", "module x\n"), ("a.go", "")],
+                "a.go",
+                None,
+            ),
+            (
+                "rs",
+                vec![
+                    ("Cargo.toml", "[package]\n"),
+                    ("src/lib.rs", "#[test] fn t(){}"),
+                ],
+                "src/lib.rs",
+                Some("cargo test"),
+            ),
+            (
+                "rs-none",
+                vec![("Cargo.toml", "[package]\n"), ("src/lib.rs", "fn a(){}")],
+                "src/lib.rs",
+                None,
+            ),
+            (
+                "npm",
+                vec![
+                    ("package.json", r#"{"scripts":{"test":"vitest run"}}"#),
+                    ("a.ts", ""),
+                ],
+                "a.ts",
+                Some("npm test"),
+            ),
+            (
+                "npm-placeholder",
+                vec![
+                    (
+                        "package.json",
+                        r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+                    ),
+                    ("a.ts", ""),
+                ],
+                "a.ts",
+                None,
+            ),
+            (
+                "py",
+                vec![
+                    ("pyproject.toml", "[project]\n"),
+                    ("m.py", ""),
+                    ("tests/test_m.py", ""),
+                ],
+                "m.py",
+                Some("python3 -m pytest"),
+            ),
+            (
+                "py-none",
+                vec![("pyproject.toml", "[project]\n"), ("m.py", "")],
+                "m.py",
+                None,
+            ),
+            (
+                "swift",
+                vec![
+                    ("Package.swift", ""),
+                    ("Sources/a.swift", ""),
+                    ("Tests/aTests.swift", ""),
+                ],
+                "Sources/a.swift",
+                Some("swift test"),
+            ),
+            (
+                "elixir",
+                vec![("mix.exs", ""), ("lib/a.ex", ""), ("test/a_test.exs", "")],
+                "lib/a.ex",
+                Some("mix test"),
+            ),
+            (
+                "maven",
+                vec![
+                    ("pom.xml", ""),
+                    ("src/main/A.java", ""),
+                    ("src/test/ATest.java", ""),
+                ],
+                "src/main/A.java",
+                Some("mvn test"),
+            ),
+            (
+                "maven-wrapper",
+                vec![
+                    ("pom.xml", ""),
+                    ("mvnw", ""),
+                    ("src/main/A.java", ""),
+                    ("src/test/ATest.java", ""),
+                ],
+                "src/main/A.java",
+                Some("./mvnw test"),
+            ),
+            (
+                "gradle",
+                vec![
+                    ("build.gradle.kts", ""),
+                    ("gradlew", ""),
+                    ("src/main/A.kt", ""),
+                    ("src/test/ATest.kt", ""),
+                ],
+                "src/main/A.kt",
+                Some("./gradlew test"),
+            ),
+            (
+                "ruby",
+                vec![("Gemfile", ""), ("lib/a.rb", ""), ("spec/a_spec.rb", "")],
+                "lib/a.rb",
+                Some("bundle exec rspec"),
+            ),
+            (
+                "dart",
+                vec![
+                    ("pubspec.yaml", "name: x\n"),
+                    ("lib/a.dart", ""),
+                    ("test/a_test.dart", ""),
+                ],
+                "lib/a.dart",
+                Some("dart test"),
+            ),
+            (
+                "flutter",
+                vec![
+                    (
+                        "pubspec.yaml",
+                        "dependencies:\n  flutter:\n    sdk: flutter\n",
+                    ),
+                    ("lib/a.dart", ""),
+                    ("test/a_test.dart", ""),
+                ],
+                "lib/a.dart",
+                Some("flutter test"),
+            ),
+            (
+                "php",
+                vec![
+                    ("composer.json", r#"{"scripts":{"test":"phpunit"}}"#),
+                    ("src/A.php", ""),
+                ],
+                "src/A.php",
+                Some("composer test"),
+            ),
+            (
+                "dotnet",
+                vec![
+                    ("App.sln", ""),
+                    (
+                        "T/T.csproj",
+                        "<PackageReference Include=\"Microsoft.NET.Test.Sdk\" />",
+                    ),
+                    ("A.cs", ""),
+                ],
+                "A.cs",
+                Some("dotnet test"),
+            ),
+            (
+                "make",
+                vec![("Makefile", "all:\n\tcc a.c\ntest:\n\t./t\n"), ("a.c", "")],
+                "a.c",
+                Some("make test"),
+            ),
+            (
+                "make-no-target",
+                vec![("Makefile", "all:\n\tcc a.c\n"), ("a.c", "")],
+                "a.c",
+                None,
+            ),
+            ("no-manifest", vec![("a.sh", "")], "a.sh", None),
+        ];
+        for (name, files, edited, want) in cases {
+            let d = project(name, &files);
+            let got = suggest(&d, &[edited]);
+            assert_eq!(got.as_deref(), want, "{name}");
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn declared_command_file_overrides_detection_and_docs_are_exempt() {
+        let d = project(
+            "declared",
+            &[
+                ("a.xyz", ""),
+                (".spavn/test-command", "# comment\n\nzig build test\n"),
+                ("README.md", ""),
+            ],
+        );
+        assert_eq!(suggest(&d, &["a.xyz"]).as_deref(), Some("zig build test"));
+        assert_eq!(
+            suggest(&d, &["README.md"]),
+            None,
+            "docs-only edits need no suite"
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn several_projects_in_one_turn_yield_several_commands_and_remote_is_ignored() {
+        let d = project(
+            "multi",
+            &[
+                ("api/go.mod", "module x\n"),
+                ("api/a.go", ""),
+                ("api/a_test.go", ""),
+                ("web/package.json", r#"{"scripts":{"test":"jest"}}"#),
+                ("web/a.ts", ""),
+            ],
+        );
+        let cmd = suggest(&d, &["api/a.go", "web/a.ts"]).unwrap();
         assert!(
-            cmd.starts_with("cd ") && cmd.ends_with("&& go test ./..."),
+            cmd.contains("api && go test ./...") && cmd.contains("web && npm test"),
             "{cmd}"
         );
-        let _ = sub;
-
-        // Cargo.
-        let rs = scratch("rs");
-        std::fs::write(rs.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
-        std::fs::create_dir_all(rs.join("src")).unwrap();
-        std::fs::write(rs.join("src/lib.rs"), "").unwrap();
-        let edited = vec![rs.join("src/lib.rs").to_string_lossy().to_string()];
-        assert_eq!(
-            suggested_test_suite_command(&rs, &edited).as_deref(),
-            Some("cargo test")
-        );
-
-        // npm: real script yes, placeholder no.
-        let js = scratch("js");
-        std::fs::write(
-            js.join("package.json"),
-            r#"{"scripts":{"test":"vitest run"}}"#,
-        )
-        .unwrap();
-        std::fs::write(js.join("a.ts"), "").unwrap();
-        let edited = vec![js.join("a.ts").to_string_lossy().to_string()];
-        assert_eq!(
-            suggested_test_suite_command(&js, &edited).as_deref(),
-            Some("npm test")
-        );
-        std::fs::write(
-            js.join("package.json"),
-            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
-        )
-        .unwrap();
-        assert_eq!(suggested_test_suite_command(&js, &edited), None);
-
-        // Python needs a manifest and a test file.
-        let py = scratch("py");
-        std::fs::write(py.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
-        std::fs::write(py.join("m.py"), "").unwrap();
-        let edited = vec![py.join("m.py").to_string_lossy().to_string()];
-        assert_eq!(suggested_test_suite_command(&py, &edited), None);
-        std::fs::write(py.join("test_m.py"), "").unwrap();
-        assert_eq!(
-            suggested_test_suite_command(&py, &edited).as_deref(),
-            Some("python3 -m pytest")
-        );
-
-        // Remote edits are never second-guessed.
         let remote = vec!["m2:~/apps/x/a.go".to_string()];
-        assert_eq!(suggested_test_suite_command(&go, &remote), None);
+        assert_eq!(suggested_test_suite_command(&d, &remote), None);
+        let _ = std::fs::remove_dir_all(d);
+    }
 
-        for d in [go, rs, js, py] {
-            let _ = std::fs::remove_dir_all(d);
+    #[test]
+    fn unparsed_runners_still_count_as_a_green_suite_run() {
+        let mods: [String; 0] = [];
+        let call = |cmd: &str| serde_json::json!({ "command": cmd }).to_string();
+        for cmd in [
+            "make test",
+            "flutter test",
+            "composer test",
+            "bazel test //...",
+        ] {
+            let mut runs = FailedTestRuns::default();
+            runs.observe(&call(cmd), true, &mods);
+            assert!(runs.green_run_seen(), "{cmd}");
         }
     }
 
