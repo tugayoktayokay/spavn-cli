@@ -104,6 +104,21 @@ pub(crate) fn is_batchable(name: &str, args_json: &str, ctx: &ToolContext) -> bo
     tools::batch_call_safe(ctx, name, args_json)
 }
 
+/// Feeds a finished background job into the verification state: a test run that went to the
+/// background earns its level only now that its exit is known.
+fn settle_background_test(
+    failed_tests: &mut FailedTestRuns,
+    highest: &mut VerificationLevel,
+    n: &tools::shell::BgJobCompletionNotice,
+) {
+    let level = failed_tests.observe_job_exit(&n.job_id, n.exit_code, n.timed_out, &n.tail_preview);
+    if failed_tests.is_open() {
+        *highest = (*highest).min(VerificationLevel::Compile);
+    } else if level > *highest {
+        *highest = level;
+    }
+}
+
 /// Headless desktop driver: the app sends prompts over the bridge socket, the CLI runs each turn
 /// and streams its events back.
 ///
@@ -304,6 +319,7 @@ pub(crate) fn run_agent_turn(
         if total_turn_steps > 0 {
             let settled_bg = tools::shell::pop_completed_bg_notifications();
             for n in settled_bg {
+                settle_background_test(&mut failed_tests, &mut highest_verification_level, &n);
                 let status_str = if n.timed_out {
                     format!("TIMED OUT (exit {})", n.exit_code)
                 } else {
@@ -971,6 +987,14 @@ pub(crate) fn run_agent_turn(
                         args_summary: summary_for_task.clone(),
                     });
                 }
+                // Where a local shell call starts: it locates the test run it may contain.
+                let shell_cwd_before = (ctx.default_host == "local").then(|| {
+                    if ctx.last_cwd.is_dir() {
+                        ctx.last_cwd.clone()
+                    } else {
+                        ctx.policy.cwd.clone()
+                    }
+                });
                 let (mut tool_output, tool_ms) = if quiet {
                     emit_quiet_progress(
                         "tool",
@@ -1185,11 +1209,22 @@ pub(crate) fn run_agent_turn(
                     let succeeded = !tool_output.contains("(exit code ")
                         && !tool_output.contains("<auto_error_context>")
                         && !tools::has_compiler_or_test_error_signature(&tool_output);
+                    let remote_host =
+                        serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                            .ok()
+                            .and_then(|v| {
+                                ["host", "target"]
+                                    .iter()
+                                    .find_map(|k| v.get(*k).and_then(|h| h.as_str()).map(str::trim))
+                                    .map(|h| !h.is_empty() && h != "local")
+                            })
+                            .unwrap_or(false);
                     let cmd_level = failed_tests.observe_with_output(
                         &tc.function.arguments,
                         succeeded,
                         &tool_output,
                         &modified_files_in_turn,
+                        shell_cwd_before.as_deref().filter(|_| !remote_host),
                     );
                     if cmd_level > highest_verification_level {
                         highest_verification_level = cmd_level;
@@ -1356,6 +1391,7 @@ pub(crate) fn run_agent_turn(
         let post_bg = tools::shell::pop_completed_bg_notifications();
         if !post_bg.is_empty() {
             for n in post_bg {
+                settle_background_test(&mut failed_tests, &mut highest_verification_level, &n);
                 let status_str = if n.timed_out {
                     format!("TIMED OUT (exit {})", n.exit_code)
                 } else {
@@ -1555,22 +1591,24 @@ pub(crate) fn run_agent_turn(
         // (or if the user asked not to run commands), accept the answer and append the factual
         // verification footer.
         if turn_had_mutations {
-            // A smoke/runtime pass is not proof the suite is green; when the project has one
-            // and no test command ran after the last edit, the gate asks for it by name.
-            let suite_cmd = if !failed_tests.green_run_seen() && !failed_tests.is_open() {
-                suggested_test_suite_command(
-                    ctx.effective_workspace_cwd().as_path(),
-                    &modified_files_in_turn,
-                )
-            } else {
+            // A smoke/runtime pass is not proof the suite is green; for every touched project
+            // whose suite no test command covered after the last edit, the gate asks for it
+            // by name. A test run still in the background is not proof either.
+            let suite_cmd = if failed_tests.is_open() {
                 None
+            } else {
+                let root = ctx.effective_workspace_cwd();
+                let unrun = failed_tests
+                    .unsatisfied_suites(&suite_demands(root.as_path(), &modified_files_in_turn));
+                format_suite_demands(root.as_path(), &unrun)
             };
+            let suite_unproven = suite_cmd.is_some() || failed_tests.has_pending();
             if verification_gate_needed(
                 highest_verification_level,
                 failed_tests.is_open(),
-                suite_cmd.is_some(),
+                suite_unproven,
             ) {
-                let strong = failed_tests.is_open() || suite_cmd.is_some();
+                let strong = failed_tests.is_open() || suite_unproven;
                 if verification_nudge_allowed(verification_nudges, strong) {
                     let edited_tests = modified_files_in_turn.iter().any(|f| is_test_like_path(f));
                     let msg = verification_nudge_message(

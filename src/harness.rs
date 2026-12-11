@@ -870,17 +870,217 @@ fn compound_test_subcommand_passed(
     if !saw_non_test_after_test {
         return false;
     }
-    // Verify the output contains an explicit test suite pass marker and zero failures
-    let has_rust_pass = tool_output.contains("test result: ok.") && !tool_output.contains("FAILED");
-    let has_pytest_or_jest_pass = (tool_output.contains(" passed")
-        || tool_output.contains("PASS "))
-        && !tool_output.contains(" failed")
-        && !tool_output.contains("FAIL ");
-    let has_go_pass = tool_output.contains("\nok  \t") && !tool_output.contains("--- FAIL:");
-    let has_node_tap_pass = tool_output.contains("# pass ")
-        && tool_output.contains("# fail 0")
-        && !tool_output.contains("\nnot ok ");
-    has_rust_pass || has_pytest_or_jest_pass || has_go_pass || has_node_tap_pass
+    test_output_verdict(tool_output) == Some(true)
+}
+
+/// Pass/fail as reported by a test runner's own summary lines, independent of the exit status
+/// (which a pipe such as `| tail -5` masks). `None` when no known summary is visible.
+///
+/// Count-based failures (`1 failed`) only count on summary-shaped lines, so a log line like
+/// `retry 2 failed` inside a passing run never turns it red.
+fn test_output_verdict(output: &str) -> Option<bool> {
+    let clean = crate::tools::strip_ansi_codes_for_diag(output);
+    let mut passed = false;
+    for raw in clean.lines() {
+        let line = raw.trim();
+        if line.contains("test result: FAILED")
+            || line.starts_with("--- FAIL:")
+            || line.starts_with("FAIL\t")
+            || line.starts_with("FAIL ")
+            || line == "FAIL"
+            || line.starts_with("FAILED ")
+            || line.starts_with("FAILURES!")
+            || line.starts_with("ERRORS!")
+            || line.starts_with("Failed!")
+            || line.starts_with("BUILD FAILED")
+            || line.ends_with("BUILD FAILURE")
+            || line == "Some tests failed."
+            || line.ends_with(":test FAILED")
+        {
+            return Some(false);
+        }
+        if line.contains("test result: ok.")
+            || line.starts_with("ok  \t")
+            || line.starts_with("ok \t")
+            || line == "PASS"
+            || line.starts_with("PASS ")
+            || line.starts_with("Passed!")
+            || line.starts_with("OK (")
+            || line == "OK"
+            || line.starts_with("BUILD SUCCESSFUL")
+            || line.ends_with("BUILD SUCCESS")
+            || line.contains("All tests passed!")
+        {
+            passed = true;
+        }
+        let lower = line.to_ascii_lowercase();
+        // Node TAP (`node --test`): `# fail 1` / `# pass 9`.
+        if let Some(n) = lower
+            .strip_prefix("# fail ")
+            .and_then(|r| r.trim().parse::<u64>().ok())
+        {
+            if n > 0 {
+                return Some(false);
+            }
+        }
+        if let Some(n) = lower
+            .strip_prefix("# pass ")
+            .and_then(|r| r.trim().parse::<u64>().ok())
+        {
+            passed |= n > 0;
+        }
+        // JUnit-style (Maven surefire): `Tests run: 10, Failures: 1, Errors: 0, Skipped: 0`.
+        if lower.contains("tests run:") && lower.contains("failures:") {
+            let after = |key: &str| -> u64 {
+                lower
+                    .split(key)
+                    .nth(1)
+                    .and_then(|r| {
+                        r.trim_start()
+                            .split(|c: char| !c.is_ascii_digit())
+                            .next()
+                            .and_then(|d| d.parse().ok())
+                    })
+                    .unwrap_or(0)
+            };
+            if after("failures:") > 0 || after("errors:") > 0 {
+                return Some(false);
+            }
+            passed = true;
+            continue;
+        }
+        let toks: Vec<&str> = lower
+            .split(|c: char| c.is_whitespace() || ",;|()[]".contains(c))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let word = |t: &str| t.trim_end_matches(['.', ':', '!']).to_string();
+        // A summary line: pytest's `=== ... ===` banner, a bare `1 failing` (mocha), a
+        // `Tests:` header (jest/vitest), or a second count beside the failure count
+        // (`10 examples, 1 failure`, `10 tests, 1 failure`, `5 runs, ... 1 failures`).
+        let summary_like = lower.starts_with('=')
+            || toks.len() <= 2
+            || lower.starts_with("tests")
+            || toks.windows(2).any(|w| {
+                w[0].parse::<u64>().is_ok()
+                    && matches!(
+                        word(w[1]).as_str(),
+                        "passed"
+                            | "passing"
+                            | "total"
+                            | "test"
+                            | "tests"
+                            | "example"
+                            | "examples"
+                            | "runs"
+                            | "assertions"
+                            | "skipped"
+                            | "pending"
+                    )
+            });
+        for w in toks.windows(2) {
+            let Ok(n) = w[0].parse::<u64>() else { continue };
+            match word(w[1]).as_str() {
+                "failed" | "failing" | "failures" | "failure" | "fail" if summary_like => {
+                    if n > 0 {
+                        return Some(false);
+                    }
+                    passed = true;
+                }
+                "error" | "errors" if lower.starts_with('=') && n > 0 => return Some(false),
+                "passed" | "passing" | "pass" if n > 0 => passed = true,
+                _ => {}
+            }
+        }
+    }
+    passed.then_some(true)
+}
+
+/// Whether `part` (a slice of `cmd` returned by [`split_compound_command`]) feeds a single `|`,
+/// so the shell's exit status belongs to the downstream filter, not to `part`.
+fn pipes_onward(cmd: &str, part: &str) -> bool {
+    let end = part.as_ptr() as usize - cmd.as_ptr() as usize + part.len();
+    let bytes = cmd.as_bytes();
+    bytes.get(end) == Some(&b'|') && bytes.get(end + 1) != Some(&b'|')
+}
+
+/// Directory a shell call's test command runs in: the session cwd before the call, then the
+/// call's `cwd` argument, then the leading `cd` subcommands (`cd api && go test ./...`).
+fn test_run_dir(
+    base: &std::path::Path,
+    parsed: Option<&serde_json::Value>,
+    cmd: &str,
+) -> std::path::PathBuf {
+    let resolve = |from: &std::path::Path, target: &str| -> Option<std::path::PathBuf> {
+        let t = target.trim().trim_matches(|c| c == '"' || c == '\'');
+        if t.is_empty() || t == "-" {
+            return None;
+        }
+        let p = crate::tools::expand_tilde(t);
+        let abs = if p.is_absolute() { p } else { from.join(p) };
+        abs.is_dir().then_some(abs)
+    };
+    let mut dir = base.to_path_buf();
+    if let Some(c) = parsed.and_then(|v| v.get("cwd")).and_then(|v| v.as_str()) {
+        if let Some(d) = resolve(&dir, c) {
+            dir = d;
+        }
+    }
+    for part in split_compound_command(cmd) {
+        let Some(target) = part.trim().strip_prefix("cd ") else {
+            break;
+        };
+        if let Some(d) = resolve(&dir, target) {
+            dir = d;
+        }
+    }
+    dir
+}
+
+/// The project's declared test command that `cmd` runs, if any. A one-line declaration must
+/// start one of the subcommands (so `echo "zig build test"` never counts); a compound
+/// declaration (`cd tests && ./run.sh`) must appear verbatim.
+fn runs_declared_command(cmd: &str, declared: &str) -> bool {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let decl = norm(declared);
+    if decl.is_empty() {
+        return false;
+    }
+    if split_compound_command(declared).len() > 1 {
+        return norm(cmd).contains(&decl);
+    }
+    split_compound_command(cmd).into_iter().any(|part| {
+        let p = norm(strip_env_vars_and_wrappers(part));
+        p == decl || p.starts_with(&format!("{decl} "))
+    })
+}
+
+/// Job id announced by a shell call that went to the background (explicitly or after the
+/// auto-background threshold), so its outcome is not known yet.
+fn background_job_id(output: &str) -> Option<&str> {
+    let (marker, rest) = if let Some(i) = output.find("promoted to background job `") {
+        ("promoted to background job `", &output[i..])
+    } else if output.starts_with("Background job `") && output.contains("` started (PID") {
+        ("Background job `", output)
+    } else {
+        return None;
+    };
+    rest[marker.len()..].split('`').next()
+}
+
+/// `(job id, exit code)` from a `bash` `wait`/`status` report of a finished background job.
+fn finished_job_report(output: &str) -> Option<(&str, i32)> {
+    let rest = output.strip_prefix("Job `")?;
+    let (id, rest) = rest.split_once('`')?;
+    let head = rest.lines().next()?;
+    let code = head
+        .split("status: exited (")
+        .nth(1)?
+        .split(')')
+        .next()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some((id, code))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1413,9 +1613,50 @@ fn test_run_clears_failed(run: &[String], failed: &[String]) -> bool {
 #[derive(Debug, Default)]
 pub struct FailedTestRuns {
     open: Vec<Vec<String>>,
-    /// A test command finished green after the most recent edit. Smoke/runtime checks never
-    /// set this: they prove one path works, not that the rest of the suite still passes.
-    green_since_edit: bool,
+    /// Test commands that finished green after the most recent edit. Smoke/runtime checks
+    /// never land here: they prove one path works, not that the rest of the suite still passes.
+    green: Vec<GreenRun>,
+    /// Test commands that went to the background after the most recent edit; their outcome
+    /// arrives later through a `wait`/`status` report or a completion notice.
+    pending: Vec<PendingRun>,
+}
+
+#[derive(Debug)]
+struct GreenRun {
+    /// Canonical directory the run happened in; `None` when unknown (then it covers any project).
+    dir: Option<std::path::PathBuf>,
+    /// Runner kinds of the run (see [`runner_kind`]).
+    kinds: Vec<String>,
+}
+
+#[derive(Debug)]
+struct PendingRun {
+    job: String,
+    runs: Vec<Vec<String>>,
+    dir: Option<std::path::PathBuf>,
+    /// The test output was piped onward, so a zero exit proves nothing on its own.
+    masked: bool,
+}
+
+/// A test suite the edited files belong to: run `cmd` inside `dir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuiteDemand {
+    pub dir: std::path::PathBuf,
+    pub cmd: String,
+}
+
+/// The ecosystem a test invocation belongs to (`pytest` and `python3 -m pytest` are one kind),
+/// else its runner binary (`make`, `zig`, `run-tests.sh`).
+fn runner_kind<S: AsRef<str>>(tokens: &[S]) -> String {
+    if let Some(eco) = TestEcosystem::from_tokens(tokens) {
+        return format!("{eco:?}");
+    }
+    let first = tokens.first().map(AsRef::as_ref).unwrap_or("");
+    first.rsplit('/').next().unwrap_or(first).to_string()
+}
+
+fn canonical(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
 impl FailedTestRuns {
@@ -1426,21 +1667,38 @@ impl FailedTestRuns {
         succeeded: bool,
         modified_files: &[String],
     ) -> VerificationLevel {
-        self.observe_with_output(raw_args, succeeded, "", modified_files)
+        self.observe_with_output(raw_args, succeeded, "", modified_files, None)
     }
 
     /// Feeds one finished shell call along with its captured output and returns the
     /// verification level it earns. Inspects `tool_output` so that compound commands like
     /// `cargo test && git push` where `cargo test` passed (`test result: ok.`) and `git push`
-    /// failed do not falsely poison `FailedTestRuns`.
+    /// failed do not falsely poison `FailedTestRuns`, and so that a runner's own summary
+    /// decides when a pipe (`pytest | tail -5`) masks its exit status.
+    ///
+    /// `cwd` is the session directory before the call; it locates the run (and the project's
+    /// `.spavn/test-command`). `None` leaves the run unlocated: it then covers every project.
     pub fn observe_with_output(
         &mut self,
         raw_args: &str,
         succeeded: bool,
         tool_output: &str,
         modified_files: &[String],
+        cwd: Option<&std::path::Path>,
     ) -> VerificationLevel {
         let (cmd, parsed) = shell_command_text(raw_args);
+        if cmd.trim().is_empty() {
+            if let Some((job, code)) = finished_job_report(tool_output) {
+                return self.observe_job_exit(job, code, false, tool_output);
+            }
+            if let Some(job) = tool_output
+                .strip_prefix("Killed background job `")
+                .and_then(|r| r.split('`').next())
+            {
+                self.pending.retain(|p| p.job != job);
+                return VerificationLevel::None;
+            }
+        }
         if let Some(ref v) = parsed {
             if let Some(lang) = v.get("lang").and_then(|x| x.as_str()) {
                 if matches!(
@@ -1459,11 +1717,60 @@ impl FailedTestRuns {
                 }
             }
         }
-        let runs = test_invocations(&cmd, modified_files);
-        let tests_effectively_succeeded = succeeded
-            || (!runs.is_empty()
-                && compound_test_subcommand_passed(&cmd, tool_output, modified_files));
-        if !tests_effectively_succeeded {
+        let run_dir = cwd.map(|base| test_run_dir(base, parsed.as_ref(), &cmd));
+        let mut runs = test_invocations(&cmd, modified_files);
+        let mut level = classify_shell_tool_call(raw_args, modified_files);
+        let declared = declared_test_command_near(run_dir.as_deref())
+            .filter(|decl| runs_declared_command(&cmd, decl));
+        if let Some(decl) = &declared {
+            let tokens = normalize_test_tokens(strip_env_vars_and_wrappers(decl));
+            if !tokens.is_empty() && !runs.contains(&tokens) {
+                runs.push(tokens);
+            }
+            level = level.max(VerificationLevel::Test);
+        }
+        let is_test = !runs.is_empty() || level == VerificationLevel::Test;
+        if !is_test {
+            return if succeeded && !self.is_open() {
+                level
+            } else if succeeded {
+                level.min(VerificationLevel::Compile)
+            } else {
+                VerificationLevel::None
+            };
+        }
+        // A test piped into a filter (`| tail`, `| grep`) exits with the filter's status: only
+        // the runner's own summary can say whether it passed.
+        let masked = !cmd.contains("pipefail")
+            && split_compound_command(&cmd).into_iter().any(|part| {
+                (classify_single_subcommand(part, modified_files) == VerificationLevel::Test
+                    || declared
+                        .as_deref()
+                        .is_some_and(|d| runs_declared_command(part, d)))
+                    && pipes_onward(&cmd, part)
+            });
+        if let Some(job) = background_job_id(tool_output) {
+            self.pending.push(PendingRun {
+                job: job.to_string(),
+                runs,
+                dir: run_dir.as_deref().map(canonical),
+                masked,
+            });
+            return VerificationLevel::None;
+        }
+        let passed = if !succeeded {
+            compound_test_subcommand_passed(&cmd, tool_output, modified_files)
+        } else {
+            // A red summary wins over a zero exit (`pytest || true`, `pytest | tail`).
+            match test_output_verdict(tool_output) {
+                Some(v) => v,
+                // Masked and no summary: neither green nor red is known, so the gate keeps
+                // asking for a visible run.
+                None if masked => return VerificationLevel::None,
+                None => true,
+            }
+        };
+        if !passed {
             for run in runs {
                 if !self.open.contains(&run) {
                     self.open.push(run);
@@ -1471,16 +1778,7 @@ impl FailedTestRuns {
             }
             return VerificationLevel::None;
         }
-        for run in &runs {
-            self.open
-                .retain(|failed| !test_run_clears_failed(run, failed));
-        }
-        let level = classify_shell_tool_call(raw_args, modified_files);
-        // Runners the failure tracker does not parse (`make test`, `flutter test`, ...) still
-        // earn `Test`; a passing run of any of them counts as the suite having run.
-        if !runs.is_empty() || level == VerificationLevel::Test {
-            self.green_since_edit = true;
-        }
+        self.record_green(&runs, run_dir.as_deref());
         if self.is_open() {
             level.min(VerificationLevel::Compile)
         } else {
@@ -1488,18 +1786,103 @@ impl FailedTestRuns {
         }
     }
 
+    /// Settles a background test run once its job exits (from a `wait`/`status` report or a
+    /// completion notice) and returns the verification level it earns. Unknown jobs and jobs
+    /// already settled earn nothing; a timeout settles the job without a verdict.
+    pub fn observe_job_exit(
+        &mut self,
+        job_id: &str,
+        exit_code: i32,
+        timed_out: bool,
+        output: &str,
+    ) -> VerificationLevel {
+        let Some(i) = self.pending.iter().position(|p| p.job == job_id) else {
+            return VerificationLevel::None;
+        };
+        let run = self.pending.remove(i);
+        if timed_out {
+            return VerificationLevel::None;
+        }
+        let verdict = if exit_code != 0 {
+            Some(false)
+        } else if run.masked {
+            test_output_verdict(output)
+        } else {
+            Some(true)
+        };
+        match verdict {
+            None => return VerificationLevel::None,
+            Some(false) => {
+                for r in run.runs {
+                    if !self.open.contains(&r) {
+                        self.open.push(r);
+                    }
+                }
+                return VerificationLevel::None;
+            }
+            Some(true) => {}
+        }
+        self.record_green(&run.runs, run.dir.as_deref());
+        if self.is_open() {
+            VerificationLevel::Compile
+        } else {
+            VerificationLevel::Test
+        }
+    }
+
+    fn record_green(&mut self, runs: &[Vec<String>], dir: Option<&std::path::Path>) {
+        for run in runs {
+            self.open
+                .retain(|failed| !test_run_clears_failed(run, failed));
+        }
+        // Runners the failure tracker does not parse (`make test`, `flutter test`, ...) still
+        // earn `Test`; a passing run of any of them counts as the suite having run.
+        self.green.push(GreenRun {
+            dir: dir.map(canonical),
+            kinds: runs.iter().map(|r| runner_kind(r)).collect(),
+        });
+    }
+
     pub fn is_open(&self) -> bool {
         !self.open.is_empty()
     }
 
-    /// An edit invalidates every earlier green run as proof for the new code.
+    /// An edit invalidates every earlier green run, and every still-running one, as proof for
+    /// the new code.
     pub fn note_mutation(&mut self) {
-        self.green_since_edit = false;
+        self.green.clear();
+        self.pending.clear();
     }
 
     /// True when a test command passed after the last edit of this turn.
     pub fn green_run_seen(&self) -> bool {
-        self.green_since_edit
+        !self.green.is_empty()
+    }
+
+    /// True while a test run started after the last edit is still running in the background.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// The suites in `demands` no green run since the last edit covers. A run covers a suite
+    /// when it ran inside the suite's project, or in a parent directory with the same kind of
+    /// runner (a workspace-root `cargo test` covers a member crate; a root `cargo test` never
+    /// covers a nested Go module). An unlocated run covers every suite.
+    pub fn unsatisfied_suites(&self, demands: &[SuiteDemand]) -> Vec<SuiteDemand> {
+        demands
+            .iter()
+            .filter(|d| {
+                let want = canonical(&d.dir);
+                let kind = runner_kind(&d.cmd.split_whitespace().collect::<Vec<_>>());
+                !self.green.iter().any(|g| match &g.dir {
+                    None => true,
+                    Some(dir) => {
+                        dir.starts_with(&want) || (want.starts_with(dir) && g.kinds.contains(&kind))
+                    }
+                })
+            })
+            .cloned()
+            .collect()
     }
 
     /// The still-failing commands, joined for a gate message (`cargo test; pytest`).
@@ -1509,6 +1892,15 @@ impl FailedTestRuns {
             .map(|r| r.join(" "))
             .collect::<Vec<_>>()
             .join("; ")
+    }
+
+    /// The background test jobs still running, for a gate message (`bg_1`, `bg_2`).
+    pub fn describe_pending(&self) -> String {
+        self.pending
+            .iter()
+            .map(|p| format!("`{}`", p.job))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -1522,7 +1914,14 @@ pub fn verification_footer(level: VerificationLevel, failed: &FailedTestRuns) ->
         );
     }
     let (badge_tr, badge_en) = level.display_badge_tr_en();
-    format!("\n\n⚠ Doğrulama: {badge_tr} / Verification: {badge_en}")
+    let mut footer = format!("\n\n⚠ Doğrulama: {badge_tr} / Verification: {badge_en}");
+    if failed.has_pending() {
+        footer.push_str(&format!(
+            "\n⚠ Test hâlâ arka planda koşuyor / Test run still running in the background: {}",
+            failed.describe_pending()
+        ));
+    }
+    footer
 }
 
 /// Verification nudges allowed per turn when the evidence is actionable (a red test or a
@@ -1646,6 +2045,17 @@ fn dir_has(dir: &std::path::Path, name: &str) -> bool {
 
 fn file_contains(path: &std::path::Path, needle: &str) -> bool {
     std::fs::read_to_string(path).is_ok_and(|s| s.contains(needle))
+}
+
+/// The declared test command governing `dir`: `SPAVN_TEST_CMD`, else the nearest
+/// `.spavn/test-command` in `dir` or one of its ancestors.
+fn declared_test_command_near(dir: Option<&std::path::Path>) -> Option<String> {
+    let Some(dir) = dir else {
+        return declared_test_command(None);
+    };
+    dir.ancestors()
+        .take(8)
+        .find_map(|d| declared_test_command(Some(d)))
 }
 
 /// The project's own test command, when declared: the `SPAVN_TEST_CMD` environment variable
@@ -1848,29 +2258,28 @@ fn is_non_code_path(path: &str) -> bool {
     .any(|e| p.ends_with(e))
 }
 
-/// The test command(s) a model should run for the project(s) the edited files belong to, or
-/// `None` when no runnable suite is detected (then the gate never demands one).
+/// The test suites of the project(s) the edited files belong to; empty when no runnable suite
+/// is detected (then the gate never demands one).
 ///
 /// For each edited local file the nearest project directory wins (the walk stops at the first
 /// directory that has any build manifest), so a stray parent manifest never hijacks a nested
-/// project. Remote (`host:path`) edits and docs-only edits are never second-guessed. Several
-/// projects touched in one turn yield several commands joined with `; `.
-pub fn suggested_test_suite_command(
-    root: &std::path::Path,
-    modified_files: &[String],
-) -> Option<String> {
+/// project. Remote (`host:path`) edits and docs-only edits are never second-guessed.
+pub fn suite_demands(root: &std::path::Path, modified_files: &[String]) -> Vec<SuiteDemand> {
     use crate::tools::{expand_tilde, split_remote_prefix};
     let local: Vec<&String> = modified_files
         .iter()
         .filter(|f| split_remote_prefix(f).is_none())
         .collect();
     if local.is_empty() || local.iter().all(|f| is_non_code_path(f)) {
-        return None;
+        return Vec::new();
     }
     if let Some(cmd) = declared_test_command(None) {
-        return Some(cmd);
+        return vec![SuiteDemand {
+            dir: root.to_path_buf(),
+            cmd,
+        }];
     }
-    let mut cmds: Vec<String> = Vec::new();
+    let mut demands: Vec<SuiteDemand> = Vec::new();
     let mut seen: Vec<std::path::PathBuf> = Vec::new();
     for raw in local.iter().filter(|f| !is_non_code_path(f)) {
         let p = expand_tilde(raw);
@@ -1886,14 +2295,7 @@ pub fn suggested_test_suite_command(
                 Ok(found) => {
                     seen.push(dir.clone());
                     if let Some(cmd) = found {
-                        let full = if dir == root {
-                            cmd
-                        } else {
-                            format!("cd {} && {}", dir.display(), cmd)
-                        };
-                        if !cmds.contains(&full) {
-                            cmds.push(full);
-                        }
+                        demands.push(SuiteDemand { dir, cmd });
                     }
                     break;
                 }
@@ -1904,6 +2306,23 @@ pub fn suggested_test_suite_command(
                     cur = dir.parent().map(std::path::Path::to_path_buf);
                 }
             }
+        }
+    }
+    demands
+}
+
+/// The command line(s) naming `demands` for the model: `cd <dir> && <cmd>` outside `root`, at
+/// most three, joined with `; `. `None` when nothing is demanded.
+pub fn format_suite_demands(root: &std::path::Path, demands: &[SuiteDemand]) -> Option<String> {
+    let mut cmds: Vec<String> = Vec::new();
+    for d in demands {
+        let full = if d.dir == root {
+            d.cmd.clone()
+        } else {
+            format!("cd {} && {}", d.dir.display(), d.cmd)
+        };
+        if !cmds.contains(&full) {
+            cmds.push(full);
         }
     }
     cmds.truncate(3);
@@ -1943,9 +2362,16 @@ pub fn verification_nudge_message(
         m.push_str(TAIL);
         return m;
     }
+    if failed.has_pending() {
+        return format!(
+            "[SPAVN VERIFICATION GATE]: The test run you started is still running in the background ({}). Its result is not known yet. Wait for it with `bash({{\"op\":\"wait\",\"job_id\":\"<id>\"}})` and report the exact result before finishing. {}",
+            failed.describe_pending(),
+            TAIL
+        );
+    }
     if let Some(cmd) = suite_cmd {
         return format!(
-            "[SPAVN VERIFICATION GATE]: File(s) were modified, and observed verification level is: {}. A smoke or runtime check does not replace the project's test suite: it proves one path while neighbouring tests can still break. Run `{}` now and report the exact result. Fix any failure in the code under test; do not weaken tests. {}",
+            "[SPAVN VERIFICATION GATE]: File(s) were modified, and observed verification level is: {}. A smoke or runtime check does not replace the project's test suite: it proves one path while neighbouring tests can still break. Run `{}` now and report the exact result. Keep its pass/fail summary visible: do not pipe it through `head` or `grep`. Fix any failure in the code under test; do not weaken tests. {}",
             tr_en(
                 "yalnızca smoke/çalışma doğrulaması yapıldı, projenin test paketi hiç koşulmadı",
                 "smoke/runtime check only, the project's test suite was never run after your edits",
@@ -2459,6 +2885,7 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
                 false,
                 compound_out,
                 &mods,
+                None,
             ),
             VerificationLevel::Test
         );
@@ -3160,7 +3587,7 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
             .iter()
             .map(|e| dir.join(e).to_string_lossy().to_string())
             .collect();
-        suggested_test_suite_command(dir, &files)
+        format_suite_demands(dir, &suite_demands(dir, &files))
     }
 
     #[test]
@@ -3388,7 +3815,7 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
             "{cmd}"
         );
         let remote = vec!["m2:~/apps/x/a.go".to_string()];
-        assert_eq!(suggested_test_suite_command(&d, &remote), None);
+        assert!(suite_demands(&d, &remote).is_empty());
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -3450,9 +3877,311 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         std::fs::write(inner.join("a.go"), "package a\n").unwrap();
         std::fs::write(inner.join("a_test.go"), "package a\n").unwrap();
         let edited = vec![inner.join("a.go").to_string_lossy().to_string()];
-        let cmd = suggested_test_suite_command(&outer, &edited).unwrap();
+        let cmd = format_suite_demands(&outer, &suite_demands(&outer, &edited)).unwrap();
         assert!(cmd.ends_with("&& go test ./..."), "{cmd}");
         assert!(cmd.contains("svc"), "{cmd}");
         let _ = std::fs::remove_dir_all(outer);
+    }
+
+    fn shell(cmd: &str) -> String {
+        serde_json::json!({ "command": cmd }).to_string()
+    }
+
+    #[test]
+    fn piped_test_run_is_judged_by_the_runner_summary() {
+        let mods: [String; 0] = [];
+        // Red pytest masked by `| tail` (exit 0, no compiler signature) stays red.
+        let mut runs = FailedTestRuns::default();
+        let red = "FAILED tests/test_m.py::test_x - assert 1 == 2\n========= 1 failed, 9 passed in 0.12s =========";
+        let lvl = runs.observe_with_output(
+            &shell("python3 -m pytest | tail -5"),
+            true,
+            red,
+            &mods,
+            None,
+        );
+        assert_eq!(lvl, VerificationLevel::None);
+        assert!(runs.is_open() && !runs.green_run_seen());
+
+        // Same pipe, green summary: green.
+        let mut runs = FailedTestRuns::default();
+        let green = "========= 10 passed in 0.12s =========";
+        runs.observe_with_output(
+            &shell("python3 -m pytest | tail -5"),
+            true,
+            green,
+            &mods,
+            None,
+        );
+        assert!(runs.green_run_seen() && !runs.is_open());
+
+        // Pipe with the summary cut off: neither green nor red.
+        let mut runs = FailedTestRuns::default();
+        runs.observe_with_output(
+            &shell("npm test | head -20"),
+            true,
+            "> vitest run\n",
+            &mods,
+            None,
+        );
+        assert!(!runs.green_run_seen() && !runs.is_open());
+
+        // `|| true` swallows the exit; the jest summary still says red.
+        let mut runs = FailedTestRuns::default();
+        let jest = "Tests:       1 failed, 41 passed, 42 total";
+        runs.observe_with_output(&shell("npx jest || true"), true, jest, &mods, None);
+        assert!(runs.is_open());
+
+        // `set -o pipefail` keeps the exit status honest: no summary needed.
+        let mut runs = FailedTestRuns::default();
+        runs.observe_with_output(
+            &shell("set -o pipefail; go test ./... | tail -3"),
+            true,
+            "",
+            &mods,
+            None,
+        );
+        assert!(runs.green_run_seen());
+
+        // Log noise inside a passing run never turns it red.
+        let mut runs = FailedTestRuns::default();
+        let noisy = "retry 2 failed, reconnecting\n========= 12 passed in 1.02s =========";
+        runs.observe_with_output(&shell("pytest | tail -40"), true, noisy, &mods, None);
+        assert!(runs.green_run_seen() && !runs.is_open());
+    }
+
+    #[test]
+    fn summary_verdicts_across_runners() {
+        let red = [
+            "test result: FAILED. 3 passed; 1 failed; 0 ignored",
+            "--- FAIL: TestX (0.00s)\nFAIL\tgithub.com/x/y\t0.01s",
+            "Tests run: 10, Failures: 1, Errors: 0, Skipped: 0",
+            "10 examples, 1 failure",
+            "  3 passing (12ms)\n  1 failing",
+            "# pass 9\n# fail 1",
+            "Failed!  - Failed:     1, Passed:    41, Skipped:     0, Total:    42",
+            "FAILURES!\nTests: 5, Assertions: 9, Failures: 1.",
+        ];
+        for out in red {
+            assert_eq!(test_output_verdict(out), Some(false), "{out}");
+        }
+        let green = [
+            "test result: ok. 461 passed; 0 failed; 0 ignored",
+            "ok  \tgithub.com/x/y\t0.01s",
+            "Tests:       42 passed, 42 total",
+            "Tests run: 10, Failures: 0, Errors: 0, Skipped: 0",
+            "10 examples, 0 failures",
+            "OK (5 tests, 9 assertions)",
+            "00:02 +12: All tests passed!",
+        ];
+        for out in green {
+            assert_eq!(test_output_verdict(out), Some(true), "{out}");
+        }
+        assert_eq!(test_output_verdict("compiling...\nretry 2 failed"), None);
+    }
+
+    #[test]
+    fn background_test_run_counts_only_after_its_job_exits() {
+        let mods: [String; 0] = [];
+        let promoted = "collected 40 items\n\n[SPAVN Auto-Background: Command still running after 60s → promoted to background job `bg_3` (PID 1, hard timeout: disabled). Output is streaming to `/tmp/l`]";
+
+        let mut runs = FailedTestRuns::default();
+        let lvl =
+            runs.observe_with_output(&shell("python3 -m pytest"), true, promoted, &mods, None);
+        assert_eq!(lvl, VerificationLevel::None);
+        assert!(!runs.green_run_seen() && runs.has_pending());
+        // A `wait` that reports a clean exit turns it green.
+        let report = "Job `bg_3` (PID 1) — status: exited (0), elapsed: 75s, log: `/tmp/l`\n--- tail (last 80 lines) ---\n==== 40 passed in 74s ====";
+        let lvl = runs.observe_with_output(
+            r#"{"op":"wait","job_id":"bg_3"}"#,
+            true,
+            report,
+            &mods,
+            None,
+        );
+        assert_eq!(lvl, VerificationLevel::Test);
+        assert!(runs.green_run_seen() && !runs.has_pending());
+
+        // A completion notice with a non-zero exit opens a failure.
+        let mut runs = FailedTestRuns::default();
+        runs.observe_with_output(&shell("python3 -m pytest"), true, promoted, &mods, None);
+        runs.observe_job_exit("bg_3", 1, false, "==== 1 failed, 39 passed ====");
+        assert!(runs.is_open() && !runs.has_pending());
+
+        // An edit while it runs voids it; a later report for it earns nothing.
+        let mut runs = FailedTestRuns::default();
+        runs.observe_with_output(&shell("python3 -m pytest"), true, promoted, &mods, None);
+        runs.note_mutation();
+        assert_eq!(
+            runs.observe_job_exit("bg_3", 0, false, ""),
+            VerificationLevel::None
+        );
+        assert!(!runs.green_run_seen());
+
+        // Explicit `background: true` launch is pending too; killing it drops it.
+        let mut runs = FailedTestRuns::default();
+        let started = "Background job `bg_4` started (PID: 9). Output is streaming to `/tmp/l4`";
+        runs.observe_with_output(&shell("cargo test"), true, started, &mods, None);
+        assert!(runs.has_pending());
+        runs.observe_with_output(
+            r#"{"op":"kill","job_id":"bg_4"}"#,
+            true,
+            "Killed background job `bg_4` (PID 9).",
+            &mods,
+            None,
+        );
+        assert!(!runs.has_pending() && !runs.green_run_seen());
+    }
+
+    #[test]
+    fn declared_test_command_counts_as_the_suite_run() {
+        let d = project(
+            "declared-run",
+            &[
+                (".spavn/test-command", "zig build test\n"),
+                ("src/a.zig", ""),
+            ],
+        );
+        let mods = vec![d.join("src/a.zig").to_string_lossy().to_string()];
+        let demands = suite_demands(&d, &mods);
+        assert_eq!(demands.len(), 1);
+
+        // Echoing the command is not running it.
+        let mut runs = FailedTestRuns::default();
+        runs.observe_with_output(
+            &shell("echo zig build test"),
+            true,
+            "zig build test",
+            &mods,
+            Some(&d),
+        );
+        assert_eq!(runs.unsatisfied_suites(&demands).len(), 1);
+
+        // Running it from a subdirectory of the project counts.
+        let sub = d.join("src");
+        let lvl = runs.observe_with_output(
+            &shell("zig build test --summary all"),
+            true,
+            "Build Summary: 3/3 steps succeeded",
+            &mods,
+            Some(&sub),
+        );
+        assert_eq!(lvl, VerificationLevel::Test);
+        assert!(runs.unsatisfied_suites(&demands).is_empty());
+
+        // A red declared run stays open until it is re-run green.
+        let mut runs = FailedTestRuns::default();
+        runs.observe_with_output(
+            &shell("zig build test"),
+            false,
+            "error: 1 test failed\n(exit code 1)",
+            &mods,
+            Some(&d),
+        );
+        assert!(runs.is_open());
+        runs.observe_with_output(&shell("zig build test"), true, "", &mods, Some(&d));
+        assert!(!runs.is_open() && runs.green_run_seen());
+
+        // A script declaration works the same way.
+        let s = project(
+            "declared-script",
+            &[
+                (".spavn/test-command", "./scripts/run-tests.sh\n"),
+                ("a.lua", ""),
+            ],
+        );
+        let smods = vec![s.join("a.lua").to_string_lossy().to_string()];
+        let sd = suite_demands(&s, &smods);
+        let mut runs = FailedTestRuns::default();
+        runs.observe_with_output(
+            &shell("./scripts/run-tests.sh"),
+            true,
+            "all good",
+            &smods,
+            Some(&s),
+        );
+        assert!(runs.unsatisfied_suites(&sd).is_empty());
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(s);
+    }
+
+    #[test]
+    fn each_touched_project_needs_its_own_green_run() {
+        let d = project(
+            "multi-run",
+            &[
+                ("api/go.mod", "module x\n"),
+                ("api/a.go", ""),
+                ("api/a_test.go", ""),
+                ("web/package.json", r#"{"scripts":{"test":"jest"}}"#),
+                ("web/a.ts", ""),
+            ],
+        );
+        let mods: Vec<String> = ["api/a.go", "web/a.ts"]
+            .iter()
+            .map(|f| d.join(f).to_string_lossy().to_string())
+            .collect();
+        let demands = suite_demands(&d, &mods);
+        assert_eq!(demands.len(), 2);
+
+        let mut runs = FailedTestRuns::default();
+        runs.observe_with_output(
+            &shell("cd api && go test ./..."),
+            true,
+            "ok  \tx\t0.1s",
+            &mods,
+            Some(&d),
+        );
+        let left = runs.unsatisfied_suites(&demands);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].cmd, "npm test");
+        assert!(format_suite_demands(&d, &left)
+            .unwrap()
+            .ends_with("web && npm test"));
+
+        // A root run of the wrong ecosystem does not cover a nested project.
+        runs.observe_with_output(
+            &shell("go test ./..."),
+            true,
+            "ok  \tx\t0.1s",
+            &mods,
+            Some(&d),
+        );
+        assert_eq!(runs.unsatisfied_suites(&demands).len(), 1);
+
+        // The call's own `cwd` argument locates the run.
+        let call = serde_json::json!({"command": "npm test", "cwd": "web"}).to_string();
+        runs.observe_with_output(
+            &call,
+            true,
+            "Tests:       3 passed, 3 total",
+            &mods,
+            Some(&d),
+        );
+        assert!(runs.unsatisfied_suites(&demands).is_empty());
+
+        // A workspace-root run of the same ecosystem covers a member crate.
+        let w = project(
+            "ws-run",
+            &[
+                ("Cargo.toml", "[workspace]\nmembers=[\"core\"]\n"),
+                ("core/Cargo.toml", "[package]\n"),
+                ("core/src/lib.rs", "#[test] fn t(){}"),
+            ],
+        );
+        let wmods = vec![w.join("core/src/lib.rs").to_string_lossy().to_string()];
+        let wd = suite_demands(&w, &wmods);
+        assert_eq!(wd.len(), 1);
+        let mut runs = FailedTestRuns::default();
+        runs.observe_with_output(
+            &shell("cargo test"),
+            true,
+            "test result: ok. 1 passed; 0 failed",
+            &wmods,
+            Some(&w),
+        );
+        assert!(runs.unsatisfied_suites(&wd).is_empty());
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(w);
     }
 }
