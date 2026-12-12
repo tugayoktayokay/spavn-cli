@@ -662,7 +662,7 @@ pub fn interactive_provider_login(preselected_provider: Option<&str>) -> Option<
             c.local_base_url = Some(b);
             c.local_discovery_url = Some(d);
         });
-        let discovered = crate::router::discover_local_models(&disc_url, true);
+        let discovered = crate::router::discover_local_models(&disc_url, true).into_models();
         println!(
             "{}╰─ ✅ {}: {}{}{}",
             CYAN,

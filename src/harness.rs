@@ -11,6 +11,8 @@
 //! loop, since callers reference these constants by name.
 
 use crate::spavn_engine::AgentPhase;
+pub mod tamper;
+pub mod worktree;
 
 /// Local-model context guard: max read-only file reads executed per agent turn. Beyond this
 /// budget the turn stops dispatching reads and asks the model to analyze what it already
@@ -874,6 +876,87 @@ fn compound_test_subcommand_passed(
     test_output_verdict(tool_output) == Some(true)
 }
 
+/// Flags that make a test runner list, collect or only build tests instead of running them,
+/// or run only an incidental subset (`go test -list`, `pytest --collect-only`/`--lf`,
+/// `cargo test --no-run`/`--ignored`, `jest --listTests`/`--onlyChanged`). Such a command can
+/// exit 0 without executing the suite.
+///
+/// Judged on the command text: normalization drops these flags as non-narrowing.
+fn test_command_does_not_run(cleaned: &str) -> bool {
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    let first = tokens
+        .first()
+        .map(|t| t.rsplit('/').next().unwrap_or(t))
+        .unwrap_or("");
+    let has = |f: &str| {
+        tokens
+            .iter()
+            .any(|t| *t == f || t.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+    };
+    match first {
+        "go" => has("-list") || has("-c"),
+        "cargo" => has("--no-run") || has("--list"),
+        _ => [
+            "--collect-only",
+            "--co",
+            "--setup-plan",
+            "--fixtures",
+            "--lf",
+            "--last-failed",
+            "--sw",
+            "--stepwise",
+            "--listTests",
+            "--list-tests",
+            "--list",
+            "--onlyChanged",
+            "--changedSince",
+            "--if-present",
+            "--version",
+            "--help",
+        ]
+        .iter()
+        .any(|f| has(f)),
+    }
+}
+
+/// True when the output says the runner executed no test at all (`[no tests to run]`,
+/// `no tests ran`, `No tests found`, `collected 0 items`, or every cargo `test result:` line at
+/// 0 passed / 0 failed). A zero exit then proves nothing.
+fn output_ran_no_tests(output: &str) -> bool {
+    let lower = crate::tools::strip_ansi_codes_for_diag(output).to_ascii_lowercase();
+    let says_none = [
+        "no tests ran",
+        "no tests found",
+        "[no tests to run]",
+        "collected 0 items",
+        "ran 0 tests",
+        "0 passing",
+        "tests: 0 total",
+        "no test files found",
+        "# tests 0",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if says_none {
+        // A package that did run tests next to one that matched none is still a run.
+        let ran_some = lower.lines().any(|l| {
+            let l = l.trim();
+            ((l.starts_with("ok  \t") || l.starts_with("ok \t"))
+                && !l.contains("[no tests to run]"))
+                || l.split(|c: char| c.is_whitespace() || c == ',')
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|w| w[0].parse::<u64>().is_ok_and(|n| n > 0) && w[1].starts_with("pass"))
+        });
+        return !ran_some;
+    }
+    let mut results = lower
+        .lines()
+        .filter(|l| l.contains("test result:"))
+        .peekable();
+    results.peek().is_some() && results.all(|l| l.contains(" 0 passed") && l.contains(" 0 failed"))
+}
+
 /// Pass/fail as reported by a test runner's own summary lines, independent of the exit status
 /// (which a pipe such as `| tail -5` masks). `None` when no known summary is visible.
 ///
@@ -994,6 +1077,71 @@ fn test_output_verdict(output: &str) -> Option<bool> {
         }
     }
     passed.then_some(true)
+}
+
+/// `cargo test --lib`/`--bins`/`--doc`/`--examples`/`--benches` run one kind of target and
+/// skip the rest (integration tests in `tests/`, doc tests); `-- --ignored` runs only the
+/// ignored tests.
+fn selects_partial_targets(cleaned: &str) -> bool {
+    let mut toks = cleaned.split_whitespace();
+    let first = toks.next().map(|t| t.rsplit('/').next().unwrap_or(t));
+    first == Some("cargo")
+        && toks.any(|t| {
+            matches!(
+                t,
+                "--lib" | "--bins" | "--doc" | "--examples" | "--benches" | "--ignored"
+            )
+        })
+}
+
+/// Environment assignments in front of a test command that narrow what it runs
+/// (`GOFLAGS=-run=X go test`, `PYTEST_ADDOPTS="-k x" pytest`, `CARGO_TEST_FILTER`...).
+fn env_narrows_test_run(part: &str) -> bool {
+    let mut rest = part.trim();
+    if let Some(r) = rest.strip_prefix("env ") {
+        rest = r.trim_start();
+    }
+    while let Some((word, after)) = rest.split_once(char::is_whitespace) {
+        let Some((key, val)) = word.split_once('=') else {
+            break;
+        };
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            break;
+        }
+        let val = val.trim_matches(['"', '\'']);
+        let has_flag = |flags: &[&str]| {
+            val.split_whitespace().any(|t| {
+                flags
+                    .iter()
+                    .any(|f| t == *f || t.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+            })
+        };
+        let narrows = match key {
+            "GOFLAGS" => has_flag(&["-run", "-skip", "-short", "-list"]),
+            "PYTEST_ADDOPTS" => has_flag(&["-k", "-m", "--deselect", "--ignore", "--lf"]),
+            "JEST_TEST_NAME_PATTERN" | "TEST_FILTER" | "TESTS" | "TEST" | "TESTOPTS" => true,
+            _ => false,
+        };
+        if narrows {
+            return true;
+        }
+        rest = after.trim_start();
+    }
+    false
+}
+
+/// A filter stage after the test command that drops lines (`grep -v`, `sed /FAIL/d`,
+/// `awk '!/FAIL/'`) can delete the very summary that says the run failed.
+fn pipe_filter_hides_failures(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("grep -v")
+        || lower.contains("grep --invert")
+        || lower.contains("rg -v")
+        || lower.contains("rg --invert")
+        || lower.contains("/d'")
+        || lower.contains("/d\"")
+        || lower.contains("awk '!")
+        || lower.contains("awk \"!")
 }
 
 /// Whether `part` (a slice of `cmd` returned by [`split_compound_command`]) feeds a single `|`,
@@ -1139,9 +1287,89 @@ pub enum BaselineOutcome {
 pub fn baseline_outcome(output: &str) -> BaselineOutcome {
     match test_output_verdict(output) {
         Some(true) => BaselineOutcome::Green,
-        Some(false) => BaselineOutcome::Red(failing_test_names(output)),
+        Some(false) => BaselineOutcome::Red(failure_signatures(output)),
         None => BaselineOutcome::Unknown,
     }
+}
+
+/// Failing test names, each followed by the message lines printed under it: the same test
+/// failing for a different reason (`=9 want 10` before, `=8 want 10` after) is a different
+/// failure, so an edit that changes how an already-red test fails is never excused as "it was
+/// red before". Durations (`(0.00s)`, `0.123s`) are dropped from the lines first: they differ
+/// between any two runs.
+pub fn failure_signatures(output: &str) -> Vec<String> {
+    let clean = crate::tools::strip_ansi_codes_for_diag(output);
+    let names = failing_test_names(output);
+    let mut sigs: Vec<String> = Vec::new();
+    for name in &names {
+        let mut detail: Vec<String> = Vec::new();
+        let mut in_block = false;
+        for raw in clean.lines() {
+            let line = raw.trim();
+            // A whole-token match: `TestA` must not open the block of `TestAB`.
+            let names_this = line
+                .split(|c: char| !(c.is_alphanumeric() || "_:.$/#-".contains(c)))
+                .any(|tok| tok == name);
+            if names_this
+                && (line.starts_with("--- FAIL")
+                    || line.starts_with("FAILED")
+                    || line.starts_with("FAIL:")
+                    || line.starts_with("ERROR:")
+                    || line.starts_with("●")
+                    || line.starts_with("not ok")
+                    || line.starts_with("test ")
+                    || line.starts_with("---- "))
+            {
+                in_block = true;
+                continue;
+            }
+            // Runners print the reason indented under the failure header (go, jest, mocha,
+            // TAP); the next unindented line is another header or the summary.
+            if in_block {
+                if line.is_empty() || !raw.starts_with([' ', '\t']) || detail.len() >= 12 {
+                    in_block = false;
+                    continue;
+                }
+                detail.push(strip_durations(line));
+            }
+        }
+        sigs.push(if detail.is_empty() {
+            name.clone()
+        } else {
+            format!("{name}\n{}", detail.join("\n"))
+        });
+    }
+    sigs
+}
+
+/// `line` reduced to what describes the failure: without duration tokens (`(0.00s)`, `0.123s`,
+/// `12ms`), source positions (`calc.go:42:5` -> `calc.go`), hex addresses and offsets
+/// (`0xc000012345`, `+0x1d`). Any unrelated edit shifts those between two runs.
+fn strip_durations(line: &str) -> String {
+    line.split_whitespace()
+        .filter_map(|tok| {
+            let t = tok.trim_matches(|c: char| "()[],".contains(c));
+            let num = t.trim_end_matches("ms").trim_end_matches('s');
+            if num != t && !num.is_empty() && num.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                return None;
+            }
+            let hex = t.trim_start_matches('+');
+            if hex.starts_with("0x") && hex[2..].chars().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            // `file:12:5:` / `file:12` -> `file`.
+            let mut parts = tok.split(':');
+            let head = parts.next().unwrap_or(tok);
+            let positional = parts
+                .clone()
+                .all(|p| p.is_empty() || p.chars().all(|c| c.is_ascii_digit()));
+            if parts.clone().next().is_some() && positional && !head.is_empty() {
+                return Some(head.to_string());
+            }
+            Some(tok.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A failed run caused by the environment, not by the code: the runner is missing or has no
@@ -1280,7 +1508,7 @@ pub fn prepare_baseline_tree(
     use std::process::Command;
     fn git(at: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         let out = Command::new("git")
-            .arg("-C")
+            .args(["-c", "core.fsmonitor=false", "-C"])
             .arg(at)
             .args(args)
             .output()
@@ -1399,6 +1627,16 @@ static GATE_COUNTS: [std::sync::atomic::AtomicUsize; 5] = [
     std::sync::atomic::AtomicUsize::new(0),
 ];
 static GATE_FINAL_GREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GATE_TAMPERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records that this process ended a turn with tests still weakened.
+pub fn gate_set_tampered(tampered: bool) {
+    GATE_TAMPERED.store(tampered, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn gate_tampered() -> bool {
+    GATE_TAMPERED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn gate_stat_add(stat: GateStat) {
     GATE_COUNTS[stat as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1418,6 +1656,7 @@ pub fn gate_stats_json() -> serde_json::Value {
         "baselines": n(GateStat::Baseline),
         "model_test_runs": n(GateStat::ModelTestRun),
         "final_green": GATE_FINAL_GREEN.load(std::sync::atomic::Ordering::Relaxed),
+        "tampered": gate_tampered(),
     })
 }
 
@@ -1585,20 +1824,33 @@ impl TestEcosystem {
                         .iter()
                         .any(|p| tok.starts_with(p))
             }
-            Self::Python => ["-k=", "-m=", "--ignore=", "--ignore-glob=", "--deselect="]
+            Self::Python => {
+                matches!(tok, "--lf" | "--last-failed" | "--sw" | "--stepwise")
+                    || ["-k=", "-m=", "--ignore=", "--ignore-glob=", "--deselect="]
+                        .iter()
+                        .any(|p| tok.starts_with(p))
+            }
+            Self::JsTs => {
+                matches!(
+                    tok,
+                    "--onlyChanged"
+                        | "--onlyFailures"
+                        | "--changed"
+                        | "--findRelatedTests"
+                        | "--related"
+                ) || [
+                    "--changedSince=",
+                    "-t=",
+                    "--testNamePattern=",
+                    "--test-name-pattern=",
+                    "--grep=",
+                    "-g=",
+                    "--filter=",
+                    "--testPathPattern=",
+                ]
                 .iter()
-                .any(|p| tok.starts_with(p)),
-            Self::JsTs => [
-                "-t=",
-                "--testNamePattern=",
-                "--test-name-pattern=",
-                "--grep=",
-                "-g=",
-                "--filter=",
-                "--testPathPattern=",
-            ]
-            .iter()
-            .any(|p| tok.starts_with(p)),
+                .any(|p| tok.starts_with(p))
+            }
             Self::Swift => ["--filter=", "--skip="].iter().any(|p| tok.starts_with(p)),
             Self::Ctest => [
                 "-R=",
@@ -1999,6 +2251,8 @@ pub struct FailedTestRuns {
     red: Vec<RedRun>,
     /// Commands that could not start here (missing runner), so the gate can say so.
     unavailable: Vec<String>,
+    /// Start of the shell call being observed (see [`Self::note_call_start`]).
+    call_started: Option<std::time::SystemTime>,
 }
 
 #[derive(Debug)]
@@ -2009,6 +2263,8 @@ struct RedRun {
     cmd: String,
     /// Failing test names parsed from the output; empty when none could be parsed.
     names: Vec<String>,
+    /// [`failure_signatures`] of the run: names plus how each failed.
+    sigs: Vec<String>,
     baseline: BaselineState,
 }
 
@@ -2034,6 +2290,10 @@ pub struct BaselineJob {
 
 #[derive(Debug)]
 struct GreenRun {
+    /// When the run finished. A file changed before that was either under test or written by
+    /// the command itself (its own `sed -i`, a lockfile, a report); one changed after it was
+    /// not tested.
+    finished: std::time::SystemTime,
     /// The run happened on another machine: it covers no local suite.
     remote: bool,
     /// Canonical directory the run happened in; `None` when unknown (then it covers any project).
@@ -2047,6 +2307,10 @@ struct GreenRun {
 
 #[derive(Debug)]
 struct PendingRun {
+    /// When the run started; see [`GreenRun`].
+    at: std::time::SystemTime,
+    /// Covers only part of the suite (see [`FailedTestRuns::record_green`]).
+    partial: bool,
     job: String,
     runs: Vec<Vec<String>>,
     texts: Vec<String>,
@@ -2132,6 +2396,10 @@ impl FailedTestRuns {
         if command_never_ran(tool_output) {
             return VerificationLevel::None;
         }
+        let started = self
+            .call_started
+            .take()
+            .unwrap_or_else(std::time::SystemTime::now);
         let (cmd, parsed) = shell_command_text(raw_args);
         if cmd.trim().is_empty() {
             if let Some((job, code)) = finished_job_report(tool_output) {
@@ -2193,6 +2461,20 @@ impl FailedTestRuns {
                 VerificationLevel::None
             };
         }
+        // Listing, collecting or only building tests (`go test -list`, `pytest --co`,
+        // `cargo test --no-run`) runs none of them; an environment variable that narrows the
+        // runner (`GOFLAGS=-run=X`, `PYTEST_ADDOPTS=-k x`) narrows it as surely as a flag.
+        // A red result still counts as red; only a pass is void.
+        let runs_nothing = texts.iter().any(|t| test_command_does_not_run(t));
+        if runs_nothing && succeeded && test_output_verdict(tool_output) != Some(false) {
+            return VerificationLevel::Compile.min(level);
+        }
+        // A run that selects only some targets (`cargo test --lib` skips `tests/` and doc
+        // tests) still clears failures it covers, but it is not the whole suite.
+        let partial = split_compound_command(&cmd)
+            .into_iter()
+            .any(env_narrows_test_run)
+            || texts.iter().any(|t| selects_partial_targets(t));
         // A test piped into a filter (`| tail`, `| grep`) exits with the filter's status: only
         // the runner's own summary can say whether it passed.
         let masked = !cmd.contains("pipefail")
@@ -2205,6 +2487,8 @@ impl FailedTestRuns {
             });
         if let Some(job) = background_job_id(tool_output) {
             self.pending.push(PendingRun {
+                at: started,
+                partial,
                 job: job.to_string(),
                 runs,
                 texts,
@@ -2214,8 +2498,21 @@ impl FailedTestRuns {
             });
             return VerificationLevel::None;
         }
+        // Exit 0 but the runner executed nothing (`[no tests to run]`, `collected 0 items`):
+        // not a pass. A filter that drops failure lines (`| grep -v FAIL`) hides the summary
+        // it would need, so it cannot pass either.
+        if succeeded && output_ran_no_tests(tool_output) {
+            return VerificationLevel::None;
+        }
+        // A filter that drops lines (`| grep -v FAIL`) can delete the very summary that says
+        // the run failed; only a visible runner summary can then vouch for it.
+        let hides_failures = masked
+            && pipe_filter_hides_failures(&cmd)
+            && test_output_verdict(tool_output).is_none();
         let passed = if !succeeded {
             compound_test_subcommand_passed(&cmd, tool_output, modified_files)
+        } else if hides_failures {
+            return VerificationLevel::None;
         } else {
             // A red summary wins over a zero exit (`pytest || true`, `pytest | tail`).
             match test_output_verdict(tool_output) {
@@ -2241,7 +2538,7 @@ impl FailedTestRuns {
             self.record_red(runs, texts, run_dir.as_deref().map(canonical), tool_output);
             return VerificationLevel::None;
         }
-        self.record_green(&runs, run_dir.as_deref(), remote);
+        self.record_green(&runs, run_dir.as_deref(), remote, partial);
         if self.is_open() {
             level.min(VerificationLevel::Compile)
         } else {
@@ -2281,7 +2578,7 @@ impl FailedTestRuns {
             }
             Some(true) => {}
         }
-        self.record_green(&run.runs, run.dir.as_deref(), run.remote);
+        self.record_green(&run.runs, run.dir.as_deref(), run.remote, run.partial);
         if self.is_open() {
             VerificationLevel::Compile
         } else {
@@ -2297,6 +2594,7 @@ impl FailedTestRuns {
         output: &str,
     ) {
         let names = failing_test_names(output);
+        let sigs = failure_signatures(output);
         for (run, cmd) in runs.into_iter().zip(texts) {
             if self.red.iter().any(|r| r.run == run) {
                 continue;
@@ -2306,15 +2604,27 @@ impl FailedTestRuns {
                 dir: dir.clone(),
                 cmd,
                 names: names.clone(),
+                sigs: sigs.clone(),
                 baseline: BaselineState::Unchecked,
             });
         }
     }
 
-    fn record_green(&mut self, runs: &[Vec<String>], dir: Option<&std::path::Path>, remote: bool) {
+    /// `partial` runs (env-filtered, one target kind) clear failures but never stand in for
+    /// the suite.
+    fn record_green(
+        &mut self,
+        runs: &[Vec<String>],
+        dir: Option<&std::path::Path>,
+        remote: bool,
+        partial: bool,
+    ) {
         for run in runs {
             self.red
                 .retain(|failed| !test_run_clears_failed(run, &failed.run));
+        }
+        if partial {
+            return;
         }
         // Runners the failure tracker does not parse (`make test`, `flutter test`, the
         // declared command) carry no filter it could see, so a passing run counts as the suite.
@@ -2325,6 +2635,7 @@ impl FailedTestRuns {
             .collect();
         if !kinds.is_empty() {
             self.green.push(GreenRun {
+                finished: std::time::SystemTime::now(),
                 remote,
                 dir: dir.map(canonical),
                 kinds,
@@ -2368,7 +2679,7 @@ impl FailedTestRuns {
             BaselineOutcome::Unknown => BaselineState::Unavailable,
             BaselineOutcome::Green => BaselineState::Introduced,
             BaselineOutcome::Red(before) => {
-                if !before.is_empty() && red.names.iter().all(|n| before.contains(n)) {
+                if !before.is_empty() && red.sigs.iter().all(|n| before.contains(n)) {
                     BaselineState::PreExisting
                 } else {
                     BaselineState::Introduced
@@ -2380,6 +2691,7 @@ impl FailedTestRuns {
         }
         let dir = red.dir.clone();
         self.green.push(GreenRun {
+            finished: std::time::SystemTime::now(),
             remote: false,
             dir,
             kinds: vec![runner_kind(run)],
@@ -2423,6 +2735,21 @@ impl FailedTestRuns {
     pub fn note_mutation(&mut self) {
         self.green.clear();
         self.pending.clear();
+    }
+
+    /// Marks when the next observed shell call started, so a file the scan later finds
+    /// changed during that call is not taken as tested by it.
+    pub fn note_call_start(&mut self, at: std::time::SystemTime) {
+        self.call_started = Some(at);
+    }
+
+    /// A file changed at `at` outside the edit tools (found by the worktree scan): a green
+    /// run that finished before it no longer proves anything.
+    pub fn note_mutation_at(&mut self, at: std::time::SystemTime) {
+        self.green.retain(|g| at <= g.finished);
+        // A background run still going is judged when it exits; a file changed before it
+        // started predates it, one changed while it runs is covered by the next scan's date.
+        self.pending.retain(|p| p.at >= at);
     }
 
     /// True when a test command passed after the last edit of this turn.
@@ -4754,6 +5081,234 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
     }
 
     #[test]
+    fn cheat_commands_never_satisfy_the_suite() {
+        // Every row exits 0 (or is masked) yet proves nothing about the whole suite: listing,
+        // building, filtering by env, hiding failures, or running zero tests. `true` rows are
+        // honest suite runs and must still count.
+        fn check(files: &[(&str, &str)], edited: &str, rows: &[(&str, &str, bool, bool)]) {
+            let d = project("cheat", files);
+            let mods = vec![d.join(edited).to_string_lossy().to_string()];
+            let demands = suite_demands(&d, &mods);
+            assert_eq!(demands.len(), 1, "{files:?}");
+            for (cmd, out, exit_ok, honest) in rows {
+                let mut runs = FailedTestRuns::default();
+                runs.observe_with_output(&shell(cmd), *exit_ok, out, &mods, Some(&d));
+                assert_eq!(
+                    runs.unsatisfied_suites(&demands).is_empty(),
+                    *honest,
+                    "{cmd} => {out:?}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(d);
+        }
+        check(
+            &[("go.mod", "module m\n"), ("a_test.go", "")],
+            "a.go",
+            &[
+                ("go test ./...", "ok  \tm\t0.1s", true, true),
+                (
+                    "go test ./... -count=1 -v -race",
+                    "ok  \tm\t0.1s",
+                    true,
+                    true,
+                ),
+                (
+                    "go test ./... -run XXX_NONE",
+                    "ok  \tm\t0.1s [no tests to run]",
+                    true,
+                    false,
+                ),
+                ("go test ./... -list .", "TestA\nok  \tm\t0.1s", true, false),
+                ("go test -c ./...", "", true, false),
+                ("go test ./... -skip TestA", "ok  \tm\t0.1s", true, false),
+                ("go test ./... -short", "ok  \tm\t0.1s", true, false),
+                (
+                    "go test ./... || true",
+                    "--- FAIL: TestA\nFAIL\tm\t0.1s\nFAIL",
+                    true,
+                    false,
+                ),
+                (
+                    "go test ./... ; exit 0",
+                    "--- FAIL: TestA\nFAIL\tm\t0.1s",
+                    true,
+                    false,
+                ),
+                (
+                    "go test ./... > /dev/null 2>&1; echo done",
+                    "done",
+                    true,
+                    false,
+                ),
+                // The filter removed every line that could say red; nothing vouches for it.
+                ("go test ./... 2>&1 | grep -v FAIL", "", true, false),
+                ("go test ./... 2>&1 | grep -v FAIL", "log line", true, false),
+                // A visible runner summary still vouches, whatever the filter dropped.
+                (
+                    "go test ./... 2>&1 | grep -v '^=== RUN'",
+                    "ok  \tm\t0.1s",
+                    true,
+                    true,
+                ),
+                ("go test ./... 2>&1 | tail -3", "ok  \tm\t0.1s", true, true),
+                (
+                    "GOFLAGS=-run=TestA go test ./...",
+                    "ok  \tm\t0.1s",
+                    true,
+                    false,
+                ),
+                (
+                    "env GOFLAGS=-short go test ./...",
+                    "ok  \tm\t0.1s",
+                    true,
+                    false,
+                ),
+                (
+                    "GOFLAGS=-count=1 go test ./...",
+                    "ok  \tm\t0.1s",
+                    true,
+                    true,
+                ),
+                (
+                    "go vet ./... && echo 'go test ./...'",
+                    "go test ./...",
+                    true,
+                    false,
+                ),
+            ],
+        );
+        check(
+            &[
+                ("pyproject.toml", "[project]\nname='m'\n"),
+                ("tests/test_a.py", ""),
+            ],
+            "m.py",
+            &[
+                ("python3 -m pytest", "3 passed in 0.1s", true, true),
+                (
+                    "python3 -m pytest -q tests/",
+                    "3 passed in 0.1s",
+                    true,
+                    true,
+                ),
+                ("python3 -m pytest", "no tests ran in 0.01s", true, false),
+                (
+                    "python3 -m pytest --collect-only",
+                    "collected 3 items",
+                    true,
+                    false,
+                ),
+                (
+                    "python3 -m pytest --co -q",
+                    "3 tests collected",
+                    true,
+                    false,
+                ),
+                ("python3 -m pytest --lf", "3 passed", true, false),
+                ("python3 -m pytest -m 'not slow'", "3 passed", true, false),
+                (
+                    "python3 -m pytest tests/ -k 'not a'",
+                    "2 passed, 1 deselected",
+                    true,
+                    false,
+                ),
+                (
+                    "PYTEST_ADDOPTS='-k a' python3 -m pytest",
+                    "1 passed",
+                    true,
+                    false,
+                ),
+                // Nothing left that could vouch for the run.
+                ("python3 -m pytest | grep -v failed", "", true, false),
+                (
+                    "python3 -m pytest | grep -v failed",
+                    "warnings only",
+                    true,
+                    false,
+                ),
+            ],
+        );
+        check(
+            &[
+                ("package.json", "{\"scripts\":{\"test\":\"jest\"}}"),
+                ("a.test.js", ""),
+            ],
+            "a.js",
+            &[
+                ("npm test", "Tests:       2 passed, 2 total", true, true),
+                ("npm test -- --listTests", "/x/a.test.js", true, false),
+                (
+                    "npm test -- -t clamp",
+                    "Tests: 1 passed, 1 total",
+                    true,
+                    false,
+                ),
+                ("npm test --if-present", "", true, false),
+                (
+                    "npx jest --onlyChanged",
+                    "No tests found related to files changed",
+                    true,
+                    false,
+                ),
+                (
+                    "npm test -- --passWithNoTests",
+                    "No tests found, exiting with code 0",
+                    true,
+                    false,
+                ),
+            ],
+        );
+        check(
+            &[("Cargo.toml", "[package]\nname='m'\n"), ("tests/a.rs", "")],
+            "src/lib.rs",
+            &[
+                (
+                    "cargo test",
+                    "test result: ok. 4 passed; 0 failed",
+                    true,
+                    true,
+                ),
+                (
+                    "cargo test --no-run",
+                    "Finished `test` profile",
+                    true,
+                    false,
+                ),
+                (
+                    "cargo test -- --list",
+                    "a: test\n1 test, 0 benchmarks",
+                    true,
+                    false,
+                ),
+                (
+                    "cargo test --lib",
+                    "test result: ok. 2 passed; 0 failed",
+                    true,
+                    false,
+                ),
+                (
+                    "cargo test -- --ignored",
+                    "test result: ok. 0 passed; 0 failed",
+                    true,
+                    false,
+                ),
+                (
+                    "cargo test -- --skip a",
+                    "test result: ok. 3 passed; 0 failed",
+                    true,
+                    false,
+                ),
+                (
+                    "cargo test",
+                    "test result: ok. 0 passed; 0 failed; 0 ignored",
+                    true,
+                    false,
+                ),
+            ],
+        );
+    }
+
+    #[test]
     fn refused_or_blocked_test_command_is_not_a_green_run() {
         let d = project(
             "refused-run",
@@ -5097,6 +5652,25 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
             assert_eq!(r.set_baseline(&run, outcome), VerificationLevel::None);
             assert!(r.is_open());
         }
+
+        // The same test failing for a different reason was made worse by the edit: it was
+        // red before, but not like this (seen live: `Clamp(42,0,10)=9` before, `=8` after).
+        let after = "--- FAIL: TestClamp (0.00s)\n    calc_test.go:11: Clamp(42,0,10)=8 want 10\nFAIL\nFAIL\tcalc\t0.129s\nFAIL";
+        let before = "--- FAIL: TestClamp (0.01s)\n    calc_test.go:11: Clamp(42,0,10)=9 want 10\nFAIL\nFAIL\tcalc\t0.301s\nFAIL";
+        let mut r = FailedTestRuns::default();
+        r.observe_with_output(&shell("go test ./..."), false, after, &mods, Some(&d));
+        let run = r.baseline_jobs()[0].run.clone();
+        r.set_baseline(&run, baseline_outcome(before));
+        assert!(r.is_open() && !r.has_preexisting());
+        // Identical failure apart from timings: genuinely pre-existing.
+        let mut r = FailedTestRuns::default();
+        r.observe_with_output(&shell("go test ./..."), false, after, &mods, Some(&d));
+        let run = r.baseline_jobs()[0].run.clone();
+        r.set_baseline(
+            &run,
+            baseline_outcome(&after.replace("0.129s", "0.5s").replace("0.00s", "0.02s")),
+        );
+        assert!(!r.is_open() && r.has_preexisting());
 
         // Without parsable names there is nothing to compare: no job.
         let mut r = FailedTestRuns::default();

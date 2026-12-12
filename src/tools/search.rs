@@ -1259,9 +1259,45 @@ pub(crate) fn exec_glob(ctx: &mut ToolContext, args: &Value) -> String {
     }
 }
 
+/// The recall/remember scripts reach a remote brain over SSH (recall alone allows 25 s for it
+/// plus a local fallback); an unreachable or hung host must not stall the turn past this.
+const MEMORY_BACKEND_TIMEOUT_SECS: u64 = 45;
+
+const MEMORY_KINDS: [&str; 5] = ["durum", "karar", "bilgi", "tercih", "not"];
+
+fn memory_args_error(problem: &str) -> String {
+    format!(
+        "memory error: {}. Expected: {}.",
+        problem,
+        expected_args_shape("memory").unwrap_or_default()
+    )
+}
+
+/// Runs a memory backend script; `None` when it failed, printed nothing, or hit the deadline.
+fn run_memory_script(script: &Path, script_args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("python3");
+    cmd.arg(script).args(script_args);
+    match run_command_with_timeout(cmd, MEMORY_BACKEND_TIMEOUT_SECS) {
+        Ok((0, stdout, _, false)) => {
+            let text = String::from_utf8_lossy(&stdout).into_owned();
+            (!text.trim().is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn exec_memory(ctx: &mut ToolContext, args: &Value) -> String {
     let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("recall");
+    if op != "recall" && op != "remember" {
+        return memory_args_error(&format!(
+            "unknown op '{}'",
+            op.chars().take(40).collect::<String>()
+        ));
+    }
     let query = get_str_alias(args, &["query", "text", "content", "note"]);
+    if query.trim().is_empty() {
+        return memory_args_error("missing required non-empty 'query'");
+    }
     let cfg = load_user_config();
     let cwd = crate::memory::current_workdir();
 
@@ -1270,21 +1306,22 @@ pub(crate) fn exec_memory(ctx: &mut ToolContext, args: &Value) -> String {
             return "User rejected memory write in SAFE mode.".to_string();
         }
         let raw_kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("not");
-        let kind = match raw_kind {
-            "not" | "tercih" | "bilgi" | "durum" | "karar" => raw_kind,
-            _ => "not",
+        let kind = if MEMORY_KINDS.contains(&raw_kind) {
+            raw_kind
+        } else {
+            "not"
         };
         if let Some(ref remember_bin) = cfg.memory_remember_bin {
             let script_path = expand_tilde(remember_bin);
             if script_path.exists() {
-                if let Ok(out) = Command::new("python3")
-                    .args([script_path.to_string_lossy().as_ref(), kind, query, "spavn"])
-                    .output()
-                {
-                    if out.status.success() {
-                        let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        return format!("{}🧠 Saved to memory ({}): {}{}", CYAN, kind, msg, RESET);
-                    }
+                if let Some(out) = run_memory_script(&script_path, &[kind, query, "spavn"]) {
+                    return format!(
+                        "{}🧠 Saved to memory ({}): {}{}",
+                        CYAN,
+                        kind,
+                        out.trim(),
+                        RESET
+                    );
                 }
             }
         }
@@ -1299,14 +1336,8 @@ pub(crate) fn exec_memory(ctx: &mut ToolContext, args: &Value) -> String {
     if let Some(ref recall_bin) = cfg.memory_recall_bin {
         let script_path = expand_tilde(recall_bin);
         if script_path.exists() {
-            if let Ok(out) = Command::new("python3")
-                .args([script_path.to_string_lossy().as_ref(), query])
-                .output()
-            {
-                let text = String::from_utf8_lossy(&out.stdout).to_string();
-                if !text.trim().is_empty() {
-                    return text;
-                }
+            if let Some(text) = run_memory_script(&script_path, &[query]) {
+                return text;
             }
         }
     }
@@ -1322,27 +1353,130 @@ pub(crate) fn exec_memory(ctx: &mut ToolContext, args: &Value) -> String {
     }
 }
 
-pub(crate) fn parse_args_resilient(raw: &str) -> Value {
+/// Parses tool-call arguments, tolerating code fences and prose around one JSON object.
+/// `Err` names the defect: unrecoverable JSON, or a repeated top-level key. A local model in a
+/// repetition loop emitted `"kind":"durum"` 2518 times; serde keeps the last value silently, and
+/// the old `{}` fallback for the truncated form ran the tool with no arguments at all.
+pub(crate) fn parse_args_resilient(raw: &str) -> Result<Value, String> {
     let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        return v;
+    if trimmed.is_empty() {
+        return Ok(json!({}));
     }
     let stripped = trimmed
         .trim_start_matches("```json")
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    if let Ok(v) = serde_json::from_str::<Value>(stripped) {
-        return v;
+    let object_span = match (stripped.find('{'), stripped.rfind('}')) {
+        (Some(s), Some(e)) if s < e => Some(&stripped[s..=e]),
+        _ => None,
+    };
+    let parsed = [Some(trimmed), Some(stripped), object_span]
+        .into_iter()
+        .flatten()
+        .find_map(|text| {
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .map(|value| (text, value))
+        });
+    match parsed {
+        Some((text, value)) => match value.is_object().then(|| most_repeated_key(text)).flatten() {
+            Some((key, count)) => Err(format!("key '{}' appears {} times", key, count)),
+            None => Ok(value),
+        },
+        None if trimmed.ends_with('}') => Err(format!("not valid JSON ({} bytes)", trimmed.len())),
+        None => Err(format!(
+            "not valid JSON ({} bytes, cut off before the closing `}}`)",
+            trimmed.len()
+        )),
     }
-    if let (Some(s), Some(e)) = (stripped.find('{'), stripped.rfind('}')) {
-        if s < e {
-            if let Ok(v) = serde_json::from_str::<Value>(&stripped[s..=e]) {
-                return v;
+}
+
+/// The top-level key that occurs most often, if any occurs more than once.
+fn most_repeated_key(object_json: &str) -> Option<(String, usize)> {
+    struct KeyCounter;
+    impl<'de> serde::de::Visitor<'de> for KeyCounter {
+        type Value = Option<(String, usize)>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                map.next_value::<serde::de::IgnoredAny>()?;
+                *counts.entry(key).or_default() += 1;
             }
+            Ok(counts
+                .into_iter()
+                .filter(|(_, n)| *n > 1)
+                .max_by_key(|(_, n)| *n))
         }
     }
-    json!({})
+    let mut de = serde_json::Deserializer::from_str(object_json);
+    serde::Deserializer::deserialize_map(&mut de, KeyCounter)
+        .ok()
+        .flatten()
+}
+
+/// Compact argument shape from the tool schema, e.g. `{"op":"recall"|"remember","query":string}`;
+/// optional keys carry `?`. `None` for names the schema does not define (aliases, MCP tools).
+pub(crate) fn expected_args_shape(tool: &str) -> Option<String> {
+    let defs = tool_definitions_for_phase(crate::spavn_engine::AgentPhase::Code);
+    let params = defs.as_array()?.iter().find_map(|d| {
+        let f = d.get("function")?;
+        (f.get("name")?.as_str()? == tool).then(|| f.get("parameters"))?
+    })?;
+    let required: Vec<&str> = params
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let fields: Vec<String> = params
+        .get("properties")?
+        .as_object()?
+        .iter()
+        .map(|(key, prop)| {
+            let ty = match prop.get("enum").and_then(Value::as_array) {
+                Some(values) => values
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("|"),
+                None => prop
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("any")
+                    .to_string(),
+            };
+            let opt = if required.contains(&key.as_str()) {
+                ""
+            } else {
+                "?"
+            };
+            format!("\"{}\"{}:{}", key, opt, ty)
+        })
+        .collect();
+    Some(format!("{{{}}}", fields.join(",")))
+}
+
+/// One-line rejection for arguments `parse_args_resilient` refused. Nothing runs, so a repeated
+/// identical bad call costs no backend time; the model gets the defect and the shape to resend.
+pub(crate) fn malformed_args_error(tool: &str, defect: &str) -> String {
+    let schema_name = match tool {
+        "recall_memory" | "remember" => "memory",
+        other => other,
+    };
+    let shape = expected_args_shape(schema_name)
+        .map(|s| format!(" Expected: {}.", s))
+        .unwrap_or_default();
+    format!(
+        "Tool '{}' rejected, nothing ran: arguments {}.{} Resend one complete JSON object with each key exactly once.",
+        tool, defect, shape
+    )
 }
 
 pub(crate) fn exec_skill(args: &Value) -> String {

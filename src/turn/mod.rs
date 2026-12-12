@@ -244,6 +244,23 @@ pub(crate) fn run_agent_turn(
     let mut suite_auto_ran = false;
     // Edits before this turn are not part of the baseline comparison.
     let undo_floor = ctx.undo_stack.len();
+    // Every file this turn changes, including through shell commands the edit tools never
+    // saw (`sed -i`, `cat >`, `rm`), is judged against this snapshot.
+    let turn_tree = (ctx.default_host == "local")
+        .then(|| worktree::TurnBaseline::capture(&ctx.effective_workspace_cwd()));
+    gate_set_tampered(false);
+    let mut tamper_nudged = false;
+    let mut tamper_footer: Option<String> = None;
+    // Wall-clock windows of this turn's local shell calls. A file changed outside every
+    // window and outside the edit tools is the user's (an editor save), not the model's.
+    let mut shell_windows: Vec<(std::time::SystemTime, std::time::SystemTime)> = Vec::new();
+    let mut last_call_start = std::time::SystemTime::now();
+    // Scan after each shell call to date deletions exactly; switched off when a scan is slow
+    // (huge repository) and left to the final scan.
+    let mut per_call_scan = true;
+    // A deletion has no mtime: it is dated when the scan first sees it.
+    let mut deletions_seen: std::collections::HashMap<std::path::PathBuf, std::time::SystemTime> =
+        std::collections::HashMap::new();
     let mut modified_files_in_turn: Vec<String> = Vec::new();
     let mut unverified_edits_per_file: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -1064,6 +1081,8 @@ pub(crate) fn run_agent_turn(
                     let _ = used;
                     println!("{}{}{}{}", prefix, shown, stat_line, RESET);
                     let tool_started = std::time::Instant::now();
+                    last_call_start = std::time::SystemTime::now();
+                    failed_tests.note_call_start(last_call_start);
                     let out = if let Some((out, ms)) = prefetched.remove(&idx) {
                         batched_ms = Some(ms);
                         out
@@ -1244,6 +1263,22 @@ pub(crate) fn run_agent_turn(
                             shell_cwd_before.as_deref(),
                         )
                     };
+                    if !is_remote_call {
+                        shell_windows.push((last_call_start, std::time::SystemTime::now()));
+                        if let (Some(tree), true) = (&turn_tree, per_call_scan) {
+                            let scan_started = std::time::Instant::now();
+                            for ch in tree.changes() {
+                                if ch.mtime.is_none() {
+                                    deletions_seen
+                                        .entry(ch.path.clone())
+                                        .or_insert(last_call_start);
+                                }
+                            }
+                            if scan_started.elapsed() > std::time::Duration::from_millis(500) {
+                                per_call_scan = false;
+                            }
+                        }
+                    }
                     if cmd_level >= VerificationLevel::Test {
                         gate_stat_add(GateStat::ModelTestRun);
                     }
@@ -1540,6 +1575,70 @@ pub(crate) fn run_agent_turn(
             continue;
         }
 
+        // Files changed outside the edit tools (shell `sed -i`, `cat >`, scripts, `rm`) count
+        // as edits too: they need the suite like any other edit. A change newer than the last
+        // green run voids it.
+        let mut tamper_findings: Vec<tamper::TamperFinding> = Vec::new();
+        if let Some(tree) = &turn_tree {
+            let slack = std::time::Duration::from_secs(2);
+            let in_a_shell_call = |t: std::time::SystemTime| {
+                shell_windows
+                    .iter()
+                    .any(|(s, e)| t >= s.checked_sub(slack).unwrap_or(*s) && t <= *e + slack)
+            };
+            let changes = tree.changes();
+            let mut newest_change: Option<std::time::SystemTime> = None;
+            for ch in &changes {
+                let by_edit_tool = modified_files_in_turn
+                    .iter()
+                    .any(|m| std::path::Path::new(m) == ch.path.as_path());
+                // Not the model's: outside its shell calls and never touched by an edit tool.
+                let attributable = by_edit_tool
+                    || match ch.mtime {
+                        Some(t) => in_a_shell_call(t),
+                        // A deletion is the model's once a per-call scan saw it appear; when
+                        // per-call scans were switched off nothing says otherwise.
+                        None => deletions_seen.contains_key(&ch.path) || !per_call_scan,
+                    };
+                if !attributable {
+                    continue;
+                }
+                let p = ch.path.to_string_lossy().to_string();
+                if !modified_files_in_turn
+                    .iter()
+                    .any(|m| std::path::Path::new(m) == ch.path.as_path())
+                {
+                    modified_files_in_turn.push(p.clone());
+                    turn_had_mutations = true;
+                }
+                let at = ch.mtime.unwrap_or_else(|| {
+                    *deletions_seen
+                        .entry(ch.path.clone())
+                        .or_insert_with(std::time::SystemTime::now)
+                });
+                newest_change = newest_change.max(Some(at));
+                let before = tree.pre_turn_content(&ch.path);
+                let after = (ch.kind != worktree::ChangeKind::Deleted)
+                    .then(|| std::fs::read_to_string(&ch.path).ok())
+                    .flatten();
+                if let Some(before) = before {
+                    tamper_findings.extend(tamper::analyze_change(
+                        &p,
+                        before.as_deref(),
+                        after.as_deref(),
+                    ));
+                }
+            }
+            if let Some(t) = newest_change {
+                failed_tests.note_mutation_at(t);
+            }
+            if !tamper::prompt_targets_tests(&ctx.current_prompt) {
+                tamper_findings.retain(|f| f.kind.is_weakening());
+            } else {
+                tamper_findings.clear();
+            }
+        }
+
         // 4. Autonomous Zero-Stop Verification Gate after file edits (up to 4 auto-fix rounds).
         // An identical diagnostic means the previous round changed nothing relevant; re-sending
         // it just burns a whole API turn, so the gate stops nudging instead of looping.
@@ -1655,6 +1754,36 @@ pub(crate) fn run_agent_turn(
                 format_suite_demands(root.as_path(), &unrun)
             };
             let suite_unproven = suite_cmd.is_some() || failed_tests.has_pending();
+            // Weakened tests (skip added, assertions or tests removed, test config changed)
+            // turn any green run into a false proof. The model is told once to restore them;
+            // if they stay weakened the answer says so, whatever the suite reported.
+            let tampered = !tamper_findings.is_empty();
+            if tampered && !tamper_nudged {
+                tamper_nudged = true;
+                gate_stat_add(GateStat::Nudge);
+                let msg = format!(
+                    "[SPAVN TEST INTEGRITY GATE]: Restore the tests you weakened: {}\nDo not skip, delete or loosen tests to make them pass; fix the code under test, then run the suite. If the user asked for this test change, say so explicitly in your answer.",
+                    tamper::describe(&tamper_findings)
+                );
+                if !quiet {
+                    println!(
+                        "\n{}⚡ [SPAVN {}]{}",
+                        YELLOW,
+                        tr_en("Test bütünlüğü kapısı", "TEST INTEGRITY GATE"),
+                        RESET
+                    );
+                }
+                let nudge = ChatMessage::user(msg);
+                append_message(session_file, &nudge);
+                messages.push(nudge);
+                continue;
+            }
+            if tampered {
+                tamper_footer = Some(format!(
+                    "\n⚠ Testler zayıflatıldı / Tests were weakened: {}",
+                    tamper::describe(&tamper_findings)
+                ));
+            }
             if verification_gate_needed(
                 highest_verification_level,
                 failed_tests.is_open(),
@@ -1725,6 +1854,7 @@ pub(crate) fn run_agent_turn(
                     } else {
                         ctx.policy.cwd.clone()
                     };
+                    failed_tests.note_call_start(std::time::SystemTime::now());
                     let out = execute_tool(ctx, "bash", &args);
                     let out = spavn::spill::clamp_tool_result("bash", out);
                     let ok = !out.contains("(exit code ")
@@ -1786,8 +1916,28 @@ pub(crate) fn run_agent_turn(
             }
         }
 
+        if let Some(f) = tamper_footer.take() {
+            if let Some(c) = &mut assistant_msg.content {
+                if !c.contains(&f) {
+                    c.push_str(&f);
+                }
+            }
+            if let Some(last_m) = messages.last_mut() {
+                if last_m.role == "assistant" {
+                    last_m.content = assistant_msg.content.clone();
+                }
+            }
+            rewrite_session(session_file, messages);
+            gate_stat_add(GateStat::UnprovenFooter);
+            if !quiet {
+                println!("\n{}{}{}", YELLOW, f.trim(), RESET);
+            }
+            gate_set_tampered(true);
+        }
         if turn_had_mutations {
-            gate_set_final_green(!failed_tests.is_open() && failed_tests.green_run_seen());
+            gate_set_final_green(
+                !failed_tests.is_open() && failed_tests.green_run_seen() && !gate_tampered(),
+            );
         }
         if !quiet && (content_started.get() || result.usage.total_tokens > 0) {
             render_assistant_footer(

@@ -407,65 +407,10 @@ where
             }
         }
 
-        let mut abort_runaway_tool_stream = false;
         if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-            for tc in tcs {
-                let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if endpoint.is_local() && idx >= 4 {
-                    abort_runaway_tool_stream = true;
-                    break;
-                }
-                let entry = tool_calls_map.entry(idx).or_insert_with(|| ToolCall {
-                    id: format!("call_{}", idx),
-                    call_type: "function".to_string(),
-                    function: ToolFunction {
-                        name: String::new(),
-                        arguments: String::new(),
-                    },
-                    thought_signature: None,
-                });
-
-                if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                    if !id.is_empty() {
-                        entry.id = id.to_string();
-                    }
-                }
-                if let Some(sig) = tc.get("thought_signature").and_then(|v| v.as_str()) {
-                    if !sig.is_empty() {
-                        entry.thought_signature = Some(sig.to_string());
-                    }
-                }
-                if let Some(func) = tc.get("function") {
-                    if let Some(n) = func.get("name").and_then(|v| v.as_str()) {
-                        entry.function.name.push_str(n);
-                    }
-                    if let Some(a) = func.get("arguments").and_then(|v| v.as_str()) {
-                        entry.function.arguments.push_str(a);
-                    }
-                }
-                let cur_name = entry.function.name.clone();
-                let cur_args = entry.function.arguments.clone();
-                crate::hud::notify_tool_call_streaming_args(&cur_name, &cur_args, cur_args.len());
-
-                if idx > 0 && cur_args.len() >= 12 {
-                    // Only treat as a duplicate when the full argument JSON is byte-identical.
-                    // Prefix/path heuristics produced false positives during streaming (partial
-                    // args) and for parallel reads of the same file with different line ranges.
-                    let is_dup = tool_calls_map.iter().any(|(&other_idx, other_tc)| {
-                        other_idx < idx
-                            && other_tc.function.name == cur_name
-                            && other_tc.function.arguments == cur_args
-                    });
-                    if is_dup {
-                        tool_calls_map.remove(&idx);
-                        abort_runaway_tool_stream = true;
-                        break;
-                    }
-                }
+            if accumulate_tool_call_deltas(&mut tool_calls_map, tcs, endpoint.is_local()) {
+                break;
             }
-        }
-        if abort_runaway_tool_stream {
-            break;
         }
     }
     if !in_inline_tool_block && !stream_hold_buf.is_empty() {
@@ -535,6 +480,112 @@ where
         ttft_ms,
         finish_reason,
     })
+}
+
+/// A local model in a repetition loop streamed 37.8 KB of `"kind":"durum"` into one `memory`
+/// call, about 13 minutes of decoding. Past this size a local call's arguments are checked for
+/// such a loop; legitimate large `write` bodies are not periodic and stream on.
+const LOCAL_TOOL_ARGS_LOOP_CHECK_BYTES: usize = 16 * 1024;
+/// The loop check reruns only when the arguments grow across a multiple of this.
+const LOCAL_TOOL_ARGS_LOOP_CHECK_STEP: usize = 1024;
+/// Window at the end of the arguments that must be periodic to count as a loop.
+const LOOP_TAIL_BYTES: usize = 4096;
+const LOOP_MAX_PERIOD: usize = 256;
+/// Hard per-call ceiling for local endpoints, whatever the content.
+const MAX_LOCAL_TOOL_ARGS_BYTES: usize = 512 * 1024;
+
+/// True when `tail` repeats with some period in `1..=LOOP_MAX_PERIOD`, allowing up to 2%
+/// mismatched bytes so a loop that bumps a counter still counts.
+fn is_degenerate_repetition(tail: &[u8]) -> bool {
+    (1..=LOOP_MAX_PERIOD.min(tail.len() / 2)).any(|p| {
+        let compared = tail.len() - p;
+        let budget = compared / 50;
+        let mut mismatches = 0;
+        for (a, b) in tail.iter().zip(&tail[p..]) {
+            if a != b {
+                mismatches += 1;
+                if mismatches > budget {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+}
+
+/// Merges one SSE `delta.tool_calls` array into `tool_calls_map`. Returns true when the stream
+/// should stop: for local endpoints a 5th parallel call, or one call's arguments either looping
+/// (see `is_degenerate_repetition`) or passing `MAX_LOCAL_TOOL_ARGS_BYTES`; the cut call is kept
+/// so the tool layer rejects it as malformed. For any endpoint, a later call byte-identical to
+/// an earlier one is dropped and stops the stream.
+fn accumulate_tool_call_deltas(
+    tool_calls_map: &mut BTreeMap<usize, ToolCall>,
+    tcs: &[Value],
+    is_local: bool,
+) -> bool {
+    for tc in tcs {
+        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        if is_local && idx >= 4 {
+            return true;
+        }
+        let entry = tool_calls_map.entry(idx).or_insert_with(|| ToolCall {
+            id: format!("call_{}", idx),
+            call_type: "function".to_string(),
+            function: ToolFunction {
+                name: String::new(),
+                arguments: String::new(),
+            },
+            thought_signature: None,
+        });
+
+        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+            if !id.is_empty() {
+                entry.id = id.to_string();
+            }
+        }
+        if let Some(sig) = tc.get("thought_signature").and_then(|v| v.as_str()) {
+            if !sig.is_empty() {
+                entry.thought_signature = Some(sig.to_string());
+            }
+        }
+        let prev_len = entry.function.arguments.len();
+        if let Some(func) = tc.get("function") {
+            if let Some(n) = func.get("name").and_then(|v| v.as_str()) {
+                entry.function.name.push_str(n);
+            }
+            if let Some(a) = func.get("arguments").and_then(|v| v.as_str()) {
+                entry.function.arguments.push_str(a);
+            }
+        }
+        let cur = &tool_calls_map[&idx].function;
+        crate::hud::notify_tool_call_streaming_args(&cur.name, &cur.arguments, cur.arguments.len());
+        let len = cur.arguments.len();
+        if is_local
+            && (len > MAX_LOCAL_TOOL_ARGS_BYTES
+                || (len > LOCAL_TOOL_ARGS_LOOP_CHECK_BYTES
+                    && len / LOCAL_TOOL_ARGS_LOOP_CHECK_STEP
+                        != prev_len / LOCAL_TOOL_ARGS_LOOP_CHECK_STEP
+                    && is_degenerate_repetition(
+                        &cur.arguments.as_bytes()[len - LOOP_TAIL_BYTES..],
+                    )))
+        {
+            return true;
+        }
+
+        if idx > 0 && cur.arguments.len() >= 12 {
+            // Only treat as a duplicate when the full argument JSON is byte-identical.
+            // Prefix/path heuristics produced false positives during streaming (partial
+            // args) and for parallel reads of the same file with different line ranges.
+            let is_dup = tool_calls_map.range(..idx).any(|(_, other)| {
+                other.function.name == cur.name && other.function.arguments == cur.arguments
+            });
+            if is_dup {
+                tool_calls_map.remove(&idx);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn strip_recovered_tool_markup(text: &str) -> String {
@@ -1080,6 +1131,96 @@ pub(crate) fn parse_kimi_tool_calls(text: &str, valid_names: &[&str]) -> Vec<Too
 // ─────────────────────────────────────────────────────────────────────────────
 // Native Anthropic Messages API (/v1/messages)
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tool_call_delta_tests {
+    use super::*;
+
+    /// The session-1797071021 loop: one key repeated until the stream is cut.
+    fn runaway_memory_args(size: usize) -> String {
+        let mut args = String::from(r#"{"op":"remember","query":"x""#);
+        while args.len() < size {
+            args.push_str(r#","kind":"durum""#);
+        }
+        args.truncate(size);
+        args
+    }
+
+    /// A `write` call whose content looks like real source: varied identifiers, numbers, prose.
+    fn source_write_args(size: usize) -> String {
+        const WORDS: [&str; 7] = [
+            "parse", "cache", "index", "token", "batch", "retry", "frame",
+        ];
+        let mut args = String::from(r#"{"path":"src/gen.rs","content":""#);
+        let mut i = 0usize;
+        while args.len() < size {
+            let w = WORDS[i % WORDS.len()];
+            let v = WORDS[(i * 3 + 1) % WORDS.len()];
+            args.push_str(&format!(
+                "/// {w}s the {v} for slot {i}.\\nfn {w}_{i}(x: u32) -> u32 {{ x * {} + {} }}\\n",
+                i * 7 % 101,
+                i ^ 0x5a
+            ));
+            i += 1;
+        }
+        args.truncate(size);
+        args
+    }
+
+    /// Streams `args` as one `write`/`memory` call in 64-byte deltas, as llama-server does, and
+    /// returns whether the stream was stopped plus the accumulated calls.
+    fn stream_args(args: &str, is_local: bool) -> (bool, BTreeMap<usize, ToolCall>) {
+        let mut map = BTreeMap::new();
+        let head = [json!({"index": 0, "id": "c0", "function": {"name": "tool", "arguments": ""}})];
+        assert!(!accumulate_tool_call_deltas(&mut map, &head, is_local));
+        for chunk in args.as_bytes().chunks(64) {
+            let piece = std::str::from_utf8(chunk).unwrap();
+            let delta = [json!({"index": 0, "function": {"arguments": piece}})];
+            if accumulate_tool_call_deltas(&mut map, &delta, is_local) {
+                return (true, map);
+            }
+        }
+        (false, map)
+    }
+
+    #[test]
+    fn local_repetition_loop_is_cut_and_kept_for_rejection() {
+        let (stopped, map) = stream_args(&runaway_memory_args(20 * 1024), true);
+        assert!(
+            stopped,
+            "a 20 KiB local repetition loop must stop the stream"
+        );
+        let args = &map[&0].function.arguments;
+        assert!(args.len() > LOCAL_TOOL_ARGS_LOOP_CHECK_BYTES && args.len() < 20 * 1024);
+        assert!(
+            crate::tools::search::parse_args_resilient(args).is_err(),
+            "the truncated call must reach the tool layer as malformed"
+        );
+    }
+
+    #[test]
+    fn large_local_write_payload_streams_in_full() {
+        let args = source_write_args(100 * 1024);
+        let (stopped, map) = stream_args(&args, true);
+        assert!(!stopped, "varied 100 KiB source must not look like a loop");
+        assert_eq!(map[&0].function.arguments, args);
+    }
+
+    #[test]
+    fn cloud_repetition_is_not_cut() {
+        let (stopped, map) = stream_args(&runaway_memory_args(20 * 1024), false);
+        assert!(!stopped, "cloud endpoints are not capped");
+        assert_eq!(map[&0].function.arguments.len(), 20 * 1024);
+    }
+
+    #[test]
+    fn local_args_past_the_hard_ceiling_are_cut() {
+        let (stopped, map) = stream_args(&source_write_args(600 * 1024), true);
+        assert!(stopped);
+        let len = map[&0].function.arguments.len();
+        assert!(len > MAX_LOCAL_TOOL_ARGS_BYTES && len < 600 * 1024, "{len}");
+    }
+}
 
 #[cfg(test)]
 mod adaptive_reasoning_tests {

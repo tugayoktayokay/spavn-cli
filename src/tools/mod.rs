@@ -917,7 +917,6 @@ pub(crate) fn prompt_user_approval(
 
 pub fn execute_tool(ctx: &mut ToolContext, name: &str, args_json: &str) -> String {
     ctx.tool_step_counter += 1;
-    let args = parse_args_resilient(args_json);
     let normalized = name.trim().to_lowercase();
     if ctx.phase == crate::spavn_engine::AgentPhase::Plan && phase_locked_tool(&normalized) {
         return format!(
@@ -925,6 +924,10 @@ pub fn execute_tool(ctx: &mut ToolContext, name: &str, args_json: &str) -> Strin
             normalized
         );
     }
+    let args = match parse_args_resilient(args_json) {
+        Ok(args) => args,
+        Err(defect) => return malformed_args_error(&normalized, &defect),
+    };
     match normalized.as_str() {
         "read" | "read_file" | "cat" | "view" => exec_read(ctx, &args),
         "edit" | "edit_file" | "replace" | "patch" => exec_edit(ctx, &args),
@@ -1081,7 +1084,10 @@ pub fn batch_call_safe(ctx: &ToolContext, name: &str, args_json: &str) -> bool {
     ) {
         return true;
     }
-    let args = parse_args_resilient(args_json);
+    // Unparseable arguments are rejected by `execute_tool` before any prompt.
+    let Ok(args) = parse_args_resilient(args_json) else {
+        return true;
+    };
     let raw_path = args
         .get("path")
         .or_else(|| args.get("file_path"))

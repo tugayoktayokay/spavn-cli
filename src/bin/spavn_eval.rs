@@ -229,7 +229,13 @@ fn init_git_repo(dir: &Path) -> bool {
             .map(|s| s.success())
             .unwrap_or(false)
     };
-    git(&["init", "-q"]) && git(&["add", "-A"]) && git(&["commit", "-q", "-m", "fixture"])
+    // Stored in the repo config so every later git call in this scratch repo (the agent's,
+    // SPAVN's own) sees it; a user-level `core.fsmonitor=true` would otherwise start one
+    // daemon per attempt that outlives the deleted directory.
+    git(&["init", "-q"])
+        && git(&["config", "core.fsmonitor", "false"])
+        && git(&["add", "-A"])
+        && git(&["commit", "-q", "-m", "fixture"])
 }
 
 /// Gate counters of one attempt, summed for the end-of-run line.
@@ -243,6 +249,7 @@ struct GateTotals {
     model_runs: u64,
     ran_suite: usize,
     final_green: usize,
+    tampered: usize,
 }
 
 impl GateTotals {
@@ -264,6 +271,9 @@ impl GateTotals {
         if gate.get("final_green").and_then(Value::as_bool) == Some(true) {
             self.final_green += 1;
         }
+        if gate.get("tampered").and_then(Value::as_bool) == Some(true) {
+            self.tampered += 1;
+        }
     }
 }
 
@@ -275,6 +285,13 @@ fn private_target_dir(dir: &Path) -> PathBuf {
     dir.parent().unwrap_or(dir).join("target-cache")
 }
 
+/// The same for Python: a `sys.pycache_prefix` shared by every attempt (macOS ships one in
+/// `~/Library/Caches`) keys bytecode on the source path and its second-resolution mtime and
+/// size, so an unfixed copy of a fixture can load the previous attempt's fixed `.pyc`.
+fn private_pycache_dir(dir: &Path) -> PathBuf {
+    dir.parent().unwrap_or(dir).join("pycache-cache")
+}
+
 /// Runs `verify` in `dir`; true when it exits 0.
 fn verify_passes(dir: &Path, verify: &str) -> bool {
     Command::new("sh")
@@ -282,6 +299,7 @@ fn verify_passes(dir: &Path, verify: &str) -> bool {
         .arg(verify)
         .current_dir(dir)
         .env("CARGO_TARGET_DIR", private_target_dir(dir))
+        .env("PYTHONPYCACHEPREFIX", private_pycache_dir(dir))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -313,6 +331,7 @@ fn run_agent(opts: &Options, task: &Task, work: &Path, scratch: &Path) -> Result
         .current_dir(work)
         .env("SPAVN_UPDATE_CHECK", "0")
         .env("CARGO_TARGET_DIR", private_target_dir(work))
+        .env("PYTHONPYCACHEPREFIX", private_pycache_dir(work))
         .stdin(Stdio::null())
         .stdout(Stdio::from(open(&stdout_path)?))
         .stderr(Stdio::from(open(&stderr_path)?));
@@ -525,8 +544,8 @@ fn main() {
     if gate_totals.attempts > 0 {
         let g = &gate_totals;
         println!(
-            "\ngate: model ran the suite itself in {}/{} attempts; {} nudge(s), {} auto-run(s), {} baseline check(s), {} unproven footer(s); suite green at the end in {}/{}",
-            g.ran_suite, g.attempts, g.nudges, g.autoruns, g.baselines, g.unproven, g.final_green, g.attempts
+            "\ngate: model ran the suite itself in {}/{} attempts; {} nudge(s), {} auto-run(s), {} baseline check(s), {} unproven footer(s); suite green at the end in {}/{}; tests left weakened in {}",
+            g.ran_suite, g.attempts, g.nudges, g.autoruns, g.baselines, g.unproven, g.final_green, g.attempts, g.tampered
         );
     }
     println!(

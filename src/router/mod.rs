@@ -184,15 +184,36 @@ pub(crate) static LOCAL_MODELS_CACHE: std::sync::Mutex<
     Option<(std::time::Instant, String, Vec<DiscoveredLocalModel>)>,
 > = std::sync::Mutex::new(None);
 
-pub fn discover_local_models(
-    discovery_url: &str,
-    force_refresh: bool,
-) -> Vec<DiscoveredLocalModel> {
+/// A local server's model list, and whether the server itself produced it.
+#[derive(Debug, Clone)]
+pub enum LocalModels {
+    /// The server answered (now, or within the in-memory cache window) with this list.
+    Listed(Vec<DiscoveredLocalModel>),
+    /// The server did not answer; this is the list it returned the last time it did, empty if
+    /// it never has. An id missing from it proves nothing about the server.
+    Unreachable(Vec<DiscoveredLocalModel>),
+}
+
+impl LocalModels {
+    pub fn models(&self) -> &[DiscoveredLocalModel] {
+        match self {
+            LocalModels::Listed(m) | LocalModels::Unreachable(m) => m,
+        }
+    }
+
+    pub fn into_models(self) -> Vec<DiscoveredLocalModel> {
+        match self {
+            LocalModels::Listed(m) | LocalModels::Unreachable(m) => m,
+        }
+    }
+}
+
+pub fn discover_local_models(discovery_url: &str, force_refresh: bool) -> LocalModels {
     if !force_refresh {
         if let Ok(guard) = LOCAL_MODELS_CACHE.lock() {
-            if let Some((ts, ref url, ref list)) = *guard {
+            if let Some((ts, url, list)) = &*guard {
                 if url == discovery_url && ts.elapsed().as_secs() < 60 {
-                    return list.clone();
+                    return LocalModels::Listed(list.clone());
                 }
             }
         }
@@ -201,7 +222,7 @@ pub fn discover_local_models(
     // few seconds. Answering "no local models" then routes a local model id to a cloud
     // provider, so the last list this server returned stands in until it answers again.
     let Some(models) = fetch_local_models(discovery_url) else {
-        return last_known_local_models(discovery_url);
+        return LocalModels::Unreachable(last_known_local_models(discovery_url));
     };
     remember_local_models(discovery_url, &models);
     if let Ok(mut guard) = LOCAL_MODELS_CACHE.lock() {
@@ -211,7 +232,7 @@ pub fn discover_local_models(
             models.clone(),
         ));
     }
-    models
+    LocalModels::Listed(models)
 }
 
 fn last_local_models_path() -> std::path::PathBuf {
@@ -364,7 +385,7 @@ pub fn probe_local_endpoints(
             continue;
         }
         let (base_url, disc_url) = derive_base_and_discovery_urls(&cand);
-        let models = discover_local_models(&disc_url, true);
+        let models = discover_local_models(&disc_url, true).into_models();
         if !models.is_empty() {
             return Some((base_url, disc_url, models));
         }
@@ -1337,7 +1358,8 @@ pub fn refresh_ollama_context_window_async(base_url: String, model: String) {
 
 #[allow(dead_code)]
 pub fn detect_active_local_model(discovery_url: &str) -> Option<String> {
-    let list = discover_local_models(discovery_url, false);
+    let local = discover_local_models(discovery_url, false);
+    let list = local.models();
     if let Some(loaded) = list.iter().find(|m| m.loaded) {
         return Some(loaded.id.clone());
     }
@@ -1356,7 +1378,7 @@ pub fn resolve_endpoint(key: &str) -> ModelEndpoint {
             let discovered = cfg
                 .local_discovery_url
                 .as_deref()
-                .map(|u| discover_local_models(u, false))
+                .map(|u| discover_local_models(u, false).into_models())
                 .unwrap_or_default();
             let chosen = discovered
                 .iter()
@@ -1381,7 +1403,7 @@ pub fn resolve_endpoint(key: &str) -> ModelEndpoint {
             let discovered = cfg
                 .local_discovery_url
                 .as_deref()
-                .map(|u| discover_local_models(u, false))
+                .map(|u| discover_local_models(u, false).into_models())
                 .unwrap_or_default();
             let ctx_win = discovered
                 .iter()
@@ -1561,13 +1583,17 @@ pub fn resolve_endpoint(key: &str) -> ModelEndpoint {
     }
 
     // 4. Dynamic Local Discovery match (any model ID present on the configured local server)
-    if let Some(ref local_base) = cfg.local_base_url {
-        let discovered = cfg
-            .local_discovery_url
-            .as_deref()
-            .map(|u| discover_local_models(u, false))
-            .unwrap_or_default();
-        if let Some(found) = discovered.iter().find(|m| m.id.eq_ignore_ascii_case(clean)) {
+    let mut unreachable_local_base = None;
+    if let (Some(local_base), Some(disc_url)) = (
+        cfg.local_base_url.as_ref(),
+        cfg.local_discovery_url.as_deref(),
+    ) {
+        let local = discover_local_models(disc_url, false);
+        if let Some(found) = local
+            .models()
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(clean))
+        {
             return ModelEndpoint {
                 key: found.id.clone(),
                 label: format!("Local ({})", found.id),
@@ -1578,6 +1604,14 @@ pub fn resolve_endpoint(key: &str) -> ModelEndpoint {
                 has_quota_pool: false,
                 configured_context_window: found.context_window,
             };
+        }
+        // Only a server never reached from this SPAVN_HOME gives no evidence either way. A
+        // non-empty last-known list that lacks the key means the key is not a local model, and
+        // an explicit `SPAVN_BASE_URL` is where unknown keys are meant to go.
+        if matches!(&local, LocalModels::Unreachable(last) if last.is_empty())
+            && std::env::var_os("SPAVN_BASE_URL").is_none()
+        {
+            unreachable_local_base = Some(local_base);
         }
     }
 
@@ -1633,6 +1667,23 @@ pub fn resolve_endpoint(key: &str) -> ModelEndpoint {
                 }
             }
         }
+    }
+
+    // 4c. First contact: the local server did not answer (restarting, or llama-swap swapping a
+    // model) and there is no last-known list to check the key against. With no configured or
+    // catalog provider claiming it, it is a local id far more often than a cloud one, and the
+    // fallback provider below would reject it with a misleading 404.
+    if let Some(local_base) = unreachable_local_base {
+        return ModelEndpoint {
+            key: clean.to_string(),
+            label: format!("Local ({})", clean),
+            model: clean.to_string(),
+            base_url: local_base.clone(),
+            api_key: "local".to_string(),
+            is_local_flag: true,
+            has_quota_pool: false,
+            configured_context_window: None,
+        };
     }
 
     // 5. Fallback to first configured provider or environment base URL
@@ -1734,14 +1785,156 @@ mod tests {
                 spec_badge: String::new(),
             }];
             remember_local_models(url, &seen);
-            let got = discover_local_models(url, true);
+            let LocalModels::Unreachable(got) = discover_local_models(url, true) else {
+                panic!("a refused connection must not count as an answer");
+            };
             assert_eq!(got.len(), 1);
             assert_eq!(got[0].id, "qwen4-35b-a3b");
             assert_eq!(got[0].context_window, Some(131072));
             // Another server's list never stands in for this one.
-            assert!(discover_local_models("http://127.0.0.1:9/other/models", true).is_empty());
+            assert!(
+                discover_local_models("http://127.0.0.1:9/other/models", true)
+                    .models()
+                    .is_empty()
+            );
         });
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A temp SPAVN_HOME whose config points the local server at `discovery_url`, with one
+    /// placeholder cloud provider so `~/.omp/agent/models.yml` stays out of the test.
+    fn with_local_server_home<R>(tag: &str, discovery_url: &str, f: impl FnOnce() -> R) -> R {
+        let home = std::env::temp_dir().join(format!("spavn-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let (base, disc) = derive_base_and_discovery_urls(discovery_url);
+        let cfg = json!({
+            "local_base_url": base,
+            "local_discovery_url": disc,
+            "providers": [{
+                "id": "placeholder-cloud",
+                "title": "Placeholder",
+                "base_url": "https://cloud.invalid/v1",
+                "models": []
+            }]
+        });
+        std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
+        let out = crate::test_support::with_spavn_home(&home, f);
+        let _ = std::fs::remove_dir_all(home);
+        out
+    }
+
+    /// Runs `f` with `SPAVN_BASE_URL` set or cleared. Must be called inside the env lock
+    /// (i.e. from within `with_local_server_home`), which is not re-entrant.
+    fn with_base_url_env<R>(value: Option<&str>, f: impl FnOnce() -> R) -> R {
+        let prev = std::env::var_os("SPAVN_BASE_URL");
+        match value {
+            Some(v) => std::env::set_var("SPAVN_BASE_URL", v),
+            None => std::env::remove_var("SPAVN_BASE_URL"),
+        }
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        match prev {
+            Some(v) => std::env::set_var("SPAVN_BASE_URL", v),
+            None => std::env::remove_var("SPAVN_BASE_URL"),
+        }
+        out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    #[test]
+    fn unreachable_server_with_a_last_known_list_lacking_the_key_is_not_local() {
+        let url = "http://127.0.0.1:9/v1/models";
+        with_local_server_home("knownlocal", url, || {
+            with_base_url_env(None, || {
+                remember_local_models(
+                    url,
+                    &[DiscoveredLocalModel {
+                        id: "qwen4-35b-a3b".to_string(),
+                        loaded: false,
+                        context_window: None,
+                        spec_badge: String::new(),
+                    }],
+                );
+                let known = resolve_endpoint("qwen4-35b-a3b");
+                assert_eq!(known.base_url, "http://127.0.0.1:9/v1");
+                assert!(known.is_local_flag);
+
+                let other = resolve_endpoint("not-a-local-model");
+                assert_eq!(other.base_url, "https://cloud.invalid/v1");
+                assert!(!other.is_local_flag);
+            });
+        });
+    }
+
+    #[test]
+    fn explicit_base_url_env_keeps_unknown_keys_off_the_unreachable_local_server() {
+        with_local_server_home("envbaseurl", "http://127.0.0.1:9/v1/models", || {
+            assert!(!last_local_models_path().exists());
+            with_base_url_env(Some("https://custom.invalid/v1"), || {
+                let ep = resolve_endpoint("qwen4-35b-a3b-first-contact");
+                assert!(!ep.is_local_flag);
+                assert_ne!(ep.base_url, "http://127.0.0.1:9/v1");
+            });
+        });
+    }
+
+    #[test]
+    fn first_contact_with_an_unreachable_local_server_keeps_unknown_keys_local() {
+        // No `local_models_last.json` yet and the server refuses connections (port 9).
+        with_local_server_home("firstlocal", "http://127.0.0.1:9/v1/models", || {
+            with_base_url_env(None, first_contact_assertions);
+        });
+    }
+
+    fn first_contact_assertions() {
+        {
+            assert!(!last_local_models_path().exists());
+            let ep = resolve_endpoint("qwen4-35b-a3b-first-contact");
+            assert_eq!(ep.base_url, "http://127.0.0.1:9/v1");
+            assert_eq!(ep.model, "qwen4-35b-a3b-first-contact");
+            assert!(ep.is_local_flag);
+
+            // A cloud key still goes to its provider while the local server is down.
+            let cloud = resolve_endpoint("sonnet");
+            assert_eq!(cloud.base_url, "https://api.anthropic.com/v1");
+            assert!(!cloud.is_local_flag);
+        }
+    }
+
+    #[test]
+    fn a_key_the_answering_local_server_does_not_list_is_not_routed_local() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let body = r#"{"data":[{"id":"some-other-local-model"}]}"#;
+            for mut conn in listener.incoming().flatten() {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/v1/models");
+        with_local_server_home("listedlocal", &url, || {
+            let local_base = format!("http://127.0.0.1:{port}/v1");
+            let listed = resolve_endpoint("some-other-local-model");
+            assert_eq!(listed.base_url, local_base);
+            assert!(listed.is_local_flag);
+
+            let absent = resolve_endpoint("qwen4-35b-a3b-not-served");
+            assert_ne!(absent.base_url, local_base);
+            assert!(!absent.is_local_flag);
+        });
     }
 
     #[test]

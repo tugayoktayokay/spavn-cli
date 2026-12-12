@@ -2134,3 +2134,79 @@ mod harness_intelligence_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod malformed_args_tests {
+    use super::*;
+    use crate::spavn_engine::AgentPhase;
+
+    fn ctx() -> ToolContext {
+        ToolContext::new(
+            AccessMode::Sovereign,
+            "local".to_string(),
+            PathBuf::from("/tmp"),
+            AgentPhase::Code,
+        )
+    }
+
+    fn runaway_memory_args(closed: bool) -> String {
+        // Shape of session-1797071021: one key repeated by a model stuck in a repetition loop.
+        let mut args = String::from(r#"{"op":"remember","query":"x""#);
+        for _ in 0..2518 {
+            args.push_str(r#","kind":"durum""#);
+        }
+        if closed {
+            args.push('}');
+        }
+        args
+    }
+
+    #[test]
+    fn runaway_memory_args_fail_fast_with_expected_shape() {
+        let mut c = ctx();
+        for (closed, defect) in [
+            (true, "key 'kind' appears 2518 times"),
+            (false, "cut off before the closing `}`"),
+        ] {
+            let started = std::time::Instant::now();
+            let out = execute_tool(&mut c, "memory", &runaway_memory_args(closed));
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "must not reach the memory backend"
+            );
+            assert!(
+                out.starts_with("Tool 'memory' rejected, nothing ran"),
+                "{out}"
+            );
+            assert!(out.contains(defect), "{out}");
+            assert!(
+                out.contains(r#""op":"recall"|"remember""#) && out.contains(r#""query":string"#),
+                "error must carry the expected argument shape: {out}"
+            );
+            assert!(!out.contains('\n') && out.len() < 400, "{out}");
+        }
+    }
+
+    #[test]
+    fn memory_without_query_names_the_missing_key() {
+        let mut c = ctx();
+        let out = execute_tool(&mut c, "memory", r#"{"op":"remember","kind":"durum"}"#);
+        assert!(out.contains("missing required non-empty 'query'"), "{out}");
+        assert!(out.contains(r#""kind"?:"durum"|"karar""#), "{out}");
+        let out = execute_tool(&mut c, "memory", r#"{"op":"forget","query":"x"}"#);
+        assert!(out.contains("unknown op 'forget'"), "{out}");
+    }
+
+    #[test]
+    fn fenced_and_prose_wrapped_args_still_parse() {
+        assert_eq!(
+            parse_args_resilient("```json\n{\"path\":\"a\"}\n```").unwrap(),
+            json!({"path": "a"})
+        );
+        assert_eq!(
+            parse_args_resilient("call: {\"path\":\"a\"} done").unwrap(),
+            json!({"path": "a"})
+        );
+        assert_eq!(parse_args_resilient("  ").unwrap(), json!({}));
+    }
+}

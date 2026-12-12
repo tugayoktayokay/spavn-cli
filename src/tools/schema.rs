@@ -168,7 +168,7 @@ pub fn tool_definitions() -> Value {
                     "properties": {
                         "op": { "type": "string", "enum": ["recall", "remember"], "description": "recall | remember" },
                         "query": { "type": "string", "description": "Query, or note text" },
-                        "kind": { "type": "string", "description": "durum | karar | bilgi | not" }
+                        "kind": { "type": "string", "enum": ["durum", "karar", "bilgi", "tercih", "not"], "description": "Record kind for remember" }
                     },
                     "required": ["op", "query"]
                 }
