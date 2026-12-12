@@ -5694,6 +5694,10 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
                 "user.email=t@t",
                 "-c",
                 "commit.gpgsign=false",
+                // A user-level core.fsmonitor=true starts one daemon per scratch repo, and
+                // `git add` can then wait on it indefinitely.
+                "-c",
+                "core.fsmonitor=false",
             ])
             .args(args)
             .current_dir(dir)
