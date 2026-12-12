@@ -294,6 +294,9 @@ struct AgentRun {
     timed_out: bool,
     exit_ok: bool,
     reply: Value,
+    /// Last lines of the agent's stderr: the scratch directory is deleted after the run, so
+    /// this is the only trace left of why a failed attempt failed.
+    stderr_tail: String,
 }
 
 fn run_agent(opts: &Options, task: &Task, work: &Path, scratch: &Path) -> Result<AgentRun, String> {
@@ -338,10 +341,17 @@ fn run_agent(opts: &Options, task: &Task, work: &Path, scratch: &Path) -> Result
         .rev()
         .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
         .unwrap_or(Value::Null);
+    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| !l.starts_with("[spavn:progress]"))
+        .collect();
+    let stderr_tail = lines[lines.len().saturating_sub(15)..].join("\n");
     Ok(AgentRun {
         timed_out,
         exit_ok,
         reply,
+        stderr_tail,
     })
 }
 
@@ -369,12 +379,16 @@ fn run_task(opts: &Options, task: &Task, scratch_root: &Path) -> (Outcome, f64, 
         Ok(r) => r,
         Err(e) => return finish(Outcome::AgentError, json!({ "error": e })),
     };
-    let detail = json!({
+    let mut detail = json!({
         "status": run.reply.get("status"),
+        "error": run.reply.get("error"),
         "model": run.reply.get("model"),
         "messages": run.reply.get("messages_count"),
         "gate": run.reply.get("gate"),
     });
+    if run.timed_out || !run.exit_ok {
+        detail["stderr_tail"] = json!(run.stderr_tail);
+    }
     if run.timed_out {
         return finish(Outcome::Timeout, detail);
     }

@@ -197,15 +197,72 @@ pub fn discover_local_models(
             }
         }
     }
-    let Ok((_, body)) = crate::http::get_text(discovery_url, &[], 5) else {
+    // A server that is restarting or swapping models (llama-swap) can fail this probe for a
+    // few seconds. Answering "no local models" then routes a local model id to a cloud
+    // provider, so the last list this server returned stands in until it answers again.
+    let Some(models) = fetch_local_models(discovery_url) else {
+        return last_known_local_models(discovery_url);
+    };
+    remember_local_models(discovery_url, &models);
+    if let Ok(mut guard) = LOCAL_MODELS_CACHE.lock() {
+        *guard = Some((
+            std::time::Instant::now(),
+            discovery_url.to_string(),
+            models.clone(),
+        ));
+    }
+    models
+}
+
+fn last_local_models_path() -> std::path::PathBuf {
+    crate::config::spavn_dir().join("local_models_last.json")
+}
+
+/// Persists the model list a local server returned, keyed by its discovery URL.
+fn remember_local_models(discovery_url: &str, models: &[DiscoveredLocalModel]) {
+    let entries: Vec<Value> = models
+        .iter()
+        .map(|m| serde_json::json!({ "id": m.id, "context_window": m.context_window }))
+        .collect();
+    let doc = serde_json::json!({ "url": discovery_url, "models": entries });
+    let _ = std::fs::write(last_local_models_path(), doc.to_string());
+}
+
+/// The list `discovery_url` returned the last time it answered; empty if it never did.
+fn last_known_local_models(discovery_url: &str) -> Vec<DiscoveredLocalModel> {
+    let Ok(raw) = std::fs::read_to_string(last_local_models_path()) else {
         return Vec::new();
     };
-    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
         return Vec::new();
     };
-    let Some(arr) = val.get("data").and_then(|d| d.as_array()) else {
+    if doc.get("url").and_then(|u| u.as_str()) != Some(discovery_url) {
         return Vec::new();
-    };
+    }
+    doc.get("models")
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m.get("id")?.as_str()?;
+            Some(DiscoveredLocalModel {
+                id: id.to_string(),
+                loaded: false,
+                context_window: m
+                    .get("context_window")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+                spec_badge: infer_local_model_spec_badge(id),
+            })
+        })
+        .collect()
+}
+
+/// One live probe of a local server's model list; `None` when it did not answer with one.
+fn fetch_local_models(discovery_url: &str) -> Option<Vec<DiscoveredLocalModel>> {
+    let (_, body) = crate::http::get_text(discovery_url, &[], 5).ok()?;
+    let val = serde_json::from_str::<Value>(&body).ok()?;
+    let arr = val.get("data").and_then(|d| d.as_array())?;
     let mut models = Vec::new();
     for item in arr {
         let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
@@ -231,14 +288,7 @@ pub fn discover_local_models(
             spec_badge: infer_local_model_spec_badge(id),
         });
     }
-    if let Ok(mut guard) = LOCAL_MODELS_CACHE.lock() {
-        *guard = Some((
-            std::time::Instant::now(),
-            discovery_url.to_string(),
-            models.clone(),
-        ));
-    }
-    models
+    Some(models)
 }
 
 pub fn derive_base_and_discovery_urls(raw_url: &str) -> (String, String) {
@@ -1668,6 +1718,31 @@ pub struct CompletionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreachable_local_server_keeps_its_last_known_models() {
+        let home = std::env::temp_dir().join(format!("spavn-lastlocal-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&home);
+        // Port 9 on loopback refuses connections: the server is "restarting".
+        let url = "http://127.0.0.1:9/v1/models";
+        crate::test_support::with_spavn_home(&home, || {
+            assert!(last_known_local_models(url).is_empty());
+            let seen = vec![DiscoveredLocalModel {
+                id: "qwen4-35b-a3b".to_string(),
+                loaded: true,
+                context_window: Some(131072),
+                spec_badge: String::new(),
+            }];
+            remember_local_models(url, &seen);
+            let got = discover_local_models(url, true);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].id, "qwen4-35b-a3b");
+            assert_eq!(got[0].context_window, Some(131072));
+            // Another server's list never stands in for this one.
+            assert!(discover_local_models("http://127.0.0.1:9/other/models", true).is_empty());
+        });
+        let _ = std::fs::remove_dir_all(home);
+    }
 
     #[test]
     fn infer_local_model_spec_badge_detects_all_moe_families_and_patterns() {

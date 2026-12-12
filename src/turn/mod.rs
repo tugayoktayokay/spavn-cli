@@ -1712,8 +1712,14 @@ pub(crate) fn run_agent_turn(
                             RESET
                         );
                     }
-                    let args =
-                        serde_json::json!({ "command": cmd, "timeout_sec": 300 }).to_string();
+                    // Foreground to the end (no auto-background): nothing would wait for a
+                    // background job here, and the turn ends right after this run.
+                    let args = serde_json::json!({
+                        "command": cmd,
+                        "timeout_sec": 900,
+                        "auto_background_sec": 0
+                    })
+                    .to_string();
                     let cwd_before = if ctx.last_cwd.is_dir() {
                         ctx.last_cwd.clone()
                     } else {
@@ -1734,16 +1740,25 @@ pub(crate) fn run_agent_turn(
                     if lvl > highest_verification_level {
                         highest_verification_level = lvl;
                     }
-                    let note = ChatMessage::user(format!(
-                        "[SPAVN AUTO TEST RUN — you did not run the suite, so SPAVN ran `{}`]:\n{}\n{}",
-                        cmd,
-                        out,
-                        if failed_tests.is_open() {
-                            "The suite is RED. Fix the cause in the code under test (do not weaken tests), then re-run it."
-                        } else {
-                            "Report this exact result to the user."
-                        }
-                    ));
+                    let note = ChatMessage::user(if command_never_ran(&out) {
+                        // Refused at the approval prompt or blocked by policy: the user's call
+                        // stands. Nothing was proven, and the answer says so.
+                        format!(
+                            "[SPAVN AUTO TEST RUN — SPAVN tried to run `{}`, but it did not run]:\n{}\nDo not run it again. Tell the user the test suite was not run, and why.",
+                            cmd, out
+                        )
+                    } else {
+                        format!(
+                            "[SPAVN AUTO TEST RUN — you did not run the suite, so SPAVN ran `{}`]:\n{}\n{}",
+                            cmd,
+                            out,
+                            if failed_tests.is_open() {
+                                "The suite is RED. Fix the cause in the code under test (do not weaken tests), then re-run it."
+                            } else {
+                                "Report this exact result to the user."
+                            }
+                        )
+                    });
                     append_message(session_file, &note);
                     messages.push(note);
                     continue;

@@ -1160,6 +1160,28 @@ fn is_env_error(output: &str) -> bool {
         .any(|p| output.contains(p))
 }
 
+/// A `bash` result that means the command never ran: refused by the approval gate, the
+/// protected-path policy or the sandbox, or not spawned at all. Such a call proves nothing,
+/// green or red, and a zero exit code must not be read into it.
+pub fn command_never_ran(output: &str) -> bool {
+    let head = output.trim_start();
+    [
+        "User rejected command in SAFE mode.",
+        "User declined sensitive command in AUTO mode.",
+        "User declined sensitive script execution in AUTO mode.",
+        "BLOCKED by ",
+        "BLOCKED: ",
+        "Sandbox error:",
+        "Failed to spawn:",
+        "Execution error:",
+        "Background spawn error:",
+        "[SPAVN Bash Interceptor]:",
+        "[SPAVN] READ-ONLY PHASE",
+    ]
+    .iter()
+    .any(|p| head.starts_with(p))
+}
+
 /// True when the user's prompt restricts which commands may run ("do not run", "only run X",
 /// "çalıştırma", "yalnızca ..."). SPAVN then never runs the suite on its own.
 pub fn user_forbids_running(prompt: &str) -> bool {
@@ -1867,6 +1889,34 @@ fn is_unfiltered_full_suite_run(tokens: &[String]) -> bool {
     classify_test_ecosystem(tokens).is_some_and(|eco| eco.is_unfiltered_full_suite(tokens))
 }
 
+/// True when a normalized test run selects whole directories rather than single tests:
+/// unfiltered (`go test ./...`, `pytest`), or only directory targets (`pytest tests/`,
+/// `go test ./pkg/...`). A test-name filter (`-run`, `-k`, `-t`, `--filter`; a positional
+/// `cargo test name`) or a single test file narrows it. Runs SPAVN cannot parse count as
+/// suite-wide: nothing in them is known to narrow.
+fn is_suite_wide_run(tokens: &[String], dir: Option<&std::path::Path>) -> bool {
+    let Some(eco) = classify_test_ecosystem(tokens) else {
+        return true;
+    };
+    if eco.is_unfiltered_full_suite(tokens) {
+        return true;
+    }
+    let raw: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let targets = &raw[eco.runner_prefix_len(&raw)..];
+    if eco == TestEcosystem::Rust {
+        // `cargo test -p crate` is that crate's whole suite; a positional name filters it.
+        return targets.len() % 2 == 0 && targets.chunks(2).all(|pair| pair[0] == "-p");
+    }
+    !targets.is_empty()
+        && targets.iter().all(|t| {
+            !t.starts_with('-')
+                && (*t == "."
+                    || *t == "./..."
+                    || t.ends_with("/...")
+                    || dir.is_some_and(|d| d.join(t).is_dir()))
+        })
+}
+
 fn looks_like_test_file_arg(token: &str) -> bool {
     !token.starts_with('-')
         && (token.contains('/')
@@ -1988,7 +2038,10 @@ struct GreenRun {
     remote: bool,
     /// Canonical directory the run happened in; `None` when unknown (then it covers any project).
     dir: Option<std::path::PathBuf>,
-    /// Runner kinds of the run (see [`runner_kind`]).
+    /// Runner kinds of the full-suite runs in it (see [`runner_kind`]). A narrowed run
+    /// (`go test -run TestA`, `pytest -k a`, `cargo test foo`) proves only the tests it
+    /// selected, so it clears its own failures but leaves this empty: it never stands in for
+    /// the whole suite.
     kinds: Vec<String>,
 }
 
@@ -2076,6 +2129,9 @@ impl FailedTestRuns {
         cwd: Option<&std::path::Path>,
         remote: bool,
     ) -> VerificationLevel {
+        if command_never_ran(tool_output) {
+            return VerificationLevel::None;
+        }
         let (cmd, parsed) = shell_command_text(raw_args);
         if cmd.trim().is_empty() {
             if let Some((job, code)) = finished_job_report(tool_output) {
@@ -2260,13 +2316,20 @@ impl FailedTestRuns {
             self.red
                 .retain(|failed| !test_run_clears_failed(run, &failed.run));
         }
-        // Runners the failure tracker does not parse (`make test`, `flutter test`, ...) still
-        // earn `Test`; a passing run of any of them counts as the suite having run.
-        self.green.push(GreenRun {
-            remote,
-            dir: dir.map(canonical),
-            kinds: runs.iter().map(|r| runner_kind(r)).collect(),
-        });
+        // Runners the failure tracker does not parse (`make test`, `flutter test`, the
+        // declared command) carry no filter it could see, so a passing run counts as the suite.
+        let kinds: Vec<String> = runs
+            .iter()
+            .filter(|r| is_suite_wide_run(r, dir))
+            .map(|r| runner_kind(r))
+            .collect();
+        if !kinds.is_empty() {
+            self.green.push(GreenRun {
+                remote,
+                dir: dir.map(canonical),
+                kinds,
+            });
+        }
     }
 
     /// A failure counts while it is not known to predate this turn's edits.
@@ -2385,7 +2448,7 @@ impl FailedTestRuns {
                 !self
                     .green
                     .iter()
-                    .filter(|g| !g.remote)
+                    .filter(|g| !g.remote && !g.kinds.is_empty())
                     .any(|g| match &g.dir {
                         None => true,
                         Some(dir) => {
@@ -4626,6 +4689,113 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
             None,
         );
         assert!(!runs.has_pending() && !runs.green_run_seen());
+    }
+
+    #[test]
+    fn narrowed_test_run_does_not_stand_in_for_the_suite() {
+        let d = project(
+            "narrowed-run",
+            &[
+                ("go.mod", "module m\n"),
+                ("a_test.go", ""),
+                ("tests/test_a.py", ""),
+            ],
+        );
+        let mods = vec![d.join("a.go").to_string_lossy().to_string()];
+        let demands = suite_demands(&d, &mods);
+        assert_eq!(demands.len(), 1);
+        // Seen with qwen: the model ran only the test it fixed and skipped a slow one.
+        for narrowed in [
+            "go test ./... -run TestClamp -count=1",
+            "go test -run=TestClamp ./...",
+            "pytest -k clamp",
+            "pytest tests/test_a.py",
+            "cargo test clamp",
+            "npx jest -t clamp",
+        ] {
+            let mut runs = FailedTestRuns::default();
+            let lvl = runs.observe_with_output(&shell(narrowed), true, "ok", &mods, Some(&d));
+            assert_eq!(lvl, VerificationLevel::Test, "{narrowed}");
+            assert_eq!(runs.unsatisfied_suites(&demands).len(), 1, "{narrowed}");
+            assert!(!runs.green_run_seen(), "{narrowed}");
+        }
+        // Whole directories and whole packages are the suite.
+        for wide in [
+            "go test ./... -count=1 -v",
+            "go test .",
+            "pytest tests/",
+            "cargo test -p m",
+            "make test",
+        ] {
+            let mut runs = FailedTestRuns::default();
+            runs.observe_with_output(&shell(wide), true, "ok", &mods, Some(&d));
+            assert!(runs.unsatisfied_suites(&demands).is_empty(), "{wide}");
+        }
+        // A narrowed green re-run still clears its own earlier failure.
+        let mut runs = FailedTestRuns::default();
+        runs.observe_with_output(
+            &shell("go test -run TestClamp ./..."),
+            false,
+            "--- FAIL: TestClamp\nFAIL\tm\t0.1s\n(exit code 1)",
+            &mods,
+            Some(&d),
+        );
+        assert!(runs.is_open());
+        runs.observe_with_output(
+            &shell("go test -run TestClamp ./..."),
+            true,
+            "ok",
+            &mods,
+            Some(&d),
+        );
+        assert!(!runs.is_open());
+        assert_eq!(runs.unsatisfied_suites(&demands).len(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn refused_or_blocked_test_command_is_not_a_green_run() {
+        let d = project(
+            "refused-run",
+            &[("go.mod", "module m\n"), ("a_test.go", "")],
+        );
+        let mods = vec![d.join("a.go").to_string_lossy().to_string()];
+        let demands = suite_demands(&d, &mods);
+        assert_eq!(demands.len(), 1);
+        // Each of these returns with no exit code and no error signature; read naively they
+        // would count as a passing `go test`.
+        for refusal in [
+            "User rejected command in SAFE mode.",
+            "User declined sensitive command in AUTO mode.",
+            "BLOCKED by --sandbox: no sandbox runtime found.",
+            "Execution error: No such file or directory",
+            "[SPAVN] READ-ONLY PHASE (PLAN): tool 'bash' is locked.",
+        ] {
+            let mut runs = FailedTestRuns::default();
+            let lvl =
+                runs.observe_with_output(&shell("go test ./..."), true, refusal, &mods, Some(&d));
+            assert_eq!(lvl, VerificationLevel::None, "{refusal}");
+            assert!(!runs.green_run_seen(), "{refusal}");
+            assert_eq!(runs.unsatisfied_suites(&demands).len(), 1, "{refusal}");
+        }
+        // An earlier red run stays open when the re-run is refused.
+        let mut runs = FailedTestRuns::default();
+        runs.observe_with_output(
+            &shell("go test ./..."),
+            false,
+            "--- FAIL: TestA\nFAIL\tm\t0.1s\n(exit code 1)",
+            &mods,
+            Some(&d),
+        );
+        runs.observe_with_output(
+            &shell("go test ./..."),
+            true,
+            "User rejected command in SAFE mode.",
+            &mods,
+            Some(&d),
+        );
+        assert!(runs.is_open());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
