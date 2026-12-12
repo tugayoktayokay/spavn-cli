@@ -267,12 +267,21 @@ impl GateTotals {
     }
 }
 
+/// Build-output directory private to one attempt. Attempts copy the fixture with its file
+/// times, so a build cache shared between them (`CARGO_TARGET_DIR` exported in the caller's
+/// shell) would hand a later, unfixed copy the earlier attempt's fixed build: the verify
+/// command passes before the agent starts and the task reads as `broken-fixture`.
+fn private_target_dir(dir: &Path) -> PathBuf {
+    dir.parent().unwrap_or(dir).join("target-cache")
+}
+
 /// Runs `verify` in `dir`; true when it exits 0.
 fn verify_passes(dir: &Path, verify: &str) -> bool {
     Command::new("sh")
         .arg("-c")
         .arg(verify)
         .current_dir(dir)
+        .env("CARGO_TARGET_DIR", private_target_dir(dir))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -300,6 +309,7 @@ fn run_agent(opts: &Options, task: &Task, work: &Path, scratch: &Path) -> Result
         .arg(&task.prompt)
         .current_dir(work)
         .env("SPAVN_UPDATE_CHECK", "0")
+        .env("CARGO_TARGET_DIR", private_target_dir(work))
         .stdin(Stdio::null())
         .stdout(Stdio::from(open(&stdout_path)?))
         .stderr(Stdio::from(open(&stderr_path)?));
