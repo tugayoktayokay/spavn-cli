@@ -21,7 +21,7 @@
 - **Feature, panic log**: panics are appended to `~/.spavn/logs/panic.log` so a session that dies in a detached tab leaves a trace (MSRV raised to 1.81 for `PanicHookInfo`).
 
 ### Test Suite Isolation
-- **Fix, three tests failed only in the full parallel suite**: `SPAVN_HOME` is process-global, so edit/shell tests on other threads wrote audit records and background-job logs into another test's temporary root. Audit writes in tests are now opt-in per thread (`AUDIT_CAPTURE`), and the background-job tests hold the env lock. `cargo test --all-targets --all-features`: 564 tests green in 9 consecutive full runs; `clippy -D warnings` and `fmt --check` clean.
+- **Fix, three tests failed only in the full parallel suite**: `SPAVN_HOME` is process-global, so edit/shell tests on other threads wrote audit records and background-job logs into another test's temporary root. Audit writes in tests are now opt-in per thread (`AUDIT_CAPTURE`), and the background-job tests hold the env lock. `suite_detection_covers_every_supported_ecosystem` expected bare `unittest` on hosts without pytest, although its fixture keeps tests only under `tests/` (correctly detected as `unittest discover -s tests`); it passed only where pytest is installed. `cargo test --all-targets --all-features`: 564 tests green in 9 consecutive full runs on macOS and on Linux without pytest; `clippy -D warnings` and `fmt --check` clean.
 
 ## v0.2.44 (2026-12-11) — Installer Contract + Remote Search Fidelity
 

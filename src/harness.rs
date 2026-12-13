@@ -4752,9 +4752,12 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         for (name, files, edited, want) in cases {
             let d = project(name, &files);
             let got = suggest(&d, &[edited]);
-            // Python picks pytest when it is installed here, else the stdlib runner.
+            // Python picks pytest when it is installed here, else the stdlib runner; the fixture
+            // keeps its tests only under a package-less `tests/`, which needs `discover -s tests`.
             let want = match want {
-                Some("python3 -m pytest") if !*PYTEST_AVAILABLE => Some("python3 -m unittest"),
+                Some("python3 -m pytest") if !*PYTEST_AVAILABLE => {
+                    Some("python3 -m unittest discover -s tests")
+                }
                 other => other,
             };
             assert_eq!(got.as_deref(), want, "{name}");
