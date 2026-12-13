@@ -399,8 +399,16 @@ pub(crate) fn run_agent_turn(
         } else {
             endpoint.clone()
         };
+        // Tools audit under the model that actually issued the call: an escalated step used to be
+        // recorded under the session model, and callers that never set it left `"default"`.
+        if ctx.current_model != step_endpoint.key {
+            ctx.current_model = step_endpoint.key.clone();
+        }
+        spavn::session::record_session_model_use(session_file, &step_endpoint.key);
 
-        let max_ctx_tokens = step_endpoint.context_window_tokens();
+        // Compact against what the engine can *serve*, not what it advertises: a local 262 K
+        // window costs minutes of prefill per turn and ends in swap on a 36 GB box.
+        let max_ctx_tokens = step_endpoint.prompt_budget_tokens();
         let last_user_idx_for_anchor = messages
             .iter()
             .rposition(|m| {
@@ -728,9 +736,11 @@ pub(crate) fn run_agent_turn(
         let est_after = hud::estimate_messages_tokens(messages);
         last_observed_total_tokens = result.usage.total_tokens as usize;
         let actual_used = last_observed_total_tokens.max(est_after);
-        hud::set_context_window_usage(actual_used, step_endpoint.context_window_tokens());
+        // The HUD bar and the client events report the budget SPAVN fills against, so a full bar
+        // means "compaction triggered", not "the advertised window is 75 % empty".
+        hud::set_context_window_usage(actual_used, step_endpoint.prompt_budget_tokens());
         if spavn::events::is_installed() {
-            let limit = step_endpoint.context_window_tokens();
+            let limit = step_endpoint.prompt_budget_tokens();
             let pct = if limit == 0 {
                 0
             } else {

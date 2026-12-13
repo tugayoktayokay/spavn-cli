@@ -1,6 +1,6 @@
 [package]
 name = "spavn"
-version = "0.2.44"
+version = "0.2.45"
 edition = "2021"
 description = "Terminal-native coding agent that ships as one Rust binary: no async runtime, three direct dependencies"
 license = "MIT"
@@ -8,7 +8,7 @@ homepage = "https://spavn.dev"
 documentation = "https://github.com/tugayoktayokay/spavn-cli#readme"
 repository = "https://github.com/tugayoktayokay/spavn-cli"
 readme = "README.md"
-rust-version = "1.80"
+rust-version = "1.81"
 keywords = ["ai", "agent", "cli", "tui", "coding-agent"]
 categories = ["command-line-utilities", "development-tools"]
 authors = ["Tugay Oktay Okay"]

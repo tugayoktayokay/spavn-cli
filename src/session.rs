@@ -277,6 +277,75 @@ pub fn load_session_model(session: &Path) -> Option<String> {
     (!key.is_empty()).then(|| key.to_string())
 }
 
+/// `session-X.models` — append-only history of every model that served a step in this session
+/// (`<unix-secs>\t<model>` per switch). The `.model` sidecar only keeps the *latest* key, so a
+/// session that ran half on one model and half on another looked single-model in every review.
+fn session_models_log_path(session: &Path) -> PathBuf {
+    session.with_extension("models")
+}
+
+/// Records `model_key` as the model serving the next step, but only when it differs from the
+/// last recorded one, so the log is a list of switches rather than one line per step.
+pub fn record_session_model_use(session: &Path, model_key: &str) {
+    let key = model_key.trim();
+    if key.is_empty() {
+        return;
+    }
+    if load_session_model_history(session)
+        .last()
+        .is_some_and(|(_, last)| last == key)
+    {
+        return;
+    }
+    let path = session_models_log_path(session);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        secure_file(&path);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = f.write_all(format!("{}\t{}\n", ts, key).as_bytes());
+    }
+}
+
+/// `(unix_secs, model_key)` switches in chronological order; empty for sessions predating the log.
+pub fn load_session_model_history(session: &Path) -> Vec<(u64, String)> {
+    let Ok(raw) = fs::read_to_string(session_models_log_path(session)) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|l| {
+            let (ts, key) = l.split_once('\t')?;
+            let key = key.trim();
+            (!key.is_empty()).then(|| (ts.trim().parse().unwrap_or(0), key.to_string()))
+        })
+        .collect()
+}
+
+/// Copies the full session to `session-X.pre-compact-<n>.jsonl.bak` before compaction rewrites
+/// it in place. Compaction is lossy by design, and without this the agent could not verify its
+/// own earlier actions — it searched the pruned file, found nothing, and denied having done them.
+/// The `.bak` extension keeps the archive out of session listings and `latest_session_path`.
+pub fn archive_session_before_compact(session: &Path) -> Option<PathBuf> {
+    let meta = fs::metadata(session).ok()?;
+    if meta.len() == 0 {
+        return None;
+    }
+    let stem = session.file_stem()?.to_str()?;
+    let parent = session.parent()?;
+    let mut n = 1usize;
+    let target = loop {
+        let candidate = parent.join(format!("{}.pre-compact-{}.jsonl.bak", stem, n));
+        if !candidate.exists() {
+            break candidate;
+        }
+        n += 1;
+    };
+    fs::copy(session, &target).ok()?;
+    secure_file(&target);
+    Some(target)
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionSummary {
     pub path: PathBuf,
@@ -892,6 +961,7 @@ fn perform_compact_inner(
     }
 
     let mut touched_tools: Vec<String> = Vec::new();
+    let mut state_changes: Vec<String> = Vec::new();
     for (idx, m) in messages.iter_mut().enumerate().skip(1) {
         if let Some(ref c) = m.content {
             if c.contains("<active_skill") {
@@ -900,6 +970,11 @@ fn perform_compact_inner(
         }
         if let Some(ref tcs) = m.tool_calls {
             for tc in tcs {
+                if let Some(change) =
+                    describe_state_change(&tc.function.name, &tc.function.arguments)
+                {
+                    push_state_change(&mut state_changes, change);
+                }
                 let summary =
                     summarize_tool_args(&tc.function.name, &tc.function.arguments, "local");
                 let item = if summary.is_empty() {
@@ -968,6 +1043,12 @@ fn perform_compact_inner(
                             }
                         }
                     }
+                    // 1b. Carry state changes forward: they must survive every later compaction.
+                    let mut prior_changes = extract_state_changes_from_handoff(c);
+                    prior_changes.append(&mut state_changes);
+                    for change in prior_changes {
+                        push_state_change(&mut state_changes, change);
+                    }
 
                     // 2. Extract and merge verbatim user messages from older handoff
                     let prior_users = extract_user_messages_from_handoff(c);
@@ -998,6 +1079,9 @@ fn perform_compact_inner(
                             continue;
                         }
                         if t.starts_with("- [tools/files]:") {
+                            continue;
+                        }
+                        if t == STATE_CHANGES_HEADER.trim() || t.starts_with("- [changed]") {
                             continue;
                         }
                         if t.starts_with("- [user]:") {
@@ -1054,6 +1138,7 @@ fn perform_compact_inner(
         }
 
         let user_messages_section = build_user_messages_section(&mut user_messages);
+        let state_changes_section = format_state_changes_section(&state_changes);
 
         const MAX_COMPACT_TRANSCRIPT_LINES: usize = 18;
         const MAX_COMPACT_PROMPT_TRANSCRIPT_CHARS: usize = 10_000;
@@ -1107,6 +1192,7 @@ fn perform_compact_inner(
                  4. Verified Facts, Decisions & Failed Dead Ends (what already failed so it is NOT retried)\n\
                  5. Current State & Exact Pending Next Steps{}\n\n\
                  Touched tools/files: {}\n\n\
+                 State changes made by the agent (config/files/services it modified — keep every one):\n{}\n\n\
                  User Messages:\n{}\n\n\
                  Conversation Transcript:\n{}",
                 focus_instruction,
@@ -1114,6 +1200,11 @@ fn perform_compact_inner(
                     "(none)".to_string()
                 } else {
                     touched_tools.join(", ")
+                },
+                if state_changes_section.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    state_changes_section.clone()
                 },
                 if user_messages_section.is_empty() {
                     "(none)".to_string()
@@ -1178,6 +1269,12 @@ fn perform_compact_inner(
                 "[SPAVN Semantic Context Handoff{}]:\n{}",
                 focus_note, semantic_summary
             );
+            // Appended verbatim, never through the LLM: a summarizer that drops one line here is
+            // exactly how the agent ends up denying a change it made itself.
+            if !state_changes_section.is_empty() {
+                handoff_text.push_str("\n\n");
+                handoff_text.push_str(&state_changes_section);
+            }
             if !user_messages_section.is_empty() {
                 handoff_text.push_str("\n\n");
                 handoff_text.push_str(&user_messages_section);
@@ -1187,6 +1284,7 @@ fn perform_compact_inner(
         } else if !transcript_lines.is_empty()
             || !user_messages_section.is_empty()
             || !touched_tools.is_empty()
+            || !state_changes_section.is_empty()
         {
             let mut summary_body = String::new();
             if !transcript_lines.is_empty() {
@@ -1197,6 +1295,12 @@ fn perform_compact_inner(
                     summary_body.push('\n');
                 }
                 summary_body.push_str(&format!("- [tools/files]: {}", touched_tools.join(", ")));
+            }
+            if !state_changes_section.is_empty() {
+                if !summary_body.is_empty() {
+                    summary_body.push_str("\n\n");
+                }
+                summary_body.push_str(&state_changes_section);
             }
             if !user_messages_section.is_empty() {
                 if !summary_body.is_empty() {
@@ -1233,6 +1337,85 @@ fn perform_compact_inner(
 
 pub fn should_use_llm_compact(endpoint: &ModelEndpoint, focus: Option<&str>) -> bool {
     focus.is_some() || (!endpoint.is_local() && !endpoint.model.contains("free"))
+}
+
+const STATE_CHANGES_HEADER: &str = "[State Changes by Agent — verified actions, do NOT deny]:";
+const MAX_STATE_CHANGES: usize = 40;
+const STATE_CHANGE_MAX_CHARS: usize = 220;
+
+/// One line per state-changing tool call: file edits/writes and shell commands that
+/// [`crate::spavn_engine::shell_command_mutates`] flags. Read-only probes return `None`.
+fn describe_state_change(name: &str, args_json: &str) -> Option<String> {
+    use crate::tools::get_str_alias;
+    let val: serde_json::Value = serde_json::from_str(args_json).ok()?;
+    match name {
+        "edit" | "write" | "edit_file" | "write_file" => {
+            let mut paths: Vec<String> = Vec::new();
+            let p = get_str_alias(&val, &["path", "file_path", "file", "filepath"]);
+            if !p.is_empty() {
+                paths.push(p.to_string());
+            }
+            if let Some(files) = val.get("files").and_then(|v| v.as_array()) {
+                for f in files {
+                    if let Some(fp) = f.get("path").and_then(|v| v.as_str()) {
+                        if !paths.iter().any(|x| x == fp) {
+                            paths.push(fp.to_string());
+                        }
+                    }
+                }
+            }
+            let verb = if name.starts_with("write") {
+                "write"
+            } else {
+                "edit"
+            };
+            let p = paths
+                .into_iter()
+                .map(|p| crate::session::one_line(&p, 120))
+                .collect::<Vec<_>>();
+            (!p.is_empty()).then(|| format!("- [changed] {} {}", verb, p.join(", ")))
+        }
+        "bash" => {
+            let command = get_str_alias(&val, &["command", "cmd", "script", "shell"]);
+            if command.trim().is_empty() || !crate::spavn_engine::shell_command_mutates(command) {
+                return None;
+            }
+            let host = get_str_alias(&val, &["host", "target"]);
+            let host = if host.is_empty() { "local" } else { host };
+            Some(format!(
+                "- [changed] bash [{}] {}",
+                host,
+                one_line(command, STATE_CHANGE_MAX_CHARS)
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Dedups and keeps the newest [`MAX_STATE_CHANGES`] entries.
+fn push_state_change(list: &mut Vec<String>, change: String) {
+    list.retain(|c| c != &change);
+    list.push(change);
+    if list.len() > MAX_STATE_CHANGES {
+        let drop = list.len() - MAX_STATE_CHANGES;
+        list.drain(..drop);
+    }
+}
+
+fn format_state_changes_section(changes: &[String]) -> String {
+    if changes.is_empty() {
+        return String::new();
+    }
+    format!("{}\n{}", STATE_CHANGES_HEADER, changes.join("\n"))
+}
+
+fn extract_state_changes_from_handoff(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("- [changed] "))
+        .map(str::to_string)
+        .collect()
 }
 pub fn format_compact_done_banner(before_tok: usize, after_tok: usize, saved_pct: usize) -> String {
     tr_en(
@@ -2038,5 +2221,165 @@ mod tests {
         );
         let without_tool = vec![ChatMessage::system("sys"), ChatMessage::user("hello")];
         assert!(estimate_tokens(&msgs) > estimate_tokens(&without_tool));
+    }
+
+    fn bash_call(id: &str, host: &str, command: &str) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            reasoning_content: None,
+            tool_calls: Some(vec![crate::router::ToolCall {
+                id: id.to_string(),
+                call_type: "function".to_string(),
+                function: crate::router::ToolFunction {
+                    name: "bash".to_string(),
+                    arguments: serde_json::json!({ "command": command, "host": host }).to_string(),
+                },
+                thought_signature: None,
+            }]),
+            tool_call_id: None,
+            name: None,
+            thought_signature: None,
+        }
+    }
+
+    #[test]
+    fn compaction_keeps_agent_state_changes_across_repeated_compactions() {
+        let ep = dummy_local_endpoint();
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("local modelleri ayarla"),
+            bash_call(
+                "b1",
+                "m3",
+                "cp -p ~/.config/llama-swap/config.yaml /tmp/bak && sed -i '' 's/-c 262144/-c 131072/' ~/.config/llama-swap/config.yaml",
+            ),
+            ChatMessage::tool_result("b1", "bash", "ok"),
+            bash_call("b2", "m3", "grep -n ctx ~/.config/llama-swap/config.yaml"),
+            ChatMessage::tool_result("b2", "bash", "4: -c 131072"),
+        ];
+        for step in 0..8 {
+            msgs.push(dummy_assistant_tool_call(step));
+            msgs.push(dummy_tool_result(step, 400));
+        }
+        perform_manual_compact(&ep, &mut msgs, None);
+        let h1 = msgs[1].content.clone().unwrap_or_default();
+        assert!(h1.contains(STATE_CHANGES_HEADER), "{h1}");
+        assert!(h1.contains("- [changed] bash [m3] cp -p ~/.config/llama-swap/config.yaml"));
+        let section = &h1[h1.find(STATE_CHANGES_HEADER).unwrap()..];
+        assert!(
+            !section.contains("[changed] bash [m3] grep"),
+            "read-only probes are not state changes: {section}"
+        );
+
+        // A later write plus a second compaction: the first change must still be there, once.
+        msgs.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            reasoning_content: None,
+            tool_calls: Some(vec![crate::router::ToolCall {
+                id: "w1".to_string(),
+                call_type: "function".to_string(),
+                function: crate::router::ToolFunction {
+                    name: "write".to_string(),
+                    arguments: serde_json::json!({ "path": "src/new.rs", "content": "x" })
+                        .to_string(),
+                },
+                thought_signature: None,
+            }]),
+            tool_call_id: None,
+            name: None,
+            thought_signature: None,
+        });
+        msgs.push(ChatMessage::tool_result("w1", "write", "ok"));
+        for step in 20..28 {
+            msgs.push(dummy_assistant_tool_call(step));
+            msgs.push(dummy_tool_result(step, 400));
+        }
+        perform_manual_compact(&ep, &mut msgs, None);
+        let h2 = msgs[1].content.clone().unwrap_or_default();
+        assert_eq!(h2.matches(STATE_CHANGES_HEADER).count(), 1, "{h2}");
+        assert_eq!(
+            h2.matches("cp -p ~/.config/llama-swap/config.yaml").count(),
+            1,
+            "{h2}"
+        );
+        assert!(h2.contains("- [changed] write src/new.rs"), "{h2}");
+    }
+
+    #[test]
+    fn archive_before_compact_keeps_the_full_session_outside_listings() {
+        let dir = std::env::temp_dir().join(format!(
+            "spavn-precompact-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let session = dir.join("session-42.jsonl");
+        let full = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("u1"),
+            dummy_assistant("DEVSTRAL_OK"),
+        ];
+        rewrite_session(&session, &full);
+
+        let a1 = archive_session_before_compact(&session).expect("first archive");
+        rewrite_session(&session, &full[..2]);
+        let a2 = archive_session_before_compact(&session).expect("second archive");
+        assert_ne!(
+            a1, a2,
+            "a second compaction must not overwrite the first archive"
+        );
+        assert!(fs::read_to_string(&a1).unwrap().contains("DEVSTRAL_OK"));
+        assert!(!fs::read_to_string(&a2).unwrap().contains("DEVSTRAL_OK"));
+        let jsonl: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            .collect();
+        assert_eq!(jsonl.len(), 1, "archives must not show up as sessions");
+        assert!(archive_session_before_compact(&dir.join("missing.jsonl")).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_model_history_records_each_switch_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "spavn-model-hist-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let session = dir.join("session-7.jsonl");
+        assert!(load_session_model_history(&session).is_empty());
+        for key in [
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash",
+            " ",
+            "claude-opus-5-5-medium",
+            "claude-opus-5-5-medium",
+            "deepseek-v4.1-flash",
+        ] {
+            record_session_model_use(&session, key);
+        }
+        let keys: Vec<String> = load_session_model_history(&session)
+            .into_iter()
+            .map(|(_, k)| k)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "deepseek-v4.1-flash",
+                "claude-opus-5-5-medium",
+                "deepseek-v4.1-flash"
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

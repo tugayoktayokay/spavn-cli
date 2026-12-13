@@ -42,10 +42,58 @@ impl Drop for PersistentToolShutdownGuard {
     }
 }
 
+/// Append one panic to `~/.spavn/logs/panic.log` before the process dies.
+///
+/// The default hook only prints to the terminal that owns stderr, so a session that aborts in a
+/// detached tab, a bridge pipe or a sub-agent thread leaves no trace at all — which is exactly the
+/// "the message just stopped" report. Never panics itself: a failure here must not mask the
+/// original panic.
+fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
+    use std::io::Write as _;
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return;
+    }
+    let dir = PathBuf::from(&home).join(".spavn/logs");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let location = info
+        .location()
+        .map(|l| format!("{}:{}", l.file(), l.line()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let payload = info
+        .payload()
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| info.payload().downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "<non-string panic payload>".to_string());
+    let thread = std::thread::current()
+        .name()
+        .unwrap_or("<unnamed>")
+        .to_string();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("panic.log"))
+    {
+        let _ = writeln!(
+            f,
+            "--- ts={stamp} pid={} thread={thread} at={location}\n{payload}",
+            std::process::id()
+        );
+    }
+}
+
 fn main() {
     let _tool_shutdown_guard = PersistentToolShutdownGuard;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        record_panic(info);
         spavn::tools::shutdown_persistent_tools();
         reset_scroll_region();
         hud::restore_window_title();

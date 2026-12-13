@@ -686,8 +686,8 @@ pub(super) fn cmd_role_set(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOut
                 "{}{}{}",
                 YELLOW,
         tr_en(
-                    "Kullanım: /role <auto|coder|reviewer|security|test|docs|refactor> [isteğe bağlı görev]",
-                    "Usage: /role <auto|coder|reviewer|security|test|docs|refactor> [optional task]"
+                    "Kullanım: /role <auto|coder|research|reviewer|security|test|docs|refactor> [isteğe bağlı görev]",
+                    "Usage: /role <auto|coder|research|reviewer|security|test|docs|refactor> [optional task]"
                 ),
                 RESET
             );

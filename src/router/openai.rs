@@ -32,6 +32,23 @@ pub(crate) fn is_retryable_upstream_error(err: &str) -> bool {
         || err.contains("overloaded_error")
 }
 
+pub(crate) fn is_stream_truncation(err: &str) -> bool {
+    if !err.starts_with("Stream read error") {
+        return false;
+    }
+    // ureq reports an unexpected FIN mid-body as `UnexpectedEof` / "Peer disconnected";
+    // the socket reset variants are the same event seen through a different syscall.
+    [
+        "Peer disconnected",
+        "UnexpectedEof",
+        "broken pipe",
+        "Connection reset",
+        "connection closed",
+    ]
+    .iter()
+    .any(|marker| err.contains(marker))
+}
+
 thread_local! {
     static TURN_REASONING_EFFORT: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
@@ -268,6 +285,9 @@ where
     let mut finish_reason: Option<String> = None;
     let mut stream_hold_buf = String::new();
     let mut in_inline_tool_block = false;
+    // Set when the peer killed the socket after some tokens had already streamed: the partial
+    // answer is still valid, so the turn is not failed — it is flagged instead.
+    let mut truncated_err: Option<String> = None;
     const INLINE_TOOL_OPEN_TAGS: &[&str] = &[
         "<｜DSML｜",
         "<|DSML|",
@@ -285,7 +305,20 @@ where
         }
         let line = match rx.recv_timeout(std::time::Duration::from_millis(150)) {
             Ok(StreamEvent::Line(line)) => line,
-            Ok(StreamEvent::Failed(err)) => return Err(err),
+            Ok(StreamEvent::Failed(err)) => {
+                if is_stream_truncation(&err)
+                    && (!content.is_empty() || !reasoning.is_empty() || !tool_calls_map.is_empty())
+                {
+                    crate::hud::set_spinner_label(&format!(
+                        "⚠ {} · {}",
+                        crate::config::tr_en("akış kesildi", "stream cut off"),
+                        crate::config::tr_en("kısmi yanıt korundu", "kept partial answer")
+                    ));
+                    truncated_err = Some(err);
+                    break;
+                }
+                return Err(err);
+            }
             Ok(StreamEvent::End) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -416,6 +449,22 @@ where
     if !in_inline_tool_block && !stream_hold_buf.is_empty() {
         on_content(&stream_hold_buf);
         stream_hold_buf.clear();
+    }
+
+    if content.is_empty() && reasoning.is_empty() && tool_calls_map.is_empty() {
+        if let Some(err) = truncated_err {
+            return Err(format!(
+                "{} ({err}) — {}",
+                crate::config::tr_en(
+                    "Akış hiç çıktı üretmeden kesildi",
+                    "Stream cut before producing any output"
+                ),
+                crate::config::tr_en(
+                    "sağlayıcı bağlantıyı yanıt ortasında kapattı. Tekrar deneyin; sürerse ağ (Wi-Fi/VPN) ve sunucu tarafındaki köprüyü kontrol edin.",
+                    "the provider closed the connection mid-response. Retry; if it persists check the network (Wi-Fi/VPN) and the bridge on the server."
+                )
+            ));
+        }
     }
 
     if content.is_empty()
@@ -1255,5 +1304,153 @@ mod adaptive_reasoning_tests {
         let mut p_cloud = json!({});
         apply_adaptive_reasoning_effort(&mut p_cloud, &cloud_ep, "high");
         assert_eq!(p_cloud["reasoning_effort"], "high");
+    }
+}
+
+#[cfg(test)]
+mod stream_truncation_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    /// Drains the request before the test server replies.
+    ///
+    /// Closing a socket while request bytes are still unread makes the kernel answer with RST,
+    /// and an RST throws away what already sits in the client's receive buffer — the delta the
+    /// server had just written included. That race, not the truncation logic, made this module
+    /// fail whenever the suite ran in parallel. Draining first closes with a clean FIN, so the
+    /// mid-body cut stays deterministic.
+    fn read_full_request(sock: &mut std::net::TcpStream) {
+        let mut seen: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let Some(head_end) = seen.windows(4).position(|w| w == b"\r\n\r\n") else {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+                continue;
+            };
+            let head = String::from_utf8_lossy(&seen[..head_end]).to_ascii_lowercase();
+            let want: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0);
+            if seen.len() >= head_end + 4 + want {
+                return;
+            }
+            match sock.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    #[test]
+    fn classifies_unexpected_eof_only() {
+        assert!(is_stream_truncation("Stream read error: Peer disconnected"));
+        assert!(is_stream_truncation(
+            "Stream read error: Connection reset by peer (os error 54)"
+        ));
+        assert!(is_stream_truncation(
+            "Stream read error: broken pipe (os error 32)"
+        ));
+        // An HTTP-level refusal is not a mid-stream cut: it must stay a hard error.
+        assert!(!is_stream_truncation("Upstream HTTP 500: boom"));
+        // Missing the `Stream read error` prefix means it never came from the body reader.
+        assert!(!is_stream_truncation("Peer disconnected"));
+    }
+
+    /// The peer closes the socket after one delta and no terminal chunk. The partial answer
+    /// must survive as `Ok`, because a valid fragment beats a hard failure.
+    #[test]
+    fn partial_answer_survives_a_dropped_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            read_full_request(&mut sock);
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                  Transfer-Encoding: chunked\r\n\r\n",
+            );
+            let chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"merhaba\"}}]}\n\n";
+            let _ = sock.write_all(format!("{:x}\r\n", chunk.len()).as_bytes());
+            let _ = sock.write_all(chunk);
+            let _ = sock.write_all(b"\r\n");
+            let _ = sock.flush();
+            // No zero-length chunk: the connection dies mid-body.
+            drop(sock);
+        });
+
+        let endpoint = ModelEndpoint {
+            key: "test".to_string(),
+            model: "test-model".to_string(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "k".to_string(),
+            label: String::new(),
+            is_local_flag: false,
+            has_quota_pool: false,
+            configured_context_window: None,
+        };
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: Some("hi".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            thought_signature: None,
+            reasoning_content: None,
+        }];
+        let mut streamed = String::new();
+        let result = stream_openai(
+            &endpoint,
+            &messages,
+            &serde_json::json!([]),
+            |_| {},
+            |chunk| streamed.push_str(chunk),
+        );
+        server.join().unwrap();
+
+        let ok = result.expect("a partial answer must not fail the turn");
+        assert_eq!(ok.message.content.as_deref(), Some("merhaba"));
+        assert_eq!(streamed, "merhaba");
+    }
+
+    /// Nothing streamed before the cut: that is a real failure and must say so explicitly.
+    #[test]
+    fn empty_truncated_stream_reports_actionable_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            read_full_request(&mut sock);
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                  Transfer-Encoding: chunked\r\n\r\n",
+            );
+            let _ = sock.flush();
+            drop(sock);
+        });
+
+        let endpoint = ModelEndpoint {
+            key: "test".to_string(),
+            model: "test-model".to_string(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "k".to_string(),
+            label: String::new(),
+            is_local_flag: false,
+            has_quota_pool: false,
+            configured_context_window: None,
+        };
+        let result = stream_openai(&endpoint, &[], &serde_json::json!([]), |_| {}, |_| {});
+        server.join().unwrap();
+
+        let err = result.err().expect("an empty truncated stream must fail");
+        assert!(
+            err.contains("Peer disconnected") || err.contains("kesildi"),
+            "unexpected error text: {err}"
+        );
     }
 }

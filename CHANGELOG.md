@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.2.45 (2026-12-13) — Verification Gate, Local-Model Budget, Research Role
+
+### Verification Gate (`src/harness.rs`, evals)
+- **Feature, a turn that touched code is not done until the project's suite is green**: language-agnostic suite detection (go/rust/js/deno/python/swift/elixir/jvm/ruby/dart/php/dotnet/make), `.spavn/test-command` + `SPAVN_TEST_CMD` override, baseline and auto-run, up to two nudges naming the exact command. Smoke/runtime output no longer satisfies the gate when a suite exists.
+- **Fix, cheat paths closed**: edits made through the shell, weakened/deleted tests, piped or backgrounded "fake pass" commands and runaway tool arguments no longer count as verification.
+- **Measured**: 6 hard eval tasks with local M3 models — `kat-coder` 6/6, `ornith` 6/6, 0 tampered runs; 8 of 12 runs needed a gate nudge to reach green.
+
+### Local Models (`src/router/*.rs`, `src/turn/*.rs`)
+- **Feature, `localPromptBudget`**: a local engine's advertised window says nothing about prefill speed or free RAM, so local turns are compacted against a 64 K default budget while the HUD keeps the raw window.
+- **Fix, context window discovery**: reads llama-swap's nested `meta.n_ctx` / `meta.llamaswap.n_ctx`, so a 262 K engine is no longer treated as 128 K before its first load.
+- **Fix, a dropped stream keeps its partial answer** and an empty truncated stream reports an actionable error instead of silence.
+- **Feature, `digestModel`** (`src/tools/digest.rs`, off by default): pages ≥ 24 K chars fetched by `web`/`read` are summarized against the current request by a fast model; any failure keeps the raw page. Local models with ≥ 128 K windows get up to `window / 8` chars of a page instead of 10 K.
+
+### Sessions & Audit (`src/session.rs`, `src/spavn_engine.rs`, `src/main.rs`)
+- **Feature, `research` role** (`/role research`, also `araştır`): answers only from evidence retrieved in the turn, with source URLs and dates.
+- **Fix, compaction lost the agent's own history**: the full session is archived to `session-X.pre-compact-<n>.jsonl.bak` first, and state-changing tool calls survive repeated compactions.
+- **Feature, `session-X.models`**: every model switch in a session is recorded; tools audit under the model that actually issued the call.
+- **Fix, shell mutations were unaudited**: `rm`, redirects and `ssh … python3 -` rewrites are now recorded in the audit trail.
+- **Feature, panic log**: panics are appended to `~/.spavn/logs/panic.log` so a session that dies in a detached tab leaves a trace (MSRV raised to 1.81 for `PanicHookInfo`).
+
+### Test Suite Isolation
+- **Fix, three tests failed only in the full parallel suite**: `SPAVN_HOME` is process-global, so edit/shell tests on other threads wrote audit records and background-job logs into another test's temporary root. Audit writes in tests are now opt-in per thread (`AUDIT_CAPTURE`), and the background-job tests hold the env lock. `cargo test --all-targets --all-features`: 564 tests green in 9 consecutive full runs; `clippy -D warnings` and `fmt --check` clean.
+
 ## v0.2.44 (2026-12-11) — Installer Contract + Remote Search Fidelity
 
 ### Remote `search`/`glob` (`src/tools/search.rs`)

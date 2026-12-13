@@ -1,6 +1,12 @@
 use super::*;
 
 pub(crate) fn strip_html_to_clean_text(html: &str) -> String {
+    strip_html_to_clean_text_capped(html, 10_000)
+}
+
+/// Same cleaner with an explicit text cap, so a caller that will summarize the page anyway can
+/// keep the whole document instead of losing it at 10 K.
+pub(crate) fn strip_html_to_clean_text_capped(html: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(html.len().min(12_000));
     let lower = html.to_ascii_lowercase();
     let bytes = html.as_bytes();
@@ -76,8 +82,11 @@ pub(crate) fn strip_html_to_clean_text(html: &str) -> String {
                 last_was_space = false;
             }
             i += ch.len_utf8();
-            if out.len() >= 10_000 {
-                out.push_str("\n...[SPAVN Web: truncated to 10,000 chars]...");
+            if out.len() >= max_chars {
+                out.push_str(&format!(
+                    "\n...[SPAVN Web: truncated to {} chars]...",
+                    max_chars
+                ));
                 break;
             }
         } else {
@@ -327,11 +336,16 @@ pub(crate) fn exec_web(ctx: &mut ToolContext, args: &Value) -> String {
         };
         return match fetched {
             Ok((status, body)) if (200..300).contains(&status) => {
-                if body.contains("<html") || body.contains("<body") || body.contains("<!DOCTYPE") {
-                    strip_html_to_clean_text(&body)
+                let cap = fetch_cap(ctx, VERBATIM_CAP_CHARS);
+                let text = if body.contains("<html")
+                    || body.contains("<body")
+                    || body.contains("<!DOCTYPE")
+                {
+                    strip_html_to_clean_text_capped(&body, cap)
                 } else {
-                    body.chars().take(10_000).collect()
-                }
+                    body.chars().take(cap).collect()
+                };
+                compress_fetched_page(ctx, target_url, text, VERBATIM_CAP_CHARS)
             }
             Ok((status, body)) => format!(
                 "Web fetch failed: HTTP {} — {}",

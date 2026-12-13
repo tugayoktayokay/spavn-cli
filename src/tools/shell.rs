@@ -622,6 +622,19 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
     if let Some(intercept_msg) = intercept_shell_anti_pattern(command) {
         return intercept_msg;
     }
+    // `edit`/`write` audit themselves; a config rewritten over `ssh … python3 - <<PY` or a model
+    // deleted with `rm` used to leave no trace, so "who changed this?" had no answer.
+    if crate::spavn_engine::shell_command_mutates(command) {
+        crate::spavn_engine::record_audit_action(
+            "shell_exec",
+            &ctx.current_model,
+            &host,
+            &crate::session::one_line(command, 240),
+            0,
+            0,
+            &ctx.current_prompt,
+        );
+    }
 
     if !ctx.last_cwd.is_dir() {
         ctx.last_cwd = ctx.policy.cwd.clone();

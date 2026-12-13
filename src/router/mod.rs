@@ -294,14 +294,7 @@ fn fetch_local_models(discovery_url: &str) -> Option<Vec<DiscoveredLocalModel>> 
             .and_then(|s| s.get("value"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let ctx_win = item
-            .get("loaded_context_length")
-            .or_else(|| item.get("max_model_len"))
-            .or_else(|| item.get("context_length"))
-            .or_else(|| item.get("max_context_length"))
-            .or_else(|| item.get("n_ctx"))
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize);
+        let ctx_win = extract_discovered_context_window(item);
         models.push(DiscoveredLocalModel {
             id: id.to_string(),
             loaded: status == "loaded",
@@ -310,6 +303,38 @@ fn fetch_local_models(discovery_url: &str) -> Option<Vec<DiscoveredLocalModel>> 
         });
     }
     Some(models)
+}
+
+/// Reads the context window a local engine advertises for one `/v1/models` entry.
+///
+/// Vendors disagree on where the number lives: vLLM/LM Studio put `max_model_len`
+/// or `context_length` at the top level, Ollama ships `n_ctx`, and llama-swap only
+/// reports `context_length` once the model has actually been loaded — before that it
+/// nests the served `-c` under `meta.n_ctx` / `meta.llamaswap.n_ctx`. Reading the
+/// nested form matters: without it a 262K engine looks like 128K for the whole first
+/// turn, so Spavn budgets (and compacts) against a window the model does not have.
+pub(crate) fn extract_discovered_context_window(item: &Value) -> Option<usize> {
+    let numeric = |v: Option<&Value>| v.and_then(Value::as_u64).filter(|n| *n > 0);
+    let top = [
+        "loaded_context_length",
+        "max_model_len",
+        "context_length",
+        "max_context_length",
+        "n_ctx",
+    ]
+    .iter()
+    .find_map(|k| numeric(item.get(*k)));
+    if top.is_some() {
+        return top.map(|n| n as usize);
+    }
+    let meta = item.get("meta");
+    let flat = meta.and_then(|m| m.get("n_ctx"));
+    let nested = meta
+        .and_then(|m| m.get("llamaswap"))
+        .and_then(|m| m.get("n_ctx"));
+    numeric(flat)
+        .or_else(|| numeric(nested))
+        .map(|n| n as usize)
 }
 
 pub fn derive_base_and_discovery_urls(raw_url: &str) -> (String, String) {
@@ -1214,6 +1239,49 @@ impl ModelEndpoint {
             128_000
         }
     }
+
+    /// Prompt budget SPAVN actually fills for this endpoint.
+    ///
+    /// A cloud window is real: the provider owns the GPUs. A local server only reports the `-c` it
+    /// was started with, which says nothing about prefill speed or free RAM. Measured on the M3
+    /// Pro reference box serving a 35 B MoE at 262 K: 54 398 prompt tokens cost 141 s of prefill
+    /// (~385 tok/s) with the machine already swapping, so filling the advertised window turns
+    /// every turn into minutes of silence and ends in a dead stream. Local fills are therefore
+    /// capped at `localPromptBudget`; [`Self::context_window_tokens`] keeps reporting the
+    /// advertised window so the HUD still shows the raw headroom.
+    pub fn prompt_budget_tokens(&self) -> usize {
+        let advertised = self.context_window_tokens();
+        if !self.is_local() {
+            return advertised;
+        }
+        clamp_local_prompt_budget(
+            advertised,
+            crate::config::load_user_config().local_prompt_budget,
+        )
+    }
+}
+
+/// Prompt budget applied to a local engine when `localPromptBudget` is unset.
+///
+/// Measured on an M3 Pro (36 GB) serving `Qwen4-35B-A3B` at 262 K: 54 398 prompt tokens took
+/// 141 s of prefill with swap already in use. 64 K keeps a worst-case turn near two minutes of
+/// prefill and leaves the KV cache room to grow instead of pushing the box into swap.
+pub const DEFAULT_LOCAL_PROMPT_BUDGET_TOKENS: usize = 65_536;
+
+/// Floor for `localPromptBudget`; below it compaction would leave no room for tool work.
+pub const MIN_LOCAL_PROMPT_BUDGET_TOKENS: usize = 16_384;
+
+/// Pure clamp behind [`ModelEndpoint::prompt_budget_tokens`].
+///
+/// `None` applies the default, `Some(0)` opts out and trusts the server, any other value is
+/// honoured but never raised above the advertised window and never lowered below
+/// [`MIN_LOCAL_PROMPT_BUDGET_TOKENS`].
+pub(crate) fn clamp_local_prompt_budget(advertised: usize, configured: Option<usize>) -> usize {
+    match configured {
+        Some(0) => advertised,
+        Some(budget) => advertised.min(budget.max(MIN_LOCAL_PROMPT_BUDGET_TOKENS)),
+        None => advertised.min(DEFAULT_LOCAL_PROMPT_BUDGET_TOKENS),
+    }
 }
 
 fn ollama_ctx_cache() -> &'static Mutex<HashMap<String, usize>> {
@@ -1970,6 +2038,79 @@ mod tests {
                 "dense model `{dense_id}` should not get MoE badge, got `{badge}`"
             );
         }
+    }
+
+    #[test]
+    fn discovered_context_window_reads_llamaswap_nested_n_ctx() {
+        // llama-swap before the model is loaded: only the nested form is present.
+        let unloaded: Value = serde_json::from_str(
+            r#"{"id":"qwen4-35b-a3b",
+                "meta":{"llamaswap":{"backend":"llama.cpp","n_ctx":262144}},"status":{"value":"unloaded"}}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_discovered_context_window(&unloaded), Some(262_144));
+
+        // Flat `meta.n_ctx` (newer llama-swap shape).
+        let flat: Value = serde_json::from_str(
+            r#"{"id":"m","meta":{"n_ctx":32768},"status":{"value":"unloaded"}}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_discovered_context_window(&flat), Some(32_768));
+
+        // Top-level fields win over the nested hint, following the documented order
+        // (`loaded_context_length` -> `max_model_len` -> `context_length` -> ...).
+        let loaded: Value = serde_json::from_str(
+            r#"{"id":"m","context_length":131072,"max_model_len":65536,"meta":{"n_ctx":4096}}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_discovered_context_window(&loaded), Some(65_536));
+
+        // The nested hint is a fallback only: it must never override a loaded window.
+        let nested_only: Value =
+            serde_json::from_str(r#"{"id":"m","meta":{"n_ctx":262144}}"#).unwrap();
+        assert_eq!(
+            extract_discovered_context_window(&nested_only),
+            Some(262_144)
+        );
+
+        // A zero / missing value must not be reported as a real window.
+        let missing: Value = serde_json::from_str(r#"{"id":"m","n_ctx":0}"#).unwrap();
+        assert_eq!(extract_discovered_context_window(&missing), None);
+    }
+
+    #[test]
+    fn local_prompt_budget_caps_the_fill_but_not_the_advertised_window() {
+        assert_eq!(
+            clamp_local_prompt_budget(262_144, None),
+            DEFAULT_LOCAL_PROMPT_BUDGET_TOKENS
+        );
+        // A window already smaller than the default is left alone, never raised.
+        assert_eq!(clamp_local_prompt_budget(32_768, None), 32_768);
+        // `0` means the operator trusts the server.
+        assert_eq!(clamp_local_prompt_budget(262_144, Some(0)), 262_144);
+        // An explicit budget is honoured in both directions, bounded by the advertised window.
+        assert_eq!(clamp_local_prompt_budget(262_144, Some(131_072)), 131_072);
+        assert_eq!(clamp_local_prompt_budget(131_072, Some(262_144)), 131_072);
+        // Absurdly small values are raised to the floor so tool results still fit.
+        assert_eq!(
+            clamp_local_prompt_budget(262_144, Some(1)),
+            MIN_LOCAL_PROMPT_BUDGET_TOKENS
+        );
+    }
+
+    #[test]
+    fn cloud_endpoints_fill_their_full_advertised_window() {
+        let cloud = ModelEndpoint {
+            key: String::new(),
+            model: "claude-fable-5".to_string(),
+            base_url: "https://api.anthropic.com".to_string(),
+            api_key: "k".to_string(),
+            label: "Claude".to_string(),
+            is_local_flag: false,
+            has_quota_pool: false,
+            configured_context_window: Some(1_000_000),
+        };
+        assert_eq!(cloud.prompt_budget_tokens(), 1_000_000);
     }
 
     #[test]

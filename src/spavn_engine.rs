@@ -120,6 +120,7 @@ fn keyed_chain_hash(prev_hash: &str, payload: &str) -> String {
 pub enum AgentRoleKey {
     Auto,
     Coder,
+    Research,
     Reviewer,
     Security,
     Test,
@@ -132,6 +133,7 @@ impl AgentRoleKey {
         match self {
             AgentRoleKey::Auto => "auto",
             AgentRoleKey::Coder => "coder",
+            AgentRoleKey::Research => "research",
             AgentRoleKey::Reviewer => "reviewer",
             AgentRoleKey::Security => "security",
             AgentRoleKey::Test => "test",
@@ -144,6 +146,7 @@ impl AgentRoleKey {
         match self {
             AgentRoleKey::Auto => "🎯 AUTO (Otomatik Rol)",
             AgentRoleKey::Coder => "💻 CODER (Uygulama)",
+            AgentRoleKey::Research => "🔎 RESEARCH (Araştırma)",
             AgentRoleKey::Reviewer => "🔍 REVIEWER (Denetim)",
             AgentRoleKey::Security => "🛡️  SECURITY",
             AgentRoleKey::Test => "🧪 TEST",
@@ -156,6 +159,9 @@ impl AgentRoleKey {
         match s.trim().to_lowercase().as_str() {
             "auto" | "otomatik" => Some(Self::Auto),
             "coder" | "code" | "kod" => Some(Self::Coder),
+            "research" | "arastir" | "araştır" | "arastirma" | "araştırma" | "investigate" => {
+                Some(Self::Research)
+            }
             "reviewer" | "review" | "incele" => Some(Self::Reviewer),
             "security" | "sec" | "güvenlik" => Some(Self::Security),
             "test" | "qa" => Some(Self::Test),
@@ -169,6 +175,9 @@ impl AgentRoleKey {
         match self {
             AgentRoleKey::Auto | AgentRoleKey::Coder => {
                 "[SPAVN ROLE: CODER] For code changes, implement cleanly with minimal blast radius adhering to existing code style. For research, system inspection, or questions, verify live facts using tools (web, bash, read, search) before answering."
+            }
+            AgentRoleKey::Research => {
+                "[SPAVN ROLE: RESEARCH] Answer only from evidence you actually retrieved in this turn. For every factual claim give the source URL and, for anything that can change, its date. Prefer primary sources (official docs, release notes, source code, vendor changelogs) over blog summaries. If sources disagree, state both and say which you trust and why. Never present a guess, an assumed API signature or a remembered version number as fact — if retrieval failed or is silent, say `bulunamadı` / `not found` and name what you tried."
             }
             AgentRoleKey::Reviewer => {
                 "[SPAVN ROLE: REVIEWER] Find concrete bugs, edge cases, race conditions, and regressions. Cite exact file:line locations and provide surgical fixes. Zero fluff."
@@ -290,6 +299,17 @@ pub fn dispatch_optional_role_from_prompt(prompt: &str) -> Option<AgentRoleKey> 
             &["implement", "fix", "patch", "build", "bug"],
         ),
         (
+            AgentRoleKey::Research,
+            &[
+                "research",
+                "araştır",
+                "arastir",
+                "investigate",
+                "derinlemesine",
+                "kaynakl",
+            ],
+        ),
+        (
             AgentRoleKey::Test,
             &[
                 "test", "spec", "coverage", "vitest", "jest", "pytest", "ctest", "unit", "e2e",
@@ -334,7 +354,10 @@ pub fn decorate_user_prompt(
             if let Some(r) = optional_role.filter(|r| {
                 matches!(
                     r,
-                    AgentRoleKey::Reviewer | AgentRoleKey::Security | AgentRoleKey::Docs
+                    AgentRoleKey::Reviewer
+                        | AgentRoleKey::Security
+                        | AgentRoleKey::Docs
+                        | AgentRoleKey::Research
                 )
             }) {
                 format!("{}\n{}\n\n{}", phase_preamble, r.preamble(), expanded)
@@ -461,6 +484,128 @@ pub struct AuditActionRecord {
     pub hash: String,
 }
 
+/// Serializes read-prev-hash → append inside one process. Without it two threads (parallel
+/// subagents, or the test harness) read the same `prev_hash` and their `writeln!` calls
+/// interleaved, gluing two JSON objects onto one line and breaking the chain.
+static AUDIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Parses every record of one audit day file, including lines where an older build glued two
+/// objects together (`{…}{…}`): those used to be dropped silently, which broke the hash chain.
+fn parse_audit_lines(content: &str) -> Vec<AuditActionRecord> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let stream = serde_json::Deserializer::from_str(line).into_iter::<AuditActionRecord>();
+        for rec in stream {
+            match rec {
+                Ok(r) => out.push(r),
+                Err(_) => break,
+            }
+        }
+    }
+    out
+}
+
+/// Shell commands that change state outside the `edit`/`write` tools (config edits over ssh,
+/// `rm`, redirections, package installs). Only these are audited, so read-only probes such as
+/// `grep`, `cat` or `cargo test` never flood the trail.
+pub fn shell_command_mutates(command: &str) -> bool {
+    let low = command.to_ascii_lowercase();
+    // Command words: must start a word (`git add ` must not match `dd `, `platform ` not `rm `).
+    const WORDS: &[&str] = &[
+        "sed -i",
+        "perl -pi",
+        "tee ",
+        "rm ",
+        "mv ",
+        "cp ",
+        "chmod ",
+        "chown ",
+        "ln -s",
+        "mkdir ",
+        "truncate ",
+        "dd ",
+        "git commit",
+        "git push",
+        "git reset",
+        "git checkout ",
+        "git restore",
+        "git tag",
+        "brew install",
+        "brew uninstall",
+        "pip install",
+        "pip3 install",
+        "npm install",
+        "cargo install",
+        "launchctl ",
+        "systemctl ",
+        "kill ",
+        "pkill ",
+        "hf download",
+        "huggingface-cli download",
+        "curl -o",
+        "wget ",
+        "rsync ",
+        "scp ",
+    ];
+    // In-script writes (python/node heredocs over ssh rewriting a config).
+    const RAW: &[&str] = &[
+        ".write(",
+        "write_text(",
+        ".write_bytes(",
+        "writefilesync(",
+        "'w')",
+        "\"w\")",
+        "'a')",
+        "\"a\")",
+        "os.remove(",
+        "shutil.",
+        "unlink(",
+    ];
+    let word_hit = |w: &str| {
+        low.match_indices(w).any(|(i, _)| {
+            i == 0
+                || matches!(
+                    low.as_bytes()[i - 1],
+                    b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b'\'' | b'"' | b'`'
+                )
+        })
+    };
+    if WORDS.iter().any(|w| word_hit(w)) || RAW.iter().any(|m| low.contains(m)) {
+        return true;
+    }
+    // Output redirection to a file (`> x`, `>> x`, `1> x`) — not `2>&1`, `>/dev/null`, `->`,
+    // `=>`, tags (`<b>`) or comparisons against a number (`x > 3`).
+    let bytes = low.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'>' {
+            continue;
+        }
+        let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+        if !(prev.is_ascii_whitespace() || prev == b'1' || prev == b'>') {
+            continue;
+        }
+        if prev == b'>' && i >= 2 && !(bytes[i - 2].is_ascii_whitespace() || bytes[i - 2] == b'1') {
+            continue;
+        }
+        let rest = low[i + 1..].trim_start_matches('>').trim_start();
+        if rest.is_empty()
+            || rest.starts_with('&')
+            || rest.starts_with("/dev/null")
+            || rest.starts_with(|c: char| c.is_ascii_digit() || c == '=')
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+// Test-only opt-in for `record_audit_action`; see the comment inside it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AUDIT_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn record_audit_action(
     kind: &str,
     model: &str,
@@ -470,6 +615,19 @@ pub fn record_audit_action(
     deletions: usize,
     prompt_preview: &str,
 ) {
+    // Unit tests exercise the edit tools against temp files; without an isolated `SPAVN_HOME`
+    // they used to append hundreds of `model:"default"` records to the user's real trail.
+    if cfg!(test) && std::env::var_os("SPAVN_HOME").is_none() {
+        return;
+    }
+    // `SPAVN_HOME` is process-global: while one test points it at its own temp root, edit/shell
+    // tests running on other threads would append their records to that root and break its count.
+    // In tests only threads that opted in write the trail.
+    #[cfg(test)]
+    if !AUDIT_CAPTURE.with(|c| c.get()) {
+        return;
+    }
+    let _guard = AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = spavn_dir().join("audit");
     let _ = fs::create_dir_all(&dir);
     // The record embeds a prompt preview, so the directory and the day file are owner-only:
@@ -477,15 +635,11 @@ pub fn record_audit_action(
     crate::config::set_owner_only_mode(&dir, 0o700);
     let file_path = dir.join(format!("{}.jsonl", today_ymd()));
 
-    let mut prev_hash = String::new();
-    if let Ok(f) = fs::File::open(&file_path) {
-        let reader = BufReader::new(f);
-        for line in reader.lines().map_while(Result::ok) {
-            if let Ok(rec) = serde_json::from_str::<AuditActionRecord>(&line) {
-                prev_hash = rec.hash;
-            }
-        }
-    }
+    let prev_hash = fs::read_to_string(&file_path)
+        .ok()
+        .and_then(|c| parse_audit_lines(&c).pop())
+        .map(|r| r.hash)
+        .unwrap_or_default();
 
     let ts = now_iso_local();
     let clean_prompt: String = scrub_secrets(prompt_preview)
@@ -523,8 +677,11 @@ pub fn record_audit_action(
         .open(&file_path)
     {
         crate::config::set_owner_only_mode(&file_path, 0o600);
-        if let Ok(json_line) = serde_json::to_string(&rec) {
-            let _ = writeln!(file, "{}", json_line);
+        if let Ok(mut json_line) = serde_json::to_string(&rec) {
+            // One `write_all` of the whole line: an O_APPEND write this small lands atomically,
+            // so a second process can never splice its record between the object and `\n`.
+            json_line.push('\n');
+            let _ = file.write_all(json_line.as_bytes());
         }
     }
 }
@@ -551,10 +708,14 @@ pub fn load_audit_records(
         let Ok(file) = fs::File::open(&fpath) else {
             continue;
         };
-        let reader = BufReader::new(file);
+        let mut content = String::new();
+        let mut reader = BufReader::new(file);
+        if std::io::Read::read_to_string(&mut reader, &mut content).is_err() {
+            continue;
+        }
         let mut prev_hash = String::new();
-        for line in reader.lines().map_while(Result::ok) {
-            if let Ok(rec) = serde_json::from_str::<AuditActionRecord>(&line) {
+        for rec in parse_audit_lines(&content) {
+            {
                 let payload = format!(
                     "{}|{}|{}|{}|{}|{}|{}|{}",
                     rec.ts,
@@ -1543,6 +1704,19 @@ mod engine_tests {
             dispatch_role_from_prompt("implement the new streaming feature"),
             AgentRoleKey::Coder
         );
+        // Research routes on its own keywords, but implementation intent still wins the tie.
+        assert_eq!(
+            dispatch_role_from_prompt("llama.cpp son sürümünde spec-draft nasıl çalışıyor araştır"),
+            AgentRoleKey::Research
+        );
+        assert_eq!(
+            dispatch_role_from_prompt("research the latest vLLM release notes"),
+            AgentRoleKey::Research
+        );
+        assert_eq!(
+            dispatch_role_from_prompt("fix the crash and research the upstream issue"),
+            AgentRoleKey::Coder
+        );
     }
 
     #[test]
@@ -1614,5 +1788,89 @@ mod engine_tests {
         // Kısa eşleşmeler (örn. "AIza123") dokunulmaz kalmalı
         let short = "AIza123";
         assert_eq!(scrub_secrets(short), short);
+    }
+
+    #[test]
+    fn shell_command_mutates_flags_writes_but_not_read_only_probes() {
+        for cmd in [
+            "ssh m3 'sed -i \"\" s/262144/131072/ ~/.config/llama-swap/config.yaml'",
+            "rm -rf ~/.lmstudio/models/bartowski/devstral-small-2",
+            "cd ~/x && cp -p config.yaml config.yaml.bak",
+            "echo hi > /tmp/out.txt",
+            "echo hi >> notes.md",
+            "ssh m3 'python3 - <<PY\nopen(p,\"w\").write(txt)\nPY'",
+            "cargo install ripgrep",
+            "git commit -m x",
+            "hf download org/repo x.gguf",
+        ] {
+            assert!(shell_command_mutates(cmd), "should flag: {cmd}");
+        }
+        for cmd in [
+            "grep -n foo src/*.rs",
+            "cargo test 2>&1 | tail -20",
+            "ls -la >/dev/null",
+            "cat config.yaml",
+            "git add -p && git status",
+            "ssh m3 'ps -Ao pid,command | grep [l]lama-server'",
+            "python3 -c 'print(1 if 3 > 2 else 0)'",
+            "echo platform info",
+            "curl -s http://127.0.0.1:8000/v1/models",
+            "awk '{print $1}' f | sort -h",
+        ] {
+            assert!(!shell_command_mutates(cmd), "should not flag: {cmd}");
+        }
+    }
+
+    #[test]
+    fn audit_records_stay_one_per_line_under_concurrency_and_glued_lines_still_parse() {
+        let home = std::env::temp_dir().join(format!(
+            "spavn-audit-conc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&home).unwrap();
+        crate::test_support::with_spavn_home(&home, || {
+            let handles: Vec<_> = (0..8)
+                .map(|t| {
+                    std::thread::spawn(move || {
+                        AUDIT_CAPTURE.with(|c| c.set(true));
+                        for i in 0..25 {
+                            record_audit_action(
+                                "file_edit",
+                                "deepseek-v4.1-flash",
+                                "local",
+                                &format!("f{t}-{i}.rs"),
+                                1,
+                                1,
+                                "p",
+                            );
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            let day = spavn_dir()
+                .join("audit")
+                .join(format!("{}.jsonl", today_ymd()));
+            let raw = fs::read_to_string(&day).unwrap();
+            assert_eq!(raw.lines().count(), 200, "every record on its own line");
+            assert!(raw.lines().all(|l| l.matches("\"ts\":").count() == 1));
+            let (recs, valid) = load_audit_records(1000, None);
+            assert_eq!(recs.len(), 200);
+            assert!(valid, "concurrent appends must keep the hash chain intact");
+            assert!(recs.iter().all(|r| r.model == "deepseek-v4.1-flash"));
+
+            // A legacy glued line (`{…}{…}`) yields both records instead of being dropped.
+            let lines: Vec<&str> = raw.lines().collect();
+            let glued = format!("{}{}\n", lines[0], lines[1]);
+            let parsed = parse_audit_lines(&glued);
+            assert_eq!(parsed.len(), 2);
+        });
+        let _ = fs::remove_dir_all(&home);
     }
 }

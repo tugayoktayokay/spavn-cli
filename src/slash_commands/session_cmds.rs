@@ -510,6 +510,7 @@ pub(super) fn cmd_compact(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutc
     let session_file = &mut *c.session_file;
     let messages = &mut *c.messages;
     if input == "/compact" || input == "/c" {
+        let _ = crate::session::archive_session_before_compact(session_file);
         perform_manual_compact(endpoint, messages, None);
         rewrite_session(session_file, messages);
         crate::memory::invalidate_system_prompt_cache();
@@ -526,6 +527,7 @@ pub(super) fn cmd_compact_focus(c: &mut SlashCtx<'_>, input: &str) -> Option<Sla
         .strip_prefix("/compact ")
         .or_else(|| input.strip_prefix("/c "))
     {
+        let _ = crate::session::archive_session_before_compact(session_file);
         perform_manual_compact(endpoint, messages, Some(focus.trim()));
         rewrite_session(session_file, messages);
         return Some(SlashOutcome::Handled);

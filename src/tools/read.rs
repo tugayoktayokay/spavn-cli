@@ -515,8 +515,15 @@ pub(crate) fn detect_image_mime(
     }
 }
 
-fn exec_read_url(url: &str, start_line: Option<usize>, end_line: Option<usize>) -> String {
+fn exec_read_url(
+    ctx: &ToolContext,
+    url: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> String {
     const MAX_URL_BYTES: usize = 15 * 1024 * 1024;
+    /// Longest page text kept verbatim for a URL read when no summarizer is configured.
+    const VERBATIM_URL_CAP_CHARS: usize = 16_000;
     let fetched = crate::http::get_bytes_public(
         url,
         &[
@@ -560,19 +567,22 @@ fn exec_read_url(url: &str, start_line: Option<usize>, end_line: Option<usize>) 
                 );
             }
             let body = String::from_utf8_lossy(&bytes);
+            let cap = super::digest::fetch_cap(ctx, VERBATIM_URL_CAP_CHARS);
             let text = if body.contains("<html")
                 || body.contains("<body")
                 || body.contains("<!DOCTYPE")
                 || content_type.to_ascii_lowercase().contains("text/html")
             {
-                super::web::strip_html_to_clean_text(&body)
+                super::web::strip_html_to_clean_text_capped(&body, cap)
             } else {
-                body.chars().take(16_000).collect()
+                body.chars().take(cap).collect()
             };
+            // An explicit line range means the caller wants raw offsets, which a summary would
+            // destroy; only an unfiltered read is eligible for compression.
             if start_line.is_some() || end_line.is_some() {
                 format_lines(&text, start_line, end_line)
             } else {
-                text
+                super::digest::compress_fetched_page(ctx, url, text, VERBATIM_URL_CAP_CHARS)
             }
         }
         Ok((status, _, bytes)) => {
@@ -600,7 +610,7 @@ pub(crate) fn exec_read(ctx: &mut ToolContext, args: &Value) -> String {
             .get("end_line")
             .and_then(|v| v.as_u64())
             .map(|v| v as usize);
-        return exec_read_url(raw_trimmed, s, e);
+        return exec_read_url(ctx, raw_trimmed, s, e);
     }
     let raw_input_path = ctx.apply_default_host(raw_arg);
     let (path_no_query, inline_raw_q) = split_inline_raw_query(&raw_input_path);

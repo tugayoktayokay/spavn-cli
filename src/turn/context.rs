@@ -398,6 +398,7 @@ pub(super) fn prepare_context_window(
         compact_threshold,
     ) {
         let raw_before_tok = hud::estimate_messages_tokens(messages).max(effective_tok);
+        let _ = spavn::session::archive_session_before_compact(session_file);
         perform_auto_compact(step_endpoint, messages);
         rewrite_session(session_file, messages);
         *last_observed_total_tokens = 0;

@@ -462,6 +462,9 @@ mod timeout_tests {
 
     #[test]
     fn background_job_lifecycle_status_list_and_kill() {
+        // The job log lives under `SPAVN_HOME`; a concurrent test may point it at a temp root it
+        // deletes on exit, so hold the env lock for the whole lifecycle.
+        let _env = crate::test_support::lock_env();
         let mut c = ToolContext::new(
             AccessMode::Sovereign,
             "local".to_string(),
@@ -1014,6 +1017,8 @@ mod security_tests {
     #[cfg(unix)]
     #[test]
     fn background_logs_do_not_land_in_world_writable_tmp() {
+        // Another test may point `SPAVN_HOME` at a temp root; hold the env lock for the default.
+        let _env = crate::test_support::lock_env();
         // A background `bash` used to write its log and stderr into $TMPDIR, which is shared and
         // predictable: another local user could pre-create the path (symlink) and read or
         // redirect the output. They now live under the 0700 spavn home.

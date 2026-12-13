@@ -279,6 +279,9 @@ where
     let mut stop_reason: Option<String> = None;
     let mut tool_blocks: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut seen_data = false;
+    // Set when the peer killed the socket after some tokens had already streamed: the partial
+    // answer is still valid, so the turn is not failed — it is flagged instead.
+    let mut truncated_err: Option<String> = None;
 
     loop {
         if crate::is_interrupted() {
@@ -286,7 +289,20 @@ where
         }
         let line = match rx.recv_timeout(std::time::Duration::from_millis(150)) {
             Ok(StreamEvent::Line(line)) => line,
-            Ok(StreamEvent::Failed(err)) => return Err(err),
+            Ok(StreamEvent::Failed(err)) => {
+                if is_stream_truncation(&err)
+                    && (!content.is_empty() || !reasoning.is_empty() || !tool_blocks.is_empty())
+                {
+                    crate::hud::set_spinner_label(&format!(
+                        "⚠ {} · {}",
+                        crate::config::tr_en("akış kesildi", "stream cut off"),
+                        crate::config::tr_en("kısmi yanıt korundu", "kept partial answer")
+                    ));
+                    truncated_err = Some(err);
+                    break;
+                }
+                return Err(err);
+            }
             Ok(StreamEvent::End) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -406,6 +422,19 @@ where
     }
 
     if !seen_data {
+        if let Some(err) = truncated_err {
+            return Err(format!(
+                "{} ({err}) — {}",
+                crate::config::tr_en(
+                    "Akış hiç çıktı üretmeden kesildi",
+                    "Stream cut before producing any output"
+                ),
+                crate::config::tr_en(
+                    "sağlayıcı bağlantıyı yanıt ortasında kapattı. Tekrar deneyin; sürerse ağ (Wi-Fi/VPN) ve sunucu tarafını kontrol edin.",
+                    "the provider closed the connection mid-response. Retry; if it persists check the network (Wi-Fi/VPN) and the server side."
+                )
+            ));
+        }
         return Err("Anthropic stream produced no data.".to_string());
     }
 

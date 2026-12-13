@@ -419,7 +419,7 @@ Streamable-HTTP servers use `url` instead of `command`. Stdio servers get a scru
 | `/access` | `/a` | `safe` 🔒 / `auto` ⚡ / `sovereign` 🔥 |
 | `/plan` | — | Lock to read-only design phase |
 | `/code` | `/act` | Unlock writes |
-| `/role` | — | `auto`, `coder`, `reviewer`, `security`, `test`, `docs`, `refactor` |
+| `/role` | — | `auto`, `coder`, `research`, `reviewer`, `security`, `test`, `docs`, `refactor` |
 | `/think` | — | Toggle reasoning stream |
 | `/recap` | — | Idle recap summary; `on` / `off` / `toggle` |
 | `/todo` | `/tasks` | Live task list; interactive ↑/↓ picker on `/todo done`, `clear` |
@@ -580,8 +580,11 @@ flowchart TD
 | `webSearchUrl` | HTTP MCP endpoint, tried before the built-in chain. |
 | `webSearchHttpTool` / `webFetchHttpTool` | Tool names your endpoint serves, if they differ. |
 | `webSearchApiKeyHeader` / `webSearchApiKeyEnv` | Header and env var carrying the endpoint's key (`x-api-key` is only the fallback header name). |
+| `digestModel` | Model key (e.g. `local:raon-1-mini`) that compresses a fetched page before the turn model sees it. Off when unset. A page ≥ 24 K chars is summarized to ≤ 6 K chars against the current request; anything shorter, or any summarizer failure, keeps the raw page. |
 
 > Keyless search sends the query to third-party services: Parallel, Exa, Firecrawl, DuckDuckGo, Yahoo and Brave. To keep queries off them, use `"webSearchProviders": ["searxng"]` with your own instance, or `[]` to turn search off.
+
+Fetched pages are cut at 10,000 characters for a cloud model — every extra token there is billed. A local model whose window is at least 128 K instead receives up to `window / 8` characters (32 K for a 262 K model, capped at 48 K), so a manual page or a full changelog arrives whole instead of as a fragment the model then has to guess around.
 
 </details>
 

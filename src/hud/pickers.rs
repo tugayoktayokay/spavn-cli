@@ -1457,6 +1457,14 @@ pub fn interactive_select_role(
             ),
         ),
         (
+            AgentRoleKey::Research,
+            "🔎 Research",
+            tr_en(
+                "Her iddiaya kaynak URL ve tarih ister; kaynakta yoksa yazmaz",
+                "Cites a source URL and date for every claim; writes nothing the sources lack",
+            ),
+        ),
+        (
             AgentRoleKey::Reviewer,
             "🔍 Reviewer",
             tr_en(

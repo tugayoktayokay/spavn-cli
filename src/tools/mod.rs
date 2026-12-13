@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod browser;
+pub mod digest;
 pub mod edit;
 pub mod eval;
 pub mod find;
@@ -17,6 +18,7 @@ pub mod web_search;
 
 pub(crate) use archive::*;
 pub(crate) use browser::*;
+pub(crate) use digest::*;
 pub(crate) use edit::*;
 pub use edit::{
     build_live_project_signatures, check_unfinished_placeholders, find_manifest_dir_for_gate,

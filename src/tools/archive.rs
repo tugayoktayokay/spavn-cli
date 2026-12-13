@@ -50,9 +50,22 @@ fn list_session_files_in(dir: &Path) -> Vec<SessionFileMeta> {
         };
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let model_path = dir.join(format!("{}.model", id));
-        let model = fs::read_to_string(model_path)
+        let last_model = fs::read_to_string(model_path)
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
+        // A session that switched models mid-way shows every model in order (`a → b`), not just
+        // the last one — otherwise half a session's actions get attributed to the wrong model.
+        let history: Vec<String> = crate::session::load_session_model_history(&p)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect();
+        let model = if history.len() > 1 {
+            history.join(" → ")
+        } else if last_model.is_empty() {
+            history.into_iter().next().unwrap_or_default()
+        } else {
+            last_model
+        };
         out.push(SessionFileMeta {
             id,
             path: p,
