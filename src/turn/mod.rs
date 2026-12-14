@@ -1865,7 +1865,17 @@ pub(crate) fn run_agent_turn(
                         ctx.policy.cwd.clone()
                     };
                     failed_tests.note_call_start(std::time::SystemTime::now());
+                    // Same live spinner as model tool calls: a long suite must not look frozen.
+                    let mut run_spinner = if quiet {
+                        LiveSpinner::silent()
+                    } else {
+                        LiveSpinner::start(&format!(
+                            "⚡ {}",
+                            tr_en("Test paketi çalışıyor", "Test suite running")
+                        ))
+                    };
                     let out = execute_tool(ctx, "bash", &args);
+                    run_spinner.stop();
                     let out = spavn::spill::clamp_tool_result("bash", out);
                     let ok = !out.contains("(exit code ")
                         && !out.contains("<auto_error_context>")

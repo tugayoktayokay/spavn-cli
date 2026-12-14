@@ -19,8 +19,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::is_test_like_path;
 use super::tamper::{is_snapshot_path, is_test_config_path};
+use super::{is_test_like_path, is_unscoped_dir};
 
 /// Hard wall-clock limit for any single git invocation.
 const GIT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -178,11 +178,19 @@ impl TurnBaseline {
     }
 
     /// Files created/modified/deleted since capture, artifacts excluded, sorted by path.
+    /// A non-git home, filesystem or temp root reports nothing: what changes there (shell
+    /// history, app state) belongs to other processes, not to the turn.
     pub fn changes(&self) -> Vec<FileChange> {
         self.git
             .as_ref()
             .and_then(GitBaseline::changes)
-            .unwrap_or_else(|| walk_changes(&self.root, self.started))
+            .unwrap_or_else(|| {
+                if is_unscoped_dir(&self.root) {
+                    Vec::new()
+                } else {
+                    walk_changes(&self.root, self.started)
+                }
+            })
     }
 
     /// Content before the turn: `Some(Some(text))` known, `Some(None)` the file did not exist
@@ -795,6 +803,18 @@ mod tests {
             base.pre_turn_content(&repo.abs("m.txt")),
             Some(Some("m\n".to_string()))
         );
+    }
+
+    #[test]
+    fn non_git_temp_root_reports_no_changes() {
+        let base = TurnBaseline::capture(&std::env::temp_dir());
+        let path =
+            std::env::temp_dir().join(format!("spavn-wt-unscoped-{}.py", std::process::id()));
+        fs::write(&path, "x\n").unwrap();
+        set_mtime(&path, base.started() + Duration::from_secs(1));
+        let changes = base.changes();
+        let _ = fs::remove_file(&path);
+        assert!(base.git.is_some() || changes.is_empty());
     }
 
     #[test]

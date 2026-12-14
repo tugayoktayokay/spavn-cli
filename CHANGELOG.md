@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.46 (2026-12-14) — Gate Auto-Run No Longer Scans the Disk
+
+### Verification Gate (`src/harness.rs`, `src/harness/worktree.rs`, `src/turn/mod.rs`)
+- **Critical, `AUTO TEST RUN` hung for up to 15 minutes in a session started from `~`**: suite detection walked up from an edited file to the home directory or `/`, where stray `*_test.py` files made it a "Python project", so the gate demanded and then ran `python3 -m pytest` (or `cd / && python3 -m pytest`) over the whole disk. An edit to `/tmp/x.sh` was enough. The filesystem root, the home directory and its ancestors, and the temp roots are no longer treated as projects.
+- **Fix, unrelated files counted as edits outside git**: in a non-git home, temp or root workspace the mtime scan picked up files written by other processes (`~/.zsh_history`), which then demanded a suite. Those roots now report no turn changes.
+- **Fix, the auto-run looked frozen**: SPAVN's own suite run now shows the same live spinner as model tool calls ("Test suite running").
+
 ## v0.2.45 (2026-12-13) — Verification Gate, Local-Model Budget, Research Role
 
 ### Verification Gate (`src/harness.rs`, evals)

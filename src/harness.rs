@@ -2905,6 +2905,23 @@ pub fn is_test_like_path(path: &str) -> bool {
         .any(|s| name.ends_with(s))
 }
 
+/// Directories that are never a project: the filesystem root, the home directory and its
+/// ancestors, and the shared temp roots. Their stray files (`~/careful_test.py`, an edited
+/// `/tmp/x.sh`, `~/.zsh_history` rewritten by another shell) would otherwise make the gate
+/// demand, and auto-run, `python3 -m pytest` over the whole disk.
+pub fn is_unscoped_dir(dir: &std::path::Path) -> bool {
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dir = canon(dir);
+    if dir.parent().is_none() {
+        return true;
+    }
+    let home = crate::config::home_dir();
+    (home.is_absolute() && canon(&home).starts_with(&dir))
+        || [std::path::PathBuf::from("/tmp"), std::env::temp_dir()]
+            .iter()
+            .any(|t| canon(t) == dir)
+}
+
 /// Directories never worth scanning for tests.
 fn is_skipped_dir(name: &str) -> bool {
     name.starts_with('.')
@@ -3250,7 +3267,7 @@ pub fn suite_demands(root: &std::path::Path, modified_files: &[String]) -> Vec<S
         let within_root = abs.starts_with(root);
         for _ in 0..8 {
             let Some(dir) = cur else { break };
-            if seen.contains(&dir) {
+            if seen.contains(&dir) || is_unscoped_dir(&dir) {
                 break;
             }
             match suite_for_dir(&dir) {
@@ -4803,6 +4820,26 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         );
         let remote = vec!["m2:~/apps/x/a.go".to_string()];
         assert!(suite_demands(&d, &remote).is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn files_in_home_root_or_temp_root_never_demand_a_suite() {
+        let d = scratch("unscoped");
+        let home = crate::config::home_dir();
+        assert!(is_unscoped_dir(std::path::Path::new("/")));
+        assert!(is_unscoped_dir(&home));
+        assert!(is_unscoped_dir(&std::env::temp_dir()));
+        assert!(!is_unscoped_dir(&d));
+        let mods: Vec<String> = [
+            home.join(".zsh_history"),
+            std::path::PathBuf::from("/tmp/96.sh"),
+            std::env::temp_dir().join("x.py"),
+        ]
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+        assert!(suite_demands(&d, &mods).is_empty());
         let _ = std::fs::remove_dir_all(d);
     }
 
