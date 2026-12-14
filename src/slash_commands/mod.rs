@@ -62,10 +62,10 @@ fn refresh_system_prompt(
     }
 }
 
-/// Code-signing identifier of every installed `spavn` binary on macOS. macOS keys the Local
-/// Network privacy grant of a command-line tool to this identifier; without `-i` an ad-hoc
-/// signature takes the staging file name (`.spavn.tmp.<pid>`), so each update became a new,
-/// unapproved program and LAN model servers answered `No route to host`.
+/// Code-signing identifier of every installed `spavn` binary on macOS. Without `-i` an ad-hoc
+/// signature takes the staging file name (`.spavn.tmp.<pid>`), so every update looked like a
+/// different program to macOS privacy records; a fixed identifier keeps one identity across
+/// updates.
 pub const SIGNING_IDENTIFIER: &str = "dev.spavn.cli";
 
 /// Copies `src` onto a fresh inode beside `dest`, ad-hoc signs it on macOS under

@@ -359,8 +359,11 @@ pub fn derive_base_and_discovery_urls(raw_url: &str) -> (String, String) {
 }
 
 /// An actionable hint when `err` is macOS's Local Network privacy block rather than a down
-/// server: `No route to host` (EHOSTUNREACH, os error 65) to a LAN/`.local` endpoint is what an
-/// unapproved program gets, while the same host answers Apple-signed tools such as `curl`.
+/// server: `No route to host` (EHOSTUNREACH, os error 65) to a LAN/`.local` endpoint is what a
+/// blocked program gets, while the same host answers Apple-signed tools such as `curl`. A CLI
+/// inherits the grant of the terminal that launched it, and a terminal that was updated while
+/// its sessions stayed open (iTerm keeps them in a long-lived `iTermServer`) loses that grant
+/// until it is fully quit, so the hint names both the setting and the restart.
 pub fn local_network_block_hint(err: &str, base_url: &str) -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
@@ -391,8 +394,8 @@ pub fn local_network_block_hint(err: &str, base_url: &str) -> Option<String> {
         };
     on_lan.then(|| {
         crate::config::tr_en(
-            "macOS Yerel Ağ izni bu programı engelliyor olabilir: Sistem Ayarları → Gizlilik ve Güvenlik → Yerel Ağ listesinde spavn'ı (veya terminalinizi) açın, ardından spavn'ı yeniden başlatın.",
-            "macOS Local Network privacy is likely blocking this program: enable spavn (or your terminal) under System Settings → Privacy & Security → Local Network, then restart spavn.",
+            "macOS Yerel Ağ izni bu bağlantıyı engelliyor olabilir. Sistem Ayarları → Gizlilik ve Güvenlik → Yerel Ağ'da terminal uygulamanızın (iTerm, Terminal…) açık olduğunu kontrol edin; zaten açıksa terminalden Cmd+Q ile tamamen çıkıp yeniden açın (terminal güncellendikten sonra eski oturumlar bu izni kaybeder).",
+            "macOS Local Network privacy is likely blocking this connection. Check that your terminal app (iTerm, Terminal…) is enabled under System Settings → Privacy & Security → Local Network; if it already is, fully quit the terminal (Cmd+Q) and reopen it (sessions that outlive a terminal update lose this permission).",
         )
         .to_string()
     })
