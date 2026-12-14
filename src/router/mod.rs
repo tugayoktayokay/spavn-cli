@@ -1282,49 +1282,6 @@ impl ModelEndpoint {
             128_000
         }
     }
-
-    /// Prompt budget SPAVN actually fills for this endpoint.
-    ///
-    /// A cloud window is real: the provider owns the GPUs. A local server only reports the `-c` it
-    /// was started with, which says nothing about prefill speed or free RAM. Measured on the M3
-    /// Pro reference box serving a 35 B MoE at 262 K: 54 398 prompt tokens cost 141 s of prefill
-    /// (~385 tok/s) with the machine already swapping, so filling the advertised window turns
-    /// every turn into minutes of silence and ends in a dead stream. Local fills are therefore
-    /// capped at `localPromptBudget`; [`Self::context_window_tokens`] keeps reporting the
-    /// advertised window so the HUD still shows the raw headroom.
-    pub fn prompt_budget_tokens(&self) -> usize {
-        let advertised = self.context_window_tokens();
-        if !self.is_local() {
-            return advertised;
-        }
-        clamp_local_prompt_budget(
-            advertised,
-            crate::config::load_user_config().local_prompt_budget,
-        )
-    }
-}
-
-/// Prompt budget applied to a local engine when `localPromptBudget` is unset.
-///
-/// Measured on an M3 Pro (36 GB) serving `Qwen4-35B-A3B` at 262 K: 54 398 prompt tokens took
-/// 141 s of prefill with swap already in use. 64 K keeps a worst-case turn near two minutes of
-/// prefill and leaves the KV cache room to grow instead of pushing the box into swap.
-pub const DEFAULT_LOCAL_PROMPT_BUDGET_TOKENS: usize = 65_536;
-
-/// Floor for `localPromptBudget`; below it compaction would leave no room for tool work.
-pub const MIN_LOCAL_PROMPT_BUDGET_TOKENS: usize = 16_384;
-
-/// Pure clamp behind [`ModelEndpoint::prompt_budget_tokens`].
-///
-/// `None` applies the default, `Some(0)` opts out and trusts the server, any other value is
-/// honoured but never raised above the advertised window and never lowered below
-/// [`MIN_LOCAL_PROMPT_BUDGET_TOKENS`].
-pub(crate) fn clamp_local_prompt_budget(advertised: usize, configured: Option<usize>) -> usize {
-    match configured {
-        Some(0) => advertised,
-        Some(budget) => advertised.min(budget.max(MIN_LOCAL_PROMPT_BUDGET_TOKENS)),
-        None => advertised.min(DEFAULT_LOCAL_PROMPT_BUDGET_TOKENS),
-    }
 }
 
 fn ollama_ctx_cache() -> &'static Mutex<HashMap<String, usize>> {
@@ -2138,41 +2095,6 @@ mod tests {
         // A zero / missing value must not be reported as a real window.
         let missing: Value = serde_json::from_str(r#"{"id":"m","n_ctx":0}"#).unwrap();
         assert_eq!(extract_discovered_context_window(&missing), None);
-    }
-
-    #[test]
-    fn local_prompt_budget_caps_the_fill_but_not_the_advertised_window() {
-        assert_eq!(
-            clamp_local_prompt_budget(262_144, None),
-            DEFAULT_LOCAL_PROMPT_BUDGET_TOKENS
-        );
-        // A window already smaller than the default is left alone, never raised.
-        assert_eq!(clamp_local_prompt_budget(32_768, None), 32_768);
-        // `0` means the operator trusts the server.
-        assert_eq!(clamp_local_prompt_budget(262_144, Some(0)), 262_144);
-        // An explicit budget is honoured in both directions, bounded by the advertised window.
-        assert_eq!(clamp_local_prompt_budget(262_144, Some(131_072)), 131_072);
-        assert_eq!(clamp_local_prompt_budget(131_072, Some(262_144)), 131_072);
-        // Absurdly small values are raised to the floor so tool results still fit.
-        assert_eq!(
-            clamp_local_prompt_budget(262_144, Some(1)),
-            MIN_LOCAL_PROMPT_BUDGET_TOKENS
-        );
-    }
-
-    #[test]
-    fn cloud_endpoints_fill_their_full_advertised_window() {
-        let cloud = ModelEndpoint {
-            key: String::new(),
-            model: "claude-fable-5".to_string(),
-            base_url: "https://api.anthropic.com".to_string(),
-            api_key: "k".to_string(),
-            label: "Claude".to_string(),
-            is_local_flag: false,
-            has_quota_pool: false,
-            configured_context_window: Some(1_000_000),
-        };
-        assert_eq!(cloud.prompt_budget_tokens(), 1_000_000);
     }
 
     #[test]

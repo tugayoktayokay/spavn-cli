@@ -535,19 +535,6 @@ pub struct SpavnUserConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub digest_model: Option<String>,
-    /// Prompt budget SPAVN fills for a local engine, in tokens.
-    ///
-    /// A llama.cpp server advertises the `-c` it was started with, not the context this machine
-    /// can prefill before the user gives up: 54 K prompt tokens cost 141 s on a 36 GB M3 Pro with
-    /// a 35 B MoE resident. Unset applies `DEFAULT_LOCAL_PROMPT_BUDGET_TOKENS`, `0` trusts the
-    /// advertised window, and any other value is honoured down to a 16 K floor.
-    #[serde(
-        default,
-        rename = "localPromptBudget",
-        alias = "local_prompt_budget",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub local_prompt_budget: Option<usize>,
     /// SearXNG instance for the built-in `searxng` provider (`SPAVN_SEARXNG_URL` also works).
     #[serde(default, rename = "searxngUrl")]
     pub searxng_url: Option<String>,
@@ -1446,7 +1433,6 @@ fn default_user_config() -> SpavnUserConfig {
         web_fetch_http_tool: None,
         web_search_providers: None,
         digest_model: None,
-        local_prompt_budget: None,
         searxng_url: None,
         byok_catalog: true,
         update_check: true,

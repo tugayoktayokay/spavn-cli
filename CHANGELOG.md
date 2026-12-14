@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.49 (2026-12-14) — Local Models Use Their Full Context Window
+
+### Context Window (`src/router/mod.rs`, `src/config.rs`, `src/turn/mod.rs`)
+- **Fix, local models were capped at 64 K regardless of what they serve**: v0.2.45 added a hardcoded `localPromptBudget` default of 65 536 tokens, so `qwen4-heretic` showed `3.1k / 64k` and compacted at 64 K although the server advertises 262 144. The cap and the `localPromptBudget` setting are removed; a local model now uses the window its server reports in `/v1/models`, exactly like a cloud model.
+
 ## v0.2.48 (2026-12-14) — Local Network Hint Points at the Terminal
 
 ### macOS Local Network (`src/router/mod.rs`)
