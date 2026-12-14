@@ -176,8 +176,11 @@ where
 
     if endpoint.is_local() {
         payload["cache_prompt"] = json!(true);
+        // Only a known window is pinned: forcing a guessed size makes Ollama allocate that KV cache.
         if endpoint.is_ollama() {
-            payload["num_ctx"] = json!(endpoint.context_window_tokens());
+            if let Some(window) = endpoint.reported_context_window() {
+                payload["num_ctx"] = json!(window);
+            }
         }
     }
     if endpoint.base_url.contains("minimax") {

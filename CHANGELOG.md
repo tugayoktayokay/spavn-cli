@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.50 (2026-12-14) — No Context Windows Guessed From Model Names
+
+### Context Window (`src/router/mod.rs`, `src/router/openai.rs`)
+- **Fix, context windows were guessed from model names**: when no source reported a window, SPAVN matched substrings of the model id against a hardcoded table (`gemini` → 1 M, `gpt-5.4` → 272 K, `grok-4` → 256 K, `32k` in a local id → 32 K, Ollama → 32 K, …), which silently went stale as models changed. The table is removed: the window comes only from Ollama's live `/api/ps`, the server's `/v1/models`, the provider catalog or `config.json`. A model none of them describes gets one fixed 128 K working assumption; pin a different value with the provider's `context_window`.
+- **Fix, Ollama was forced to a guessed `num_ctx`**: `num_ctx` is now sent only when the window is known, so Ollama keeps its own default instead of allocating a guessed KV cache.
+
 ## v0.2.49 (2026-12-14) — Local Models Use Their Full Context Window
 
 ### Context Window (`src/router/mod.rs`, `src/config.rs`, `src/turn/mod.rs`)

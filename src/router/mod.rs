@@ -1217,72 +1217,30 @@ impl ModelEndpoint {
             || key == "ollama"
     }
 
-    pub fn context_window_tokens(&self) -> usize {
+    /// The model's context window as a source reports it: Ollama's live `/api/ps` value, else the
+    /// window resolved from the server's `/v1/models`, the provider catalog or `config.json`.
+    /// Nothing is inferred from the model's name.
+    pub fn reported_context_window(&self) -> Option<usize> {
         if self.is_ollama() {
             if let Some(live) = cached_ollama_context_window(&self.base_url, &self.model) {
                 if live > 0 {
-                    return live;
+                    return Some(live);
                 }
             }
         }
-        if let Some(cw) = self.configured_context_window {
-            if cw > 0 {
-                return cw;
-            }
-        }
-        if self.is_local() {
-            let k = self.model.to_lowercase();
-            if k.contains("256k") || k.contains("262k") {
-                return 262_144;
-            }
-            if k.contains("32k") {
-                return 32_768;
-            }
-            if k.contains("64k") {
-                return 65_536;
-            }
-            if self.is_ollama() {
-                return 32_768;
-            }
-            return 131_072;
-        }
-        let k = self.model.to_lowercase();
-        if k.contains("gpt-6") || k.contains("gpt-5.6") || k.contains("gpt-5.5") {
-            1_050_000
-        } else if k.contains("gemini")
-            || k.contains("argon")
-            || k.contains("carbon")
-            || k.contains("neon")
-            || k.contains("hydrogen")
-            || k.contains("gpt-4.1")
-            || k.contains("deepseek-v4")
-            || k.contains("deepseek-flash")
-            || k.contains("glm-5.3")
-            || k.contains("haiku-5")
-            || ((k.contains("claude")
-                || k.contains("opus")
-                || k.contains("sonnet")
-                || k.contains("fable"))
-                && !k.contains("haiku"))
-        {
-            1_000_000
-        } else if k.contains("gpt-5.4") {
-            272_000
-        } else if k.contains("grok-4") {
-            256_000
-        } else if k.contains("haiku")
-            || k.contains("minimax")
-            || k.contains("gpt-5")
-            || k.contains("glm-5.1")
-            || k.starts_with("o3")
-            || k.starts_with("o4")
-        {
-            200_000
-        } else {
-            128_000
-        }
+        self.configured_context_window.filter(|&cw| cw > 0)
+    }
+
+    /// [`Self::reported_context_window`], or [`UNKNOWN_CONTEXT_WINDOW_TOKENS`] when no source
+    /// describes the model (set the provider's `context_window` in `config.json` to pin one).
+    pub fn context_window_tokens(&self) -> usize {
+        self.reported_context_window()
+            .unwrap_or(UNKNOWN_CONTEXT_WINDOW_TOKENS)
     }
 }
+
+/// Window assumed for a model whose server, catalog entry and config all omit one.
+pub const UNKNOWN_CONTEXT_WINDOW_TOKENS: usize = 131_072;
 
 fn ollama_ctx_cache() -> &'static Mutex<HashMap<String, usize>> {
     static CACHE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
@@ -2095,13 +2053,6 @@ mod tests {
         // A zero / missing value must not be reported as a real window.
         let missing: Value = serde_json::from_str(r#"{"id":"m","n_ctx":0}"#).unwrap();
         assert_eq!(extract_discovered_context_window(&missing), None);
-    }
-
-    #[test]
-    fn ollama_endpoint_defaults_to_safe_32k_context_window() {
-        let ep = resolve_endpoint("ollama:qwen2.5-coder:32b");
-        assert!(ep.is_ollama());
-        assert_eq!(ep.context_window_tokens(), 32_768);
     }
 
     #[test]
