@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.47 (2026-12-14) — Local Models Survive Updates on macOS
+
+### macOS Local Network (`src/slash_commands/mod.rs`, `install.sh`, release workflow)
+- **Critical, LAN model servers stopped answering after every update**: the installer and the self-update/`/reload` path ad-hoc signed the binary without an identifier, so macOS named it after the staging file (`.spavn.tmp.<pid>`). macOS keys a command-line tool's Local Network grant to that identifier, so each update was a new, unapproved program: connections to `Macbook-M3.local` / `192.168.x.x` failed with `No route to host` while `curl` reached the same server. Every install path (release archives, `install.sh`, self-update, `/reload`) now signs as `dev.spavn.cli`, so one Local Network approval holds across updates.
+- **Fix, the block now explains itself**: `No route to host` to a `.local` or private-address endpoint prints where to enable the Local Network permission.
+
+### Model Attribution (`src/turn/mod.rs`)
+- **Fix, a cloud failover answer was labelled as the local model**: after a local model failed over to `fallback_cloud_model`, the footer still showed the local key (`✓ qwen4-heretic`) for the cloud answer. The footer, the tool audit and `session-X.models` now name the model that actually answered.
+
 ## v0.2.46 (2026-12-14) — Gate Auto-Run No Longer Scans the Disk
 
 ### Verification Gate (`src/harness.rs`, `src/harness/worktree.rs`, `src/turn/mod.rs`)

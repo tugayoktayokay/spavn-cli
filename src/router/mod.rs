@@ -358,6 +358,46 @@ pub fn derive_base_and_discovery_urls(raw_url: &str) -> (String, String) {
     }
 }
 
+/// An actionable hint when `err` is macOS's Local Network privacy block rather than a down
+/// server: `No route to host` (EHOSTUNREACH, os error 65) to a LAN/`.local` endpoint is what an
+/// unapproved program gets, while the same host answers Apple-signed tools such as `curl`.
+pub fn local_network_block_hint(err: &str, base_url: &str) -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    if !(err.contains("No route to host") || err.contains("os error 65")) {
+        return None;
+    }
+    let no_scheme = base_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base_url);
+    let authority = no_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = host
+        .rsplit_once(':')
+        .filter(|(_, port)| port.parse::<u16>().is_ok())
+        .map(|(h, _)| h)
+        .unwrap_or(host)
+        .trim_matches(['[', ']']);
+    let on_lan = host.ends_with(".local")
+        || match host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(v4)) => v4.is_private() || v4.is_link_local(),
+            Ok(std::net::IpAddr::V6(v6)) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+            Err(_) => false,
+        };
+    on_lan.then(|| {
+        crate::config::tr_en(
+            "macOS Yerel Ağ izni bu programı engelliyor olabilir: Sistem Ayarları → Gizlilik ve Güvenlik → Yerel Ağ listesinde spavn'ı (veya terminalinizi) açın, ardından spavn'ı yeniden başlatın.",
+            "macOS Local Network privacy is likely blocking this program: enable spavn (or your terminal) under System Settings → Privacy & Security → Local Network, then restart spavn.",
+        )
+        .to_string()
+    })
+}
+
 fn local_tcp_port_reachable(url: &str, timeout_ms: u64) -> bool {
     let no_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let authority = no_scheme.split(['/', '?', '#']).next().unwrap_or("");
@@ -1837,6 +1877,25 @@ pub struct CompletionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_route_to_a_lan_model_server_names_the_local_network_permission() {
+        let err = "Upstream request failed: io: No route to host (os error 65)";
+        for base in [
+            "http://Macbook-M3.local:8000/v1",
+            "http://192.168.0.205:8000/v1",
+            "http://10.0.0.7:11434/v1",
+        ] {
+            assert!(local_network_block_hint(err, base).is_some(), "{base}");
+        }
+        assert!(local_network_block_hint(err, "https://api.example.com/v1").is_none());
+        assert!(local_network_block_hint(
+            "Upstream request failed: io: Connection refused (os error 61)",
+            "http://192.168.0.205:8000/v1"
+        )
+        .is_none());
+    }
 
     #[test]
     fn unreachable_local_server_keeps_its_last_known_models() {

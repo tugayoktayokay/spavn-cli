@@ -14,7 +14,8 @@ install_binary() {
   cp "$_src" "$_tmp"
   chmod +x "$_tmp"
   if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
-    codesign -s - -f "$_tmp" >/dev/null 2>&1 || true
+    # Fixed identifier: macOS keys the Local Network grant to it, so one approval survives updates.
+    codesign -s - -f -i dev.spavn.cli "$_tmp" >/dev/null 2>&1 || true
   fi
   xattr -c "$_tmp" >/dev/null 2>&1 || true
   mv -f "$_tmp" "$INSTALL_DIR/spavn"

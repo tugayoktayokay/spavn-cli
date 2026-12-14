@@ -460,6 +460,9 @@ pub(crate) fn run_agent_turn(
         if quiet {
             emit_quiet_progress("llm", total_turn_steps, &step_endpoint.key);
         }
+        // The model whose output this step actually carries: a failover replaces it, and the
+        // footer must not credit the local model for a cloud answer.
+        let mut answered_by = step_endpoint.key.clone();
         let result = match stream_chat_completion(
             &step_endpoint,
             &view_messages,
@@ -620,8 +623,22 @@ pub(crate) fn run_agent_turn(
                                     ),
                                     RESET
                                 );
+                                if let Some(hint) = spavn::router::local_network_block_hint(
+                                    &local_err2,
+                                    &step_endpoint.base_url,
+                                ) {
+                                    println!("{}   {}{}", YELLOW, hint, RESET);
+                                }
                             }
                             let fallback_ep = resolve_endpoint(fb_key);
+                            answered_by = fallback_ep.key.clone();
+                            if ctx.current_model != fallback_ep.key {
+                                ctx.current_model = fallback_ep.key.clone();
+                            }
+                            spavn::session::record_session_model_use(
+                                session_file,
+                                &fallback_ep.key,
+                            );
                             let mut fb_spinner = if quiet {
                                 LiveSpinner::silent()
                             } else {
@@ -683,6 +700,7 @@ pub(crate) fn run_agent_turn(
                             RESET
                         );
                     }
+                    answered_by = endpoint.key.clone();
                     let (local_view, _) = prepare_context_window(
                         endpoint,
                         messages,
@@ -1544,7 +1562,7 @@ pub(crate) fn run_agent_turn(
                 rewrite_session(session_file, messages);
                 if !quiet {
                     render_assistant_footer(
-                        &step_endpoint.key,
+                        &answered_by,
                         ctx.access.short_badge(),
                         result.ttft_ms,
                         secs,
@@ -1961,7 +1979,7 @@ pub(crate) fn run_agent_turn(
         }
         if !quiet && (content_started.get() || result.usage.total_tokens > 0) {
             render_assistant_footer(
-                &step_endpoint.key,
+                &answered_by,
                 ctx.access.short_badge(),
                 result.ttft_ms,
                 secs,

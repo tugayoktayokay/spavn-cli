@@ -50,6 +50,9 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
         run: cargo build --release --bin spavn --target ${{ matrix.target }}
+      - name: Sign macOS binary with the stable identifier
+        if: runner.os == 'macOS'
+        run: codesign -s - -f -i dev.spavn.cli target/${{ matrix.target }}/release/spavn
       - name: Package Unix archive
         if: runner.os != 'Windows'
         run: |

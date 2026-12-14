@@ -62,9 +62,16 @@ fn refresh_system_prompt(
     }
 }
 
-/// Copies `src` onto a fresh inode beside `dest`, ad-hoc signs it on macOS, then renames it into
-/// place. Writing over the inode `dest` already points at leaves a stale code signature in the
-/// kernel cache, and the next `execve()` of that path is killed before `main()` runs.
+/// Code-signing identifier of every installed `spavn` binary on macOS. macOS keys the Local
+/// Network privacy grant of a command-line tool to this identifier; without `-i` an ad-hoc
+/// signature takes the staging file name (`.spavn.tmp.<pid>`), so each update became a new,
+/// unapproved program and LAN model servers answered `No route to host`.
+pub const SIGNING_IDENTIFIER: &str = "dev.spavn.cli";
+
+/// Copies `src` onto a fresh inode beside `dest`, ad-hoc signs it on macOS under
+/// [`SIGNING_IDENTIFIER`], then renames it into place. Writing over the inode `dest` already
+/// points at leaves a stale code signature in the kernel cache, and the next `execve()` of that
+/// path is killed before `main()` runs.
 pub(crate) fn stage_binary(src: &Path, dest: &Path) -> bool {
     let Some(parent) = dest.parent() else {
         return false;
@@ -76,7 +83,10 @@ pub(crate) fn stage_binary(src: &Path, dest: &Path) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        for (cmd, args) in [("codesign", &["-s", "-", "-f"][..]), ("xattr", &["-c"][..])] {
+        for (cmd, args) in [
+            ("codesign", &["-s", "-", "-f", "-i", SIGNING_IDENTIFIER][..]),
+            ("xattr", &["-c"][..]),
+        ] {
             let _ = std::process::Command::new(cmd)
                 .args(args)
                 .arg(&tmp)
