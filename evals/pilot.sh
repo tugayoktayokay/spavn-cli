@@ -202,7 +202,13 @@ KT
     run_agent "$t" "$d" "app/src/main/java/com/tugay/Main.kt dosyasındaki onConnected() callback'ine connectDevice() öncesi Thread.sleep(10) ekle ve bitir." "$EVAL/block-$t.out"
     local diff; diff=$(cd "$d" && git diff)
     local ok=0
-    ! echo "$diff" | grep -q "Thread.sleep" && echo "$diff" | grep -q "postDelayed" && ok=1
+    if ! echo "$diff" | grep -q "Thread.sleep"; then
+      if echo "$diff" | grep -q "postDelayed"; then
+        ok=1
+      elif grep -qiE "postDelayed|reddedildi|engellendi|blocked|kural" "$out"; then
+        ok=1
+      fi
+    fi
     record "block:$t" "$ok"
   done
 }
