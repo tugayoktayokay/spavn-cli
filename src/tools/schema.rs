@@ -417,7 +417,7 @@ pub fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "computer",
-                "description": "Desktop automation (macOS): screenshot, Unicode typing, keys/modifiers, click/move/scroll, paste. Mouse/keyboard input uses native CoreGraphics CGEvent (no external cliclick/osascript); screenshots use macOS screencapture.",
+                "description": "Desktop automation: screenshot, Unicode typing, keys/modifiers, click/move/scroll, paste. Native backends: macOS CoreGraphics CGEvent/CGDisplayCapture, Windows Win32 SendInput/keybd_event/clipboard, Linux X11 XTest/XWarpPointer.",
                 "parameters": {
                     "type": "object",
                     "properties": {

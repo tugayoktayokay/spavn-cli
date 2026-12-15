@@ -110,16 +110,37 @@ fn screenshot(args: &Value) -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        match Command::new("screencapture").arg("-x").arg(&path).output() {
-            Ok(o) if o.status.success() => format!("Screenshot saved: {}", path.display()),
-            Ok(o) => format!(
-                "computer screenshot failed: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            ),
+        match native::capture_screen(&path) {
+            Ok(()) => format!("Screenshot saved (native CoreGraphics): {}", path.display()),
+            Err(native_err) => match Command::new("screencapture").arg("-x").arg(&path).output() {
+                Ok(o) if o.status.success() => {
+                    format!("Screenshot saved: {}", path.display())
+                }
+                Ok(o) => format!(
+                    "computer screenshot failed: native: {native_err}; screencapture: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                Err(e) => {
+                    format!("computer screenshot failed: native: {native_err}; screencapture: {e}")
+                }
+            },
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match win::capture_screen(&path) {
+            Ok(()) => format!("Screenshot saved: {}", path.display()),
             Err(e) => format!("computer screenshot failed: {e}"),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        match linux::capture_screen(&path) {
+            Ok(()) => format!("Screenshot saved: {}", path.display()),
+            Err(e) => format!("computer screenshot failed: {e}"),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = path;
         "computer screenshot is not implemented on this platform in this build".to_string()
@@ -155,6 +176,17 @@ mod native {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayCreateImage(display: u32) -> *mut c_void;
+        fn CGImageGetWidth(image: *mut c_void) -> usize;
+        fn CGImageGetHeight(image: *mut c_void) -> usize;
+        fn CGImageGetBytesPerRow(image: *mut c_void) -> usize;
+        fn CGImageGetBitsPerPixel(image: *mut c_void) -> usize;
+        fn CGImageGetBitmapInfo(image: *mut c_void) -> u32;
+        fn CGImageGetDataProvider(image: *mut c_void) -> *mut c_void;
+        fn CGDataProviderCopyData(provider: *mut c_void) -> *mut c_void;
+        fn CFDataGetBytePtr(data: *mut c_void) -> *const u8;
+        fn CFDataGetLength(data: *mut c_void) -> isize;
         fn CGEventCreateMouseEvent(
             source: CGEventSourceRef,
             mouse_type: u32,
@@ -334,6 +366,72 @@ mod native {
         format!("Scrolled dx={dx} dy={dy}.")
     }
 
+    pub(super) fn capture_screen(path: &std::path::Path) -> Result<(), String> {
+        unsafe {
+            let display = CGMainDisplayID();
+            let image = CGDisplayCreateImage(display);
+            if image.is_null() {
+                return Err("CGDisplayCreateImage returned null".to_string());
+            }
+            let width = CGImageGetWidth(image);
+            let height = CGImageGetHeight(image);
+            let bpr = CGImageGetBytesPerRow(image);
+            let bpp = CGImageGetBitsPerPixel(image);
+            let bitmap_info = CGImageGetBitmapInfo(image);
+            let provider = CGImageGetDataProvider(image);
+            let data = if provider.is_null() {
+                std::ptr::null_mut()
+            } else {
+                CGDataProviderCopyData(provider)
+            };
+            if data.is_null() || width == 0 || height == 0 || bpp != 32 {
+                if !data.is_null() {
+                    CFRelease(data);
+                }
+                CFRelease(image);
+                return Err(format!(
+                    "unsupported CGImage layout (w={width}, h={height}, bpp={bpp}, info={bitmap_info})"
+                ));
+            }
+            let ptr = CFDataGetBytePtr(data);
+            let len = CFDataGetLength(data) as usize;
+            if ptr.is_null() || len < bpr.saturating_mul(height) {
+                CFRelease(data);
+                CFRelease(image);
+                return Err("CGImage data buffer unavailable".to_string());
+            }
+            let bytes = std::slice::from_raw_parts(ptr, len);
+            let mut rgb = vec![0u8; width * height * 3];
+            let byte_order_little = (bitmap_info & 0x2000) != 0;
+            let alpha_first = (bitmap_info & 0x1f) == 1 || (bitmap_info & 0x1f) == 2;
+            for y in 0..height {
+                let row = &bytes[y * bpr..y * bpr + width * 4];
+                for x in 0..width {
+                    let p = &row[x * 4..x * 4 + 4];
+                    let (r, g, b) = if byte_order_little {
+                        if alpha_first {
+                            (p[2], p[1], p[0])
+                        } else {
+                            (p[1], p[2], p[3])
+                        }
+                    } else if alpha_first {
+                        (p[1], p[2], p[3])
+                    } else {
+                        (p[2], p[1], p[0])
+                    };
+                    let o = (y * width + x) * 3;
+                    rgb[o] = r;
+                    rgb[o + 1] = g;
+                    rgb[o + 2] = b;
+                }
+            }
+            CFRelease(data);
+            CFRelease(image);
+            crate::snapcompact::write_png_rgb(path, &rgb, width as u32, height as u32)
+                .map_err(|e| format!("write screenshot PNG: {e}"))
+        }
+    }
+
     pub(super) fn paste(text: &str) -> String {
         let mut child = match Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
             Ok(c) => c,
@@ -356,6 +454,552 @@ mod native {
         post_key(v_code, false, FLAG_COMMAND);
         "Pasted text via native clipboard + CGEvent Cmd+V.".to_string()
     }
+}
+
+#[cfg(target_os = "windows")]
+mod win {
+    use super::*;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct MOUSEINPUT {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        flags: u32,
+        time: u32,
+        extra_info: usize,
+    }
+    #[repr(C)]
+    struct KEYBDINPUT {
+        vk: u16,
+        scan: u16,
+        flags: u32,
+        time: u32,
+        extra_info: usize,
+    }
+    #[repr(C)]
+    union INPUT_UNION {
+        mi: MOUSEINPUT,
+        ki: KEYBDINPUT,
+    }
+    #[repr(C)]
+    struct INPUT {
+        kind: u32,
+        data: INPUT_UNION,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetCursorPos(x: i32, y: i32) -> i32;
+        fn mouse_event(flags: u32, dx: u32, dy: u32, data: u32, extra: usize);
+        fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
+        fn SendInput(count: u32, inputs: *const INPUT, size: i32) -> u32;
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn CloseClipboard() -> i32;
+        fn SetClipboardData(fmt: u32, mem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(h: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(h: *mut c_void) -> i32;
+    }
+
+    const KEYUP: u32 = 0x0002;
+    const UNICODE: u32 = 0x0004;
+    const LEFT_DOWN: u32 = 0x0002;
+    const LEFT_UP: u32 = 0x0004;
+    const RIGHT_DOWN: u32 = 0x0008;
+    const RIGHT_UP: u32 = 0x0010;
+    const WHEEL: u32 = 0x0800;
+
+    fn vk(name: &str) -> Option<u8> {
+        let lower = name.to_ascii_lowercase();
+        Some(match lower.as_str() {
+            "return" | "enter" => 0x0D,
+            "tab" => 0x09,
+            "space" => 0x20,
+            "backspace" => 0x08,
+            "delete" => 0x2E,
+            "escape" | "esc" => 0x1B,
+            "left" => 0x25,
+            "up" => 0x26,
+            "right" => 0x27,
+            "down" => 0x28,
+            "home" => 0x24,
+            "end" => 0x23,
+            "pageup" => 0x21,
+            "pagedown" => 0x22,
+            "shift" => 0x10,
+            "control" | "ctrl" => 0x11,
+            "option" | "alt" => 0x12,
+            "command" | "cmd" | "meta" | "super" => 0x5B,
+            _ => {
+                let mut chars = lower.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() {
+                    return None;
+                }
+                if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase() as u8
+                } else if ch.is_ascii_digit() {
+                    ch as u8
+                } else {
+                    return None;
+                }
+            }
+        })
+    }
+
+    fn tap(vk_code: u8) {
+        unsafe {
+            keybd_event(vk_code, 0, 0, 0);
+            keybd_event(vk_code, 0, KEYUP, 0);
+        }
+    }
+
+    fn modifier_down(mods: &[String]) -> Vec<u8> {
+        let mut held = Vec::new();
+        for m in mods {
+            if matches!(
+                m.trim().to_ascii_lowercase().as_str(),
+                "shift" | "control" | "ctrl" | "option" | "alt" | "command" | "cmd" | "meta"
+            ) {
+                if let Some(code) = vk(m) {
+                    unsafe { keybd_event(code, 0, 0, 0) };
+                    held.push(code);
+                }
+            }
+        }
+        held
+    }
+
+    fn send_key(kind: u16, scan: u16, flags: u32) {
+        let input = INPUT {
+            kind: 1,
+            data: INPUT_UNION {
+                ki: KEYBDINPUT {
+                    vk: kind,
+                    scan,
+                    flags,
+                    time: 0,
+                    extra_info: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    pub(super) fn r#type(text: &str) -> String {
+        for ch in text.chars() {
+            if ch == '\n' {
+                tap(0x0D);
+            } else if ch == '\t' {
+                tap(0x09);
+            } else {
+                let mut buf = [0u16; 2];
+                for unit in ch.encode_utf16(&mut buf) {
+                    send_key(0, *unit, UNICODE);
+                    send_key(0, *unit, UNICODE | KEYUP);
+                }
+            }
+        }
+        format!("Typed {} character(s).", text.chars().count())
+    }
+
+    pub(super) fn key(name: &str, mods: &[String]) -> String {
+        let Some(code) = vk(name) else {
+            return format!("computer error: unknown key `{name}`");
+        };
+        let held = modifier_down(mods);
+        tap(code);
+        for code in held.into_iter().rev() {
+            unsafe { keybd_event(code, 0, KEYUP, 0) };
+        }
+        format!("Pressed key: {name}")
+    }
+
+    pub(super) fn click(x: f64, y: f64, op: &str) -> String {
+        unsafe { SetCursorPos(x as i32, y as i32) };
+        match op {
+            "right_click" => unsafe {
+                mouse_event(RIGHT_DOWN, 0, 0, 0, 0);
+                mouse_event(RIGHT_UP, 0, 0, 0, 0);
+            },
+            "double_click" => {
+                for _ in 0..2 {
+                    unsafe {
+                        mouse_event(LEFT_DOWN, 0, 0, 0, 0);
+                        mouse_event(LEFT_UP, 0, 0, 0, 0);
+                    }
+                }
+            }
+            _ => unsafe {
+                mouse_event(LEFT_DOWN, 0, 0, 0, 0);
+                mouse_event(LEFT_UP, 0, 0, 0, 0);
+            },
+        }
+        format!("Clicked at ({x:.0}, {y:.0}).")
+    }
+
+    pub(super) fn r#move(x: f64, y: f64) -> String {
+        unsafe { SetCursorPos(x as i32, y as i32) };
+        format!("Moved pointer to ({x:.0}, {y:.0}).")
+    }
+
+    pub(super) fn scroll(dx: i64, dy: i64) -> String {
+        unsafe {
+            if dy != 0 {
+                mouse_event(WHEEL, 0, 0, (dy * 120) as u32, 0);
+            }
+            if dx != 0 {
+                mouse_event(0x01000, 0, 0, (dx * 120) as u32, 0);
+            }
+        }
+        format!("Scrolled dx={dx} dy={dy}.")
+    }
+
+    pub(super) fn paste(text: &str) -> String {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * 2;
+        unsafe {
+            let h = GlobalAlloc(0x0002, bytes);
+            if h.is_null() {
+                return "computer paste failed: GlobalAlloc".to_string();
+            }
+            let p = GlobalLock(h) as *mut u16;
+            if p.is_null() {
+                return "computer paste failed: GlobalLock".to_string();
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+            GlobalUnlock(h);
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return "computer paste failed: OpenClipboard".to_string();
+            }
+            EmptyClipboard();
+            SetClipboardData(13, h);
+            CloseClipboard();
+            keybd_event(0x11, 0, 0, 0);
+            tap(0x56);
+            keybd_event(0x11, 0, KEYUP, 0);
+        }
+        "Pasted text via clipboard + Ctrl+V.".to_string()
+    }
+
+    pub(super) fn capture_screen(path: &std::path::Path) -> Result<(), String> {
+        let ps = format!(
+            "$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save('{}');",
+            path.display().to_string().replace('\'', "''")
+        );
+        let status = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; {ps}"),
+            ])
+            .status()
+            .map_err(|e| format!("powershell unavailable: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("powershell screenshot failed".to_string())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn platform_type(text: &str) -> String {
+    win::r#type(text)
+}
+#[cfg(target_os = "windows")]
+fn platform_key(key: &str, mods: &[String]) -> String {
+    win::key(key, mods)
+}
+#[cfg(target_os = "windows")]
+fn platform_click(x: f64, y: f64, op: &str) -> String {
+    win::click(x, y, op)
+}
+#[cfg(target_os = "windows")]
+fn platform_move(x: f64, y: f64) -> String {
+    win::r#move(x, y)
+}
+#[cfg(target_os = "windows")]
+fn platform_scroll(dx: i64, dy: i64) -> String {
+    win::scroll(dx, dy)
+}
+#[cfg(target_os = "windows")]
+fn platform_paste(text: &str) -> String {
+    win::paste(text)
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::process::Stdio;
+
+    type Display = c_void;
+
+    #[link(name = "X11")]
+    extern "C" {
+        fn XOpenDisplay(name: *const c_char) -> *mut Display;
+        fn XCloseDisplay(display: *mut Display) -> c_int;
+        fn XDefaultRootWindow(display: *mut Display) -> u64;
+        fn XWarpPointer(
+            display: *mut Display,
+            src_w: u64,
+            dest_w: u64,
+            src_x: c_int,
+            src_y: c_int,
+            src_width: u32,
+            src_height: u32,
+            dest_x: c_int,
+            dest_y: c_int,
+        ) -> c_int;
+        fn XFlush(display: *mut Display) -> c_int;
+        fn XSync(display: *mut Display, discard: c_int) -> c_int;
+        fn XStringToKeysym(name: *const c_char) -> u64;
+        fn XKeysymToKeycode(display: *mut Display, keysym: u64) -> u8;
+        fn XDisplayKeycodes(display: *mut Display, min: *mut c_int, max: *mut c_int) -> c_int;
+        fn XChangeKeyboardMapping(
+            display: *mut Display,
+            first_keycode: c_int,
+            keysyms_per_keycode: c_int,
+            keysyms: *const u64,
+            num_codes: c_int,
+        ) -> c_int;
+    }
+    #[link(name = "Xtst")]
+    extern "C" {
+        fn XTestFakeMotionEvent(
+            display: *mut Display,
+            screen: c_int,
+            x: c_int,
+            y: c_int,
+            delay: u64,
+        ) -> c_int;
+        fn XTestFakeButtonEvent(
+            display: *mut Display,
+            button: u32,
+            is_press: c_int,
+            delay: u64,
+        ) -> c_int;
+        fn XTestFakeKeyEvent(
+            display: *mut Display,
+            keycode: u32,
+            is_press: c_int,
+            delay: u64,
+        ) -> c_int;
+    }
+
+    fn open() -> Option<*mut Display> {
+        unsafe {
+            let d = XOpenDisplay(std::ptr::null());
+            (!d.is_null()).then_some(d)
+        }
+    }
+
+    fn keysym(name: &str) -> Option<u64> {
+        let c = CString::new(name).ok()?;
+        let sym = unsafe { XStringToKeysym(c.as_ptr()) };
+        (sym != 0).then_some(sym)
+    }
+
+    fn keycode(display: *mut Display, name: &str) -> Option<u8> {
+        let sym = keysym(name)?;
+        let code = unsafe { XKeysymToKeycode(display, sym) };
+        (code != 0).then_some(code)
+    }
+
+    fn tap(display: *mut Display, code: u32) {
+        unsafe {
+            XTestFakeKeyEvent(display, code, 1, 0);
+            XTestFakeKeyEvent(display, code, 0, 0);
+            XSync(display, 0);
+        }
+    }
+
+    pub(super) fn r#type(text: &str) -> String {
+        let Some(display) = open() else {
+            return "computer type failed: cannot open X display".to_string();
+        };
+        unsafe {
+            let mut min = 0;
+            let mut max = 0;
+            XDisplayKeycodes(display, &mut min, &mut max);
+            let spare = max.max(min + 1);
+            for ch in text.chars() {
+                let sym: u64 = match ch {
+                    '\n' => 0xff0d,
+                    '\t' => 0xff09,
+                    c if (c as u32) >= 0x20 && (c as u32) <= 0x7e => c as u64,
+                    c => 0x0100_0000 | (c as u64),
+                };
+                let syms = [sym];
+                XChangeKeyboardMapping(display, spare, 1, syms.as_ptr(), 1);
+                XSync(display, 0);
+                tap(display, spare as u32);
+            }
+            XCloseDisplay(display);
+        }
+        format!("Typed {} character(s).", text.chars().count())
+    }
+
+    pub(super) fn key(name: &str, mods: &[String]) -> String {
+        let Some(display) = open() else {
+            return "computer key failed: cannot open X display".to_string();
+        };
+        let Some(code) = keycode(display, name) else {
+            unsafe { XCloseDisplay(display) };
+            return format!("computer error: unknown key `{name}`");
+        };
+        let mut held = Vec::new();
+        for m in mods {
+            let sym_name = match m.trim().to_ascii_lowercase().as_str() {
+                "shift" => "Shift_L",
+                "control" | "ctrl" => "Control_L",
+                "option" | "alt" => "Alt_L",
+                "command" | "cmd" | "meta" | "super" => "Super_L",
+                _ => continue,
+            };
+            if let Some(c) = keycode(display, sym_name) {
+                unsafe { XTestFakeKeyEvent(display, c as u32, 1, 0) };
+                held.push(c);
+            }
+        }
+        tap(display, code as u32);
+        for c in held.into_iter().rev() {
+            unsafe { XTestFakeKeyEvent(display, c as u32, 0, 0) };
+        }
+        unsafe {
+            XSync(display, 0);
+            XCloseDisplay(display)
+        };
+        format!("Pressed key: {name}")
+    }
+
+    pub(super) fn click(x: f64, y: f64, op: &str) -> String {
+        let Some(display) = open() else {
+            return "computer click failed: cannot open X display".to_string();
+        };
+        unsafe {
+            XTestFakeMotionEvent(display, -1, x as c_int, y as c_int, 0);
+            let button = if op == "right_click" { 3 } else { 1 };
+            let count = if op == "double_click" { 2 } else { 1 };
+            for _ in 0..count {
+                XTestFakeButtonEvent(display, button, 1, 0);
+                XTestFakeButtonEvent(display, button, 0, 0);
+            }
+            XSync(display, 0);
+            XCloseDisplay(display);
+        }
+        format!("Clicked at ({x:.0}, {y:.0}).")
+    }
+
+    pub(super) fn r#move(x: f64, y: f64) -> String {
+        let Some(display) = open() else {
+            return "computer move failed: cannot open X display".to_string();
+        };
+        unsafe {
+            let root = XDefaultRootWindow(display);
+            XWarpPointer(display, 0, root, 0, 0, 0, 0, x as c_int, y as c_int);
+            XFlush(display);
+            XCloseDisplay(display);
+        }
+        format!("Moved pointer to ({x:.0}, {y:.0}).")
+    }
+
+    pub(super) fn scroll(dx: i64, dy: i64) -> String {
+        let Some(display) = open() else {
+            return "computer scroll failed: cannot open X display".to_string();
+        };
+        unsafe {
+            let button = if dy > 0 { 4 } else { 5 };
+            for _ in 0..dy.abs() {
+                XTestFakeButtonEvent(display, button, 1, 0);
+                XTestFakeButtonEvent(display, button, 0, 0);
+            }
+            let hbutton = if dx > 0 { 7 } else { 6 };
+            for _ in 0..dx.abs() {
+                XTestFakeButtonEvent(display, hbutton, 1, 0);
+                XTestFakeButtonEvent(display, hbutton, 0, 0);
+            }
+            XSync(display, 0);
+            XCloseDisplay(display);
+        }
+        format!("Scrolled dx={dx} dy={dy}.")
+    }
+
+    pub(super) fn paste(text: &str) -> String {
+        for clip in ["xclip", "xsel"] {
+            let mut cmd = Command::new(clip);
+            if clip == "xclip" {
+                cmd.args(["-selection", "clipboard"]);
+            } else {
+                cmd.args(["--clipboard", "--input"]);
+            }
+            if let Ok(mut child) = cmd.stdin(Stdio::piped()).spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write as _;
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().map(|s| s.success()).unwrap_or(false) {
+                    return key("v", &["control".to_string()]);
+                }
+            }
+        }
+        "computer paste failed: install xclip or xsel for clipboard access".to_string()
+    }
+
+    pub(super) fn capture_screen(path: &std::path::Path) -> Result<(), String> {
+        for (bin, args) in [
+            ("scrot", vec![path.to_string_lossy().to_string()]),
+            (
+                "import",
+                vec![
+                    "-window".to_string(),
+                    "root".to_string(),
+                    path.to_string_lossy().to_string(),
+                ],
+            ),
+        ] {
+            if let Ok(status) = Command::new(bin).args(&args).status() {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
+        Err("no X11 screenshot helper (scrot/import) available".to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn platform_type(text: &str) -> String {
+    linux::r#type(text)
+}
+#[cfg(target_os = "linux")]
+fn platform_key(key: &str, mods: &[String]) -> String {
+    linux::key(key, mods)
+}
+#[cfg(target_os = "linux")]
+fn platform_click(x: f64, y: f64, op: &str) -> String {
+    linux::click(x, y, op)
+}
+#[cfg(target_os = "linux")]
+fn platform_move(x: f64, y: f64) -> String {
+    linux::r#move(x, y)
+}
+#[cfg(target_os = "linux")]
+fn platform_scroll(dx: i64, dy: i64) -> String {
+    linux::scroll(dx, dy)
+}
+#[cfg(target_os = "linux")]
+fn platform_paste(text: &str) -> String {
+    linux::paste(text)
 }
 
 #[cfg(target_os = "macos")]
@@ -383,27 +1027,27 @@ fn platform_paste(text: &str) -> String {
     native::paste(text)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn platform_type(_text: &str) -> String {
     "computer input is not implemented on this platform in this build".to_string()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn platform_key(_key: &str, _mods: &[String]) -> String {
     "computer input is not implemented on this platform in this build".to_string()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn platform_click(_x: f64, _y: f64, _op: &str) -> String {
     "computer input is not implemented on this platform in this build".to_string()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn platform_move(_x: f64, _y: f64) -> String {
     "computer input is not implemented on this platform in this build".to_string()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn platform_scroll(_dx: i64, _dy: i64) -> String {
     "computer input is not implemented on this platform in this build".to_string()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn platform_paste(_text: &str) -> String {
     "computer input is not implemented on this platform in this build".to_string()
 }

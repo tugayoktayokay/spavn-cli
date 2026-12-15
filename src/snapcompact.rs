@@ -443,6 +443,33 @@ fn write_png_gray(path: &Path, pixels: &[u8], width: u32, height: u32) -> std::i
     file.write_all(&png)
 }
 
+pub(crate) fn write_png_rgb(
+    path: &Path,
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+) -> std::io::Result<()> {
+    let w = width as usize;
+    let mut raw = Vec::with_capacity((w * 3 + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        let start = y * w * 3;
+        raw.extend_from_slice(&rgb[start..start + w * 3]);
+    }
+    let idat = zlib_stored(&raw);
+    let mut png = Vec::new();
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &idat);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    let mut file = fs::File::create(path)?;
+    file.write_all(&png)
+}
+
 fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(tag);
