@@ -462,6 +462,7 @@ mod win {
     use std::ffi::c_void;
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct MOUSEINPUT {
         dx: i32,
         dy: i32,
@@ -471,6 +472,7 @@ mod win {
         extra_info: usize,
     }
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct KEYBDINPUT {
         vk: u16,
         scan: u16,
@@ -739,197 +741,240 @@ fn platform_paste(text: &str) -> String {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::ffi::{c_char, c_int, c_void, CString};
     use std::process::Stdio;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{self, ConnectionExt as _};
+    use x11rb::protocol::xtest::{self, ConnectionExt as _};
+    use x11rb::rust_connection::RustConnection;
 
-    type Display = c_void;
-
-    #[link(name = "X11")]
-    extern "C" {
-        fn XOpenDisplay(name: *const c_char) -> *mut Display;
-        fn XCloseDisplay(display: *mut Display) -> c_int;
-        fn XDefaultRootWindow(display: *mut Display) -> u64;
-        fn XWarpPointer(
-            display: *mut Display,
-            src_w: u64,
-            dest_w: u64,
-            src_x: c_int,
-            src_y: c_int,
-            src_width: u32,
-            src_height: u32,
-            dest_x: c_int,
-            dest_y: c_int,
-        ) -> c_int;
-        fn XFlush(display: *mut Display) -> c_int;
-        fn XSync(display: *mut Display, discard: c_int) -> c_int;
-        fn XStringToKeysym(name: *const c_char) -> u64;
-        fn XKeysymToKeycode(display: *mut Display, keysym: u64) -> u8;
-        fn XDisplayKeycodes(display: *mut Display, min: *mut c_int, max: *mut c_int) -> c_int;
-        fn XChangeKeyboardMapping(
-            display: *mut Display,
-            first_keycode: c_int,
-            keysyms_per_keycode: c_int,
-            keysyms: *const u64,
-            num_codes: c_int,
-        ) -> c_int;
-    }
-    #[link(name = "Xtst")]
-    extern "C" {
-        fn XTestFakeMotionEvent(
-            display: *mut Display,
-            screen: c_int,
-            x: c_int,
-            y: c_int,
-            delay: u64,
-        ) -> c_int;
-        fn XTestFakeButtonEvent(
-            display: *mut Display,
-            button: u32,
-            is_press: c_int,
-            delay: u64,
-        ) -> c_int;
-        fn XTestFakeKeyEvent(
-            display: *mut Display,
-            keycode: u32,
-            is_press: c_int,
-            delay: u64,
-        ) -> c_int;
-    }
-
-    fn open() -> Option<*mut Display> {
-        unsafe {
-            let d = XOpenDisplay(std::ptr::null());
-            (!d.is_null()).then_some(d)
+    fn connect() -> Result<(RustConnection, usize), String> {
+        let (conn, screen) =
+            x11rb::connect(None).map_err(|e| format!("cannot open X display: {e}"))?;
+        match conn.extension_information(xtest::X11_EXTENSION_NAME) {
+            Ok(Some(_)) => Ok((conn, screen)),
+            Ok(None) => Err("XTest extension is not available on this X server".to_string()),
+            Err(e) => Err(format!("XTest extension query failed: {e}")),
         }
     }
 
-    fn keysym(name: &str) -> Option<u64> {
-        let c = CString::new(name).ok()?;
-        let sym = unsafe { XStringToKeysym(c.as_ptr()) };
-        (sym != 0).then_some(sym)
+    fn root(conn: &RustConnection, screen: usize) -> xproto::Window {
+        conn.setup().roots[screen].root
     }
 
-    fn keycode(display: *mut Display, name: &str) -> Option<u8> {
-        let sym = keysym(name)?;
-        let code = unsafe { XKeysymToKeycode(display, sym) };
-        (code != 0).then_some(code)
+    fn fake(
+        conn: &RustConnection,
+        type_: u8,
+        detail: u8,
+        root: xproto::Window,
+        x: i16,
+        y: i16,
+    ) -> Result<(), String> {
+        conn.xtest_fake_input(type_, detail, 0, root, x, y, 0)
+            .map_err(|e| e.to_string())?;
+        conn.sync().map_err(|e| e.to_string())?;
+        Ok(())
     }
 
-    fn tap(display: *mut Display, code: u32) {
-        unsafe {
-            XTestFakeKeyEvent(display, code, 1, 0);
-            XTestFakeKeyEvent(display, code, 0, 0);
-            XSync(display, 0);
+    fn key_sym(name: &str) -> Option<u32> {
+        let lower = name.to_ascii_lowercase();
+        let sym = match lower.as_str() {
+            "return" | "enter" => 0xff0d,
+            "tab" => 0xff09,
+            "space" => 0x20,
+            "backspace" => 0xff08,
+            "delete" => 0xffff,
+            "escape" | "esc" => 0xff1b,
+            "home" => 0xff50,
+            "end" => 0xff57,
+            "pageup" => 0xff55,
+            "pagedown" => 0xff56,
+            "left" | "arrowleft" => 0xff51,
+            "up" | "arrowup" => 0xff52,
+            "right" | "arrowright" => 0xff53,
+            "down" | "arrowdown" => 0xff54,
+            "f1" => 0xffbe,
+            "f2" => 0xffbf,
+            "f3" => 0xffc0,
+            "f4" => 0xffc1,
+            "f5" => 0xffc2,
+            "f6" => 0xffc3,
+            "f7" => 0xffc4,
+            "f8" => 0xffc5,
+            "f9" => 0xffc6,
+            "f10" => 0xffc7,
+            "f11" => 0xffc8,
+            "f12" => 0xffc9,
+            _ => {
+                let mut chars = lower.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() || !ch.is_ascii_graphic() {
+                    return None;
+                }
+                ch as u32
+            }
+        };
+        Some(sym)
+    }
+
+    fn keycode(conn: &RustConnection, sym: u32) -> Option<u8> {
+        let setup = conn.setup();
+        let min = setup.min_keycode;
+        let max = setup.max_keycode;
+        let count = max.saturating_sub(min).saturating_add(1);
+        let reply = conn.get_keyboard_mapping(min, count).ok()?.reply().ok()?;
+        let per = reply.keysyms_per_keycode as usize;
+        if per == 0 {
+            return None;
         }
+        for (i, chunk) in reply.keysyms.chunks(per).enumerate() {
+            if chunk.contains(&sym) {
+                return Some(min.saturating_add(i as u8));
+            }
+        }
+        None
+    }
+
+    fn tap(conn: &RustConnection, root: xproto::Window, code: u8) -> Result<(), String> {
+        fake(conn, xproto::KEY_PRESS_EVENT, code, root, 0, 0)?;
+        fake(conn, xproto::KEY_RELEASE_EVENT, code, root, 0, 0)
     }
 
     pub(super) fn r#type(text: &str) -> String {
-        let Some(display) = open() else {
-            return "computer type failed: cannot open X display".to_string();
+        let (conn, screen) = match connect() {
+            Ok(v) => v,
+            Err(e) => return format!("computer type failed: {e}"),
         };
-        unsafe {
-            let mut min = 0;
-            let mut max = 0;
-            XDisplayKeycodes(display, &mut min, &mut max);
-            let spare = max.max(min + 1);
-            for ch in text.chars() {
-                let sym: u64 = match ch {
-                    '\n' => 0xff0d,
-                    '\t' => 0xff09,
-                    c if (c as u32) >= 0x20 && (c as u32) <= 0x7e => c as u64,
-                    c => 0x0100_0000 | (c as u64),
-                };
-                let syms = [sym];
-                XChangeKeyboardMapping(display, spare, 1, syms.as_ptr(), 1);
-                XSync(display, 0);
-                tap(display, spare as u32);
+        let root = root(&conn, screen);
+        let spare = conn.setup().max_keycode;
+        let original = conn
+            .get_keyboard_mapping(spare, 1)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.keysyms);
+        for ch in text.chars() {
+            let sym: u32 = match ch {
+                '\n' => 0xff0d,
+                '\t' => 0xff09,
+                c if (c as u32) >= 0x20 && (c as u32) <= 0x7e => c as u32,
+                c => 0x0100_0000 | (c as u32),
+            };
+            if conn.change_keyboard_mapping(1, spare, 1, &[sym]).is_err() {
+                return "computer type failed: XChangeKeyboardMapping".to_string();
             }
-            XCloseDisplay(display);
+            if let Err(e) = conn.sync() {
+                return format!("computer type failed: {e}");
+            }
+            if let Err(e) = tap(&conn, root, spare) {
+                return format!("computer type failed: {e}");
+            }
+        }
+        if let Some(orig) = original {
+            if !orig.is_empty() {
+                let per = orig.len().min(u8::MAX as usize) as u8;
+                let _ = conn.change_keyboard_mapping(1, spare, per, &orig);
+                let _ = conn.sync();
+            }
         }
         format!("Typed {} character(s).", text.chars().count())
     }
 
     pub(super) fn key(name: &str, mods: &[String]) -> String {
-        let Some(display) = open() else {
-            return "computer key failed: cannot open X display".to_string();
+        let (conn, screen) = match connect() {
+            Ok(v) => v,
+            Err(e) => return format!("computer key failed: {e}"),
         };
-        let Some(code) = keycode(display, name) else {
-            unsafe { XCloseDisplay(display) };
+        let root = root(&conn, screen);
+        let Some(sym) = key_sym(name) else {
             return format!("computer error: unknown key `{name}`");
+        };
+        let Some(code) = keycode(&conn, sym) else {
+            return format!("computer error: no keycode for `{name}`");
         };
         let mut held = Vec::new();
         for m in mods {
-            let sym_name = match m.trim().to_ascii_lowercase().as_str() {
-                "shift" => "Shift_L",
-                "control" | "ctrl" => "Control_L",
-                "option" | "alt" => "Alt_L",
-                "command" | "cmd" | "meta" | "super" => "Super_L",
+            let sym = match m.trim().to_ascii_lowercase().as_str() {
+                "shift" => 0xffe1,
+                "control" | "ctrl" => 0xffe3,
+                "option" | "alt" => 0xffe9,
+                "command" | "cmd" | "meta" | "super" => 0xffeb,
                 _ => continue,
             };
-            if let Some(c) = keycode(display, sym_name) {
-                unsafe { XTestFakeKeyEvent(display, c as u32, 1, 0) };
-                held.push(c);
+            if let Some(c) = keycode(&conn, sym) {
+                if fake(&conn, xproto::KEY_PRESS_EVENT, c, root, 0, 0).is_ok() {
+                    held.push(c);
+                }
             }
         }
-        tap(display, code as u32);
+        let result = tap(&conn, root, code);
         for c in held.into_iter().rev() {
-            unsafe { XTestFakeKeyEvent(display, c as u32, 0, 0) };
+            let _ = fake(&conn, xproto::KEY_RELEASE_EVENT, c, root, 0, 0);
         }
-        unsafe {
-            XSync(display, 0);
-            XCloseDisplay(display)
-        };
-        format!("Pressed key: {name}")
+        match result {
+            Ok(()) => format!("Pressed key: {name}"),
+            Err(e) => format!("computer key failed: {e}"),
+        }
     }
 
     pub(super) fn click(x: f64, y: f64, op: &str) -> String {
-        let Some(display) = open() else {
-            return "computer click failed: cannot open X display".to_string();
+        let (conn, screen) = match connect() {
+            Ok(v) => v,
+            Err(e) => return format!("computer click failed: {e}"),
         };
-        unsafe {
-            XTestFakeMotionEvent(display, -1, x as c_int, y as c_int, 0);
-            let button = if op == "right_click" { 3 } else { 1 };
-            let count = if op == "double_click" { 2 } else { 1 };
-            for _ in 0..count {
-                XTestFakeButtonEvent(display, button, 1, 0);
-                XTestFakeButtonEvent(display, button, 0, 0);
+        let root = root(&conn, screen);
+        if let Err(e) = fake(
+            &conn,
+            xproto::MOTION_NOTIFY_EVENT,
+            0,
+            root,
+            x as i16,
+            y as i16,
+        ) {
+            return format!("computer click failed: {e}");
+        }
+        let button = if op == "right_click" { 3 } else { 1 };
+        let count = if op == "double_click" { 2 } else { 1 };
+        for _ in 0..count {
+            if let Err(e) = fake(&conn, xproto::BUTTON_PRESS_EVENT, button, root, 0, 0) {
+                return format!("computer click failed: {e}");
             }
-            XSync(display, 0);
-            XCloseDisplay(display);
+            if let Err(e) = fake(&conn, xproto::BUTTON_RELEASE_EVENT, button, root, 0, 0) {
+                return format!("computer click failed: {e}");
+            }
         }
         format!("Clicked at ({x:.0}, {y:.0}).")
     }
 
     pub(super) fn r#move(x: f64, y: f64) -> String {
-        let Some(display) = open() else {
-            return "computer move failed: cannot open X display".to_string();
+        let (conn, screen) = match connect() {
+            Ok(v) => v,
+            Err(e) => return format!("computer move failed: {e}"),
         };
-        unsafe {
-            let root = XDefaultRootWindow(display);
-            XWarpPointer(display, 0, root, 0, 0, 0, 0, x as c_int, y as c_int);
-            XFlush(display);
-            XCloseDisplay(display);
+        let root = root(&conn, screen);
+        match conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x as i16, y as i16) {
+            Ok(cookie) => {
+                let _ = cookie;
+                let _ = conn.sync();
+                format!("Moved pointer to ({x:.0}, {y:.0}).")
+            }
+            Err(e) => format!("computer move failed: {e}"),
         }
-        format!("Moved pointer to ({x:.0}, {y:.0}).")
     }
 
     pub(super) fn scroll(dx: i64, dy: i64) -> String {
-        let Some(display) = open() else {
-            return "computer scroll failed: cannot open X display".to_string();
+        let (conn, screen) = match connect() {
+            Ok(v) => v,
+            Err(e) => return format!("computer scroll failed: {e}"),
         };
-        unsafe {
-            let button = if dy > 0 { 4 } else { 5 };
-            for _ in 0..dy.abs() {
-                XTestFakeButtonEvent(display, button, 1, 0);
-                XTestFakeButtonEvent(display, button, 0, 0);
-            }
-            let hbutton = if dx > 0 { 7 } else { 6 };
-            for _ in 0..dx.abs() {
-                XTestFakeButtonEvent(display, hbutton, 1, 0);
-                XTestFakeButtonEvent(display, hbutton, 0, 0);
-            }
-            XSync(display, 0);
-            XCloseDisplay(display);
+        let root = root(&conn, screen);
+        let button = if dy > 0 { 4 } else { 5 };
+        for _ in 0..dy.abs() {
+            let _ = fake(&conn, xproto::BUTTON_PRESS_EVENT, button, root, 0, 0);
+            let _ = fake(&conn, xproto::BUTTON_RELEASE_EVENT, button, root, 0, 0);
+        }
+        let hbutton = if dx > 0 { 7 } else { 6 };
+        for _ in 0..dx.abs() {
+            let _ = fake(&conn, xproto::BUTTON_PRESS_EVENT, hbutton, root, 0, 0);
+            let _ = fake(&conn, xproto::BUTTON_RELEASE_EVENT, hbutton, root, 0, 0);
         }
         format!("Scrolled dx={dx} dy={dy}.")
     }
