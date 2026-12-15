@@ -742,7 +742,7 @@ fn platform_paste(text: &str) -> String {
 mod linux {
     use super::*;
     use std::process::Stdio;
-    use x11rb::connection::Connection;
+    use x11rb::connection::{Connection, RequestConnection};
     use x11rb::protocol::xproto::{self, ConnectionExt as _};
     use x11rb::protocol::xtest::{self, ConnectionExt as _};
     use x11rb::rust_connection::RustConnection;
