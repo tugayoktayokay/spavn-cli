@@ -15,10 +15,74 @@ use std::path::{Path, PathBuf};
 
 const FRAME_WIDTH: usize = 640;
 const CELL_W: usize = 6;
-const CELL_H: usize = 10;
+const CELL_H: usize = 12;
 const MARGIN: usize = 8;
 const MAX_ROWS_PER_FRAME: usize = 58;
 const DEFAULT_MAX_FRAMES: usize = 4;
+const SYSTEM_FONT_PX: f32 = 11.0;
+
+fn system_font() -> Option<&'static fontdue::Font> {
+    static FONT: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        let candidates = [
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+        ];
+        for path in candidates {
+            if let Ok(bytes) = fs::read(path) {
+                if let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+                {
+                    return Some(font);
+                }
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
+fn draw_system_text(
+    font: &fontdue::Font,
+    canvas: &mut [u8],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    text: &str,
+) {
+    let mut pen_x = x as i32;
+    let baseline = y as i32 + (SYSTEM_FONT_PX as i32) + 1;
+    for ch in text.chars() {
+        let (metrics, bitmap) = font.rasterize(ch, SYSTEM_FONT_PX);
+        let gx = pen_x + metrics.xmin;
+        let gy = baseline - metrics.ymin - metrics.height as i32;
+        for row in 0..metrics.height {
+            let py = gy + row as i32;
+            if py < 0 || py >= height as i32 {
+                continue;
+            }
+            for col in 0..metrics.width {
+                let px = gx + col as i32;
+                if px < 0 || px >= width as i32 {
+                    continue;
+                }
+                let alpha = bitmap[row * metrics.width + col];
+                if alpha == 0 {
+                    continue;
+                }
+                let idx = py as usize * width + px as usize;
+                let bg = canvas[idx] as u16;
+                let fg = 0u16;
+                canvas[idx] = ((bg * (255 - alpha as u16) + fg * alpha as u16) / 255) as u8;
+            }
+        }
+        pen_x += metrics.advance_width.round() as i32;
+    }
+}
 
 /// Renders the transcript (skipping the system message) into deterministic PNG
 /// frames under `~/.spavn/compaction-frames/<timestamp>-<pid>/`.
@@ -60,15 +124,14 @@ pub fn render_compaction_frames(messages: &[ChatMessage], max_frames: usize) -> 
     for (idx, chunk) in rows.chunks(MAX_ROWS_PER_FRAME).take(max_frames).enumerate() {
         let height = (MARGIN * 2 + chunk.len() * CELL_H).max(32);
         let mut canvas = vec![255u8; FRAME_WIDTH * height];
+        let font = system_font();
         for (row_idx, row) in chunk.iter().enumerate() {
-            draw_text(
-                &mut canvas,
-                FRAME_WIDTH,
-                height,
-                MARGIN,
-                MARGIN + row_idx * CELL_H,
-                row,
-            );
+            let y = MARGIN + row_idx * CELL_H;
+            if let Some(font) = font {
+                draw_system_text(font, &mut canvas, FRAME_WIDTH, height, MARGIN, y, row);
+            } else {
+                draw_text(&mut canvas, FRAME_WIDTH, height, MARGIN, y, row);
+            }
         }
         let path = dir.join(format!("frame-{:04}.png", idx + 1));
         if write_png_gray(&path, &canvas, FRAME_WIDTH as u32, height as u32).is_ok() {

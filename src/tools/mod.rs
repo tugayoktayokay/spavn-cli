@@ -1,12 +1,15 @@
 pub mod archive;
 pub mod browser;
+pub mod checkpoint;
 pub mod dap;
+pub mod desktop;
 pub mod digest;
 pub mod edit;
 pub mod eval;
 pub mod find;
 pub mod lsp;
 pub mod mcp_subagent;
+pub mod media;
 pub mod read;
 pub mod registry;
 pub mod schema;
@@ -21,7 +24,9 @@ pub mod web_search;
 
 pub(crate) use archive::*;
 pub(crate) use browser::*;
+pub(crate) use checkpoint::*;
 pub(crate) use dap::*;
+pub(crate) use desktop::*;
 pub(crate) use digest::*;
 pub(crate) use edit::*;
 pub use edit::{
@@ -32,6 +37,7 @@ pub use edit::{
 pub(crate) use eval::*;
 pub(crate) use find::*;
 pub(crate) use mcp_subagent::*;
+pub(crate) use media::*;
 pub(crate) use read::*;
 pub use schema::{
     tool_definitions, tool_definitions_for_phase, tool_definitions_for_turn,
@@ -979,6 +985,11 @@ pub(crate) fn execute_tool_pipeline(
         "debug" | "dap" => exec_dap(ctx, &args),
         "eval" | "repl" | "python" | "notebook" => exec_eval(ctx, &args),
         "browser" | "browse" | "screenshot" => exec_browser(ctx, &args),
+        "computer" | "desktop" => exec_computer(ctx, &args),
+        "checkpoint" => exec_checkpoint(ctx, &args),
+        "rewind" => exec_rewind(ctx, &args),
+        "tts" | "speak" => exec_tts(ctx, &args),
+        "generate_image" | "image_gen" | "image" => exec_generate_image(ctx, &args),
         "archive" | "history" | "session_history" => exec_archive(&args),
         "todo" | "todos" | "todowrite" => exec_todo(ctx, &args),
         "find" | "find_code" | "locate" => exec_find(ctx, &args),
@@ -1344,6 +1355,15 @@ pub fn phase_locked_tool(name: &str) -> bool {
             | "repl"
             | "python"
             | "notebook"
+            | "computer"
+            | "desktop"
+            | "checkpoint"
+            | "rewind"
+            | "tts"
+            | "speak"
+            | "generate_image"
+            | "image_gen"
+            | "image"
     )
 }
 

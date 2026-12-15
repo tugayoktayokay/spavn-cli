@@ -416,6 +416,90 @@ pub fn tool_definitions() -> Value {
         arr.push(json!({
             "type": "function",
             "function": {
+                "name": "computer",
+                "description": "Desktop automation (macOS): screenshot, type text, send keys, click/move/scroll, paste. Uses screencapture, osascript and cliclick when available.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["screenshot", "type", "key", "click", "double_click", "right_click", "move", "scroll", "paste"] },
+                        "text": { "type": "string", "description": "Text for type/paste" },
+                        "key": { "type": "string", "description": "Key name or numeric key code" },
+                        "modifiers": { "type": "array", "items": { "type": "string" }, "description": "Modifiers for key: command, shift, option, control" },
+                        "x": { "type": "integer", "description": "Screen x coordinate" },
+                        "y": { "type": "integer", "description": "Screen y coordinate" },
+                        "dx": { "type": "integer", "description": "Horizontal scroll amount" },
+                        "dy": { "type": "integer", "description": "Vertical scroll amount" },
+                        "path": { "type": "string", "description": "Screenshot output path (default ~/.spavn/shots/computer-*.png)" }
+                    },
+                    "required": ["op"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "tts",
+                "description": "Text-to-speech (macOS `say`). Optionally writes audio to `path` (AIFF) instead of speaking aloud.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "Text to speak" },
+                        "voice": { "type": "string", "description": "Voice name (e.g. Samantha)" },
+                        "rate": { "type": "integer", "description": "Words per minute" },
+                        "path": { "type": "string", "description": "Optional output file path" }
+                    },
+                    "required": ["text"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "generate_image",
+                "description": "Generate image(s) via an OpenAI-compatible /images/generations endpoint. Requires SPAVN_IMAGE_API_KEY or OPENAI_API_KEY; base URL from SPAVN_IMAGE_API_URL / OPENAI_BASE_URL / OPENAI_API_BASE (default https://api.openai.com/v1).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string", "description": "Image prompt" },
+                        "model": { "type": "string", "description": "Image model (default dall-e-3)" },
+                        "size": { "type": "string", "description": "Image size (default 1024x1024)" },
+                        "n": { "type": "integer", "description": "Number of images (default 1)" },
+                        "path": { "type": "string", "description": "Output path for single image (png)" }
+                    },
+                    "required": ["prompt"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "checkpoint",
+                "description": "Save/list/delete a workspace snapshot under ~/.spavn/checkpoints/<project>/ (tar.gz; excludes .git, .spavn, target, node_modules).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["create", "list", "delete"], "description": "Operation (default create)" },
+                        "id": { "type": "string", "description": "Checkpoint id/name" }
+                    }
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "rewind",
+                "description": "Restore the workspace to a saved checkpoint (latest when id is omitted). Saves a pre-rewind safety checkpoint first; preserves .git, .spavn, target, node_modules.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Checkpoint id or substring (default latest)" }
+                    }
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
                 "name": "todo",
                 "description": "Track a structured task list shown in the HUD and compaction handoffs. Ops: view, init (replace with `tasks`), append, start, done, pending, rm, clear. Tasks may be strings or `{content, status}` objects (`pending|in_progress|completed`).",
                 "parameters": {

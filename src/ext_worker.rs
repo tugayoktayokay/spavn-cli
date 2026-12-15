@@ -110,6 +110,9 @@ function textResult(res) {
 const handlers = [];
 const tools = [];
 const commands = [];
+const sentMessages = [];
+const appendedEntries = [];
+let activeTools = null;
 function extLog(level, args) {
   try {
     realErr.write(`[extension ${level}] ${args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")}\n`);
@@ -145,16 +148,21 @@ const pi = {
     error(...args) { extLog("error", args); },
     debug(...args) { extLog("debug", args); },
   },
-  getActiveTools() { return tools.map((t) => t.name); },
+  getActiveTools() { return tools.filter((t) => !activeTools || activeTools.has(t.name)).map((t) => t.name); },
   getAllTools() { return tools; },
-  setActiveTools() {},
+  setActiveTools(names) { activeTools = Array.isArray(names) ? new Set(names.map(String)) : null; },
   registerTool(def) {
     if (def && typeof def.name === "string" && typeof def.execute === "function") {
       tools.push({ name: def.name, description: def.description || "", parameters: toJsonSchema(def.parameters), execute: def.execute });
     }
   },
   registerCommand(name, def) { commands.push({ name, description: (def && def.description) || "", handler: def && def.handler }); },
-  sendMessage() {}, appendEntry() {},
+  sendMessage(message) {
+    const text = textResult(message);
+    if (text && text.trim()) sentMessages.push(text);
+    return true;
+  },
+  appendEntry(entry) { appendedEntries.push(entry); return true; },
   exec: async (cmd, args = [], opts = {}) => {
     const { execFile } = await import("node:child_process");
     return await new Promise((resolve) => {
@@ -193,7 +201,7 @@ async function handle(payload) {
   }
   if (payload.event === "tool_execute") {
     const tool = tools.find((t) => t.name === payload.tool);
-    if (!tool) return { unknown_tool: true };
+    if (!tool || (activeTools && !activeTools.has(tool.name))) return { unknown_tool: true };
     const res = await tool.execute(String(payload.tool_call_id || "ext-call"), payload.args && typeof payload.args === "object" ? payload.args : {}, new AbortController().signal, () => {}, { cwd: payload.cwd, hasUI: false, ui });
     return { output: textResult(res) };
   }
@@ -215,6 +223,9 @@ async function handle(payload) {
     for (const k of ["additionalContext", "additional_context"]) if (typeof res[k] === "string" && res[k].trim()) contexts.push(res[k]);
     if (typeof res.content === "string") content = res.content;
     if (res.context !== undefined) context = Array.isArray(res.context) ? res.context.join("\n\n") : String(res.context);
+  }
+  if (sentMessages.length) {
+    contexts.push(sentMessages.splice(0).join("\n\n"));
   }
   const out = {};
   if (block) { out.block = true; out.reason = reason || "blocked by extension"; }

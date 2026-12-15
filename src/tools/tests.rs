@@ -1176,19 +1176,29 @@ mod mcp_computer_tests {
         )
     }
 
-    /// `computer` used to be a builtin that shelled out to a hardcoded `~/bin/sov` path. Desktop
-    /// control is now just an MCP server the user configures, so the builtin must stay gone while
-    /// the `lsp` tool keeps carrying the MCP client.
     #[test]
-    fn computer_is_no_longer_a_builtin_tool() {
+    fn builtin_computer_and_parity_tools_are_present() {
         let names: Vec<String> = tool_definitions()
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
             .collect();
-        assert!(!names.iter().any(|n| n == "computer"), "{:?}", names);
-        assert!(names.iter().any(|n| n == "lsp"));
+        for expected in [
+            "computer",
+            "tts",
+            "generate_image",
+            "checkpoint",
+            "rewind",
+            "todo",
+            "lsp",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing {expected}: {:?}",
+                names
+            );
+        }
 
         // The model has to be able to find a server's tools without a second prompt, so the
         // description must carry the configured server names.
@@ -1213,11 +1223,10 @@ mod mcp_computer_tests {
     }
 
     #[test]
-    fn a_removed_builtin_reports_unknown() {
+    fn an_unknown_tool_reports_unknown() {
         let mut c = ctx();
-        let out = execute_tool(&mut c, "computer", "{}");
+        let out = execute_tool(&mut c, "totally_unknown_tool", "{}");
         assert!(out.contains("Unknown tool"), "{}", out);
-        assert!(!out.contains("computer,"), "stale hint: {}", out);
     }
 
     /// Exercises the real stdio transport against a throwaway server. Takes the config by value so
@@ -1472,7 +1481,21 @@ mod harness_intelligence_tests {
         assert_eq!(
             names,
             vec![
-                "read", "edit", "write", "bash", "search", "glob", "memory", "web", "lsp", "find",
+                "read",
+                "edit",
+                "write",
+                "bash",
+                "search",
+                "glob",
+                "memory",
+                "web",
+                "lsp",
+                "find",
+                "computer",
+                "tts",
+                "generate_image",
+                "checkpoint",
+                "rewind",
                 "todo"
             ]
         );
