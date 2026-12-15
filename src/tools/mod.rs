@@ -15,6 +15,7 @@ pub mod shell;
 pub mod subagent;
 #[cfg(test)]
 mod tests;
+pub mod todo;
 pub mod web;
 pub mod web_search;
 
@@ -43,6 +44,7 @@ pub use shell::{
     BgJobEntry,
 };
 pub(crate) use subagent::*;
+pub(crate) use todo::*;
 pub(crate) use web::*;
 
 use crate::approval::ApprovalAnswer;
@@ -978,6 +980,7 @@ pub(crate) fn execute_tool_pipeline(
         "eval" | "repl" | "python" | "notebook" => exec_eval(ctx, &args),
         "browser" | "browse" | "screenshot" => exec_browser(ctx, &args),
         "archive" | "history" | "session_history" => exec_archive(&args),
+        "todo" | "todos" | "todowrite" => exec_todo(ctx, &args),
         "find" | "find_code" | "locate" => exec_find(ctx, &args),
         other if other.starts_with("mcp__") => exec_mcp_direct(ctx, other, &args),
         "ask" | "ask_user" | "clarify" => exec_ask(ctx, &args),

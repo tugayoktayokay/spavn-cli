@@ -254,6 +254,12 @@ pub fn clear_live_tasks() {
     }
 }
 
+pub fn set_live_tasks(items: Vec<LiveTaskItem>) {
+    if let Ok(mut t) = LIVE_TASKS.lock() {
+        *t = items;
+    }
+}
+
 /// Serialises tests that touch the process-wide task list.
 #[cfg(test)]
 pub fn live_task_test_lock() -> std::sync::MutexGuard<'static, ()> {

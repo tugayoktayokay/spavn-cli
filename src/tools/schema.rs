@@ -416,6 +416,23 @@ pub fn tool_definitions() -> Value {
         arr.push(json!({
             "type": "function",
             "function": {
+                "name": "todo",
+                "description": "Track a structured task list shown in the HUD and compaction handoffs. Ops: view, init (replace with `tasks`), append, start, done, pending, rm, clear. Tasks may be strings or `{content, status}` objects (`pending|in_progress|completed`).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["view", "init", "append", "start", "done", "pending", "rm", "clear"], "description": "Todo operation (default: view, or init when tasks are supplied)" },
+                        "tasks": { "type": "array", "items": { "type": "string" }, "description": "Task list for op='init' or op='append'" },
+                        "items": { "type": "array", "items": { "type": "string" }, "description": "Alias for `tasks`" },
+                        "task": { "type": "string", "description": "Single task title for op='append' or text to match for start/done/rm" },
+                        "index": { "type": "integer", "description": "1-based task index for start/done/pending/rm" }
+                    }
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
                 "name": "archive",
                 "description": "Read-only access to SPAVN's past session history (`~/.spavn/sessions/`). Use `op='sessions'` to list recent sessions, `op='search'` to search past turns, `op='transcript'` to read a compact turn-by-turn transcript of one session within a char budget, or `op='stats'` to inspect tool call and error rates across recent sessions.",
                 "parameters": {

@@ -1471,7 +1471,10 @@ mod harness_intelligence_tests {
             .collect();
         assert_eq!(
             names,
-            vec!["read", "edit", "write", "bash", "search", "glob", "memory", "web", "lsp", "find"]
+            vec![
+                "read", "edit", "write", "bash", "search", "glob", "memory", "web", "lsp", "find",
+                "todo"
+            ]
         );
 
         let with_mem_and_web = tool_definitions_for_turn(
