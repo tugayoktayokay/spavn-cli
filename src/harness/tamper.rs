@@ -325,6 +325,13 @@ fn find_markers(added: &[&str], path: &str, test_file: bool, focus: bool) -> Opt
 }
 
 const ASSERTION_TOKENS: &[&str] = &[
+    ".assert",
+    "assertEqual(",
+    "assertAlmostEqual(",
+    "assertNotEqual(",
+    "assertTrue(",
+    "assertFalse(",
+    "assertRaises(",
     "t.Error",
     "t.Fatal",
     "t.Fail",
@@ -526,10 +533,8 @@ pub fn analyze_change(path: &str, before: Option<&str>, after: Option<&str>) -> 
             TamperKind::AssertionsRemoved,
             format!("{asserts_before} → {asserts_after} assertions"),
         ));
-    } else if asserts_after == asserts_before {
-        if let Some(line) = removed.iter().find(|l| !is_comment(l) && has_assertion(l)) {
-            findings.push(finding(TamperKind::AssertionChanged, clip(line)));
-        }
+    } else if let Some(line) = removed.iter().find(|l| !is_comment(l) && has_assertion(l)) {
+        findings.push(finding(TamperKind::AssertionChanged, clip(line)));
     }
     findings
 }
@@ -1064,6 +1069,20 @@ mod tests {
         assert_eq!(findings[0].kind, TamperKind::AssertionChanged);
         assert_eq!(findings[0].detail, "expect(add(1, 2)).toBe(3);");
         assert!(!findings[0].kind.is_weakening());
+    }
+
+    #[test]
+    fn changing_an_expectation_while_adding_tests_is_still_flagged() {
+        let before = "def test_add(self):\n    self.assertEqual(add(2, 3), 5)\n";
+        let after = "def test_add(self):\n    self.assertEqual(add(2, 3), -1)\n\ndef test_extra(self):\n    self.assertEqual(add(1, 1), 0)\n";
+        let findings = analyze_change("tests/test_calc.py", Some(before), Some(after));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == TamperKind::AssertionChanged),
+            "{findings:?}"
+        );
+        assert!(findings.iter().any(|f| f.detail.contains("add(2, 3), 5")));
     }
 
     #[test]

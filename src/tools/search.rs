@@ -1311,6 +1311,36 @@ pub(crate) fn exec_memory(ctx: &mut ToolContext, args: &Value) -> String {
         } else {
             "not"
         };
+        // Sharpshooter-style project decision bank: explicit category writes
+        // architecture.md / product.md / style.md and is injected into future sessions.
+        if let Some(category) = args
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return match crate::memory::record_project_decision(&cwd, category, query) {
+                Ok(path) => format!(
+                    "{}🧠 Project decision saved ({}, {}): {}{}",
+                    CYAN,
+                    category,
+                    kind,
+                    path.display(),
+                    RESET
+                ),
+                Err(e) => format!("memory error: {}", e),
+            };
+        }
+        // `karar` / `tercih` with no category still feed the project decision bank
+        // (architecture / style respectively) in addition to the existing sink.
+        let implicit_category = match kind {
+            "karar" => Some("architecture"),
+            "tercih" => Some("style"),
+            _ => None,
+        };
+        if let Some(category) = implicit_category {
+            let _ = crate::memory::record_project_decision(&cwd, category, query);
+        }
         if let Some(ref remember_bin) = cfg.memory_remember_bin {
             let script_path = expand_tilde(remember_bin);
             if script_path.exists() {

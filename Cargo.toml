@@ -1,6 +1,6 @@
 [package]
 name = "spavn"
-version = "0.2.50"
+version = "0.3.0"
 edition = "2021"
 description = "Terminal-native coding agent that ships as one Rust binary: no async runtime, three direct dependencies"
 license = "MIT"
@@ -30,6 +30,7 @@ path = "src/bin/spavn_eval.rs"
 required-features = ["eval"]
 
 [dependencies]
+regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ureq = { version = "3", default-features = false, features = ["rustls"] }

@@ -226,6 +226,28 @@ fn non_slash_input_returns_not_slash() {
 }
 
 #[test]
+fn project_profile_and_registry_commands_dispatch() {
+    let mut ctx = ToolContext::new(
+        AccessMode::Safe,
+        "local".to_string(),
+        PathBuf::from("/tmp"),
+        AgentPhase::Code,
+    );
+    let mut phase = AgentPhase::Code;
+    let mut role = AgentRoleKey::Auto;
+    let mut thinking = true;
+    for cmd in ["/profile", "/tools", "/rules", "/checks", "/extensions"] {
+        assert!(
+            matches!(
+                run_cmd(cmd, &mut ctx, &mut phase, &mut role, &mut thinking),
+                SlashOutcome::Handled
+            ),
+            "{cmd} must be handled"
+        );
+    }
+}
+
+#[test]
 fn plan_and_code_commands_toggle_phase_and_sync_ctx() {
     let mut ctx = ToolContext::new(
         AccessMode::Safe,

@@ -52,6 +52,21 @@ pub(crate) const AT_SKILL_RESULT_LIMIT: usize = 15;
 /// Fixed row count of the `@`/`/` completion popup, so the dock height never oscillates.
 pub(crate) const SUGGESTION_ROWS: usize = 3;
 pub(crate) static PREV_DOCK_BOTTOM_COUNT: AtomicUsize = AtomicUsize::new(1);
+static PROJECT_STATUS_BADGE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Short project status shown in the dock footer: trust, rule/check/extension counts.
+pub fn set_project_status_badge(badge: impl Into<String>) {
+    if let Ok(mut guard) = PROJECT_STATUS_BADGE.lock() {
+        *guard = badge.into();
+    }
+}
+
+pub fn project_status_badge() -> String {
+    PROJECT_STATUS_BADGE
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 
 pub fn set_context_window_usage(used_tokens: usize, max_tokens: usize) {
     USED_CONTEXT_TOKENS.store(used_tokens, Ordering::Relaxed);
@@ -555,14 +570,20 @@ pub(crate) fn rebuild_spinner_dock_lines(
         )
         .to_string()
     };
+    let status_badge = project_status_badge();
+    let status_part = if status_badge.is_empty() {
+        String::new()
+    } else {
+        format!("{} · ", status_badge)
+    };
     let bot_raw = format!(
-        "{}╰─{} {} {}·{} {}{} ({}) · {}{}",
+        "{}╰─{} {} {}· {}{}{} ({}) · {}{}",
         CYAN,
         RESET,
         format_context_usage_badge(),
         DIM,
         RESET,
-        DIM,
+        status_part,
         tr_en("Enter: Gönder", "Enter: Send"),
         mode_tag,
         esc_hint,

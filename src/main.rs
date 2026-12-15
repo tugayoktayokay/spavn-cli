@@ -613,6 +613,35 @@ fn main() {
             show_thinking = false;
         }
         let raw_text = prompt_parts.join(" ");
+        if raw_text.trim() == "/compact" || raw_text.trim().starts_with("/compact ") {
+            let focus = raw_text
+                .trim()
+                .strip_prefix("/compact")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let _ = spavn::session::archive_session_before_compact(&session_file);
+            spavn::session::perform_manual_compact(&endpoint, &mut messages, focus);
+            spavn::session::rewrite_session(&session_file, &messages);
+            spavn::memory::invalidate_system_prompt_cache();
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "ok",
+                        "command": "/compact",
+                        "session": session_file.to_string_lossy(),
+                        "messages_count": messages.len(),
+                    })
+                );
+            } else if !quiet {
+                println!(
+                    "Compacted {} messages into {}",
+                    messages.len(),
+                    session_file.display()
+                );
+            }
+            return;
+        }
         hud::set_window_topic(&raw_text);
         let (mut expanded_text, activated_skills) = expand_inline_skills(&raw_text);
         let optional_role = dispatch_optional_role_from_prompt(&raw_text);
@@ -723,6 +752,7 @@ fn main() {
         }
         files_changed.sort();
         files_changed.dedup();
+        let _ = spavn::memory::capture_decisions_from_messages(&cwd, &messages);
         let mut wt_report = serde_json::Value::Null;
         if let Some(g) = wt_guard.as_mut() {
             wt_report = spavn::tools::subagent::finish_cli_worktree(g, apply_patch);

@@ -518,6 +518,32 @@ pub fn compute_input_suggestions(input_buf: &str) -> Vec<(String, String)> {
                 ),
             ),
             (
+                "/profile",
+                tr_en(
+                    "/profile (Proje Profili: Trust, Kurallar, Kontroller)",
+                    "/profile (Project Profile: Trust, Rules, Checks)",
+                ),
+            ),
+            (
+                "/rules",
+                tr_en("/rules (Keşfedilen Kurallar)", "/rules (Discovered Rules)"),
+            ),
+            (
+                "/checks",
+                tr_en("/checks (Proje Kontrolleri)", "/checks (Project Checks)"),
+            ),
+            (
+                "/extensions",
+                tr_en(
+                    "/extensions (Eklentiler & Hook'lar)",
+                    "/extensions (Extensions & Hooks)",
+                ),
+            ),
+            (
+                "/tools",
+                tr_en("/tools (Araç Kayıt Defteri)", "/tools (Tool Registry)"),
+            ),
+            (
                 "/update",
                 tr_en("/update (Sürüm Denetimi)", "/update (Check for Updates)"),
             ),

@@ -12,6 +12,7 @@
 
 use crate::spavn_engine::AgentPhase;
 pub mod tamper;
+pub mod version_guard;
 pub mod worktree;
 
 /// Local-model context guard: max read-only file reads executed per agent turn. Beyond this

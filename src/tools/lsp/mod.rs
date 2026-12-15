@@ -613,6 +613,279 @@ fn exec_lsp_heuristic_fallback(
     format!("{}{}", label, search_res)
 }
 
+fn lsp_byte_offset(content: &str, line: usize, character_utf16: usize) -> usize {
+    let mut offset = 0usize;
+    for (idx, line_text) in content.split_inclusive('\n').enumerate() {
+        if idx == line {
+            let mut units = 0usize;
+            for ch in line_text.chars() {
+                if units >= character_utf16 {
+                    return offset;
+                }
+                units += ch.len_utf16();
+                offset += ch.len_utf8();
+            }
+            return offset;
+        }
+        offset += line_text.len();
+    }
+    content.len()
+}
+
+fn apply_text_edits_to_path(path: &Path, edits: &[Value]) -> Result<usize, String> {
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    for edit in edits {
+        let range = edit.get("range").ok_or("text edit missing range")?;
+        let start_line = range
+            .pointer("/start/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let start_char = range
+            .pointer("/start/character")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let end_line = range
+            .pointer("/end/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let end_char = range
+            .pointer("/end/character")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let new_text = edit.get("newText").and_then(Value::as_str).unwrap_or("");
+        let start = lsp_byte_offset(&content, start_line, start_char);
+        let end = lsp_byte_offset(&content, end_line, end_char).max(start);
+        replacements.push((start, end, new_text.to_string()));
+    }
+    if replacements.is_empty() {
+        return Ok(0);
+    }
+    // Apply from the end so earlier offsets stay valid.
+    replacements.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut updated = content;
+    for (start, end, text) in &replacements {
+        if *start <= updated.len() && *end <= updated.len() && *start <= *end {
+            updated.replace_range(*start..*end, text);
+        }
+    }
+    fs::write(path, updated).map_err(|e| format!("write {}: {}", path.display(), e))?;
+    Ok(replacements.len())
+}
+
+fn path_within_root(path: &Path, root: &Path) -> bool {
+    let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let candidate = if path.exists() {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        let parent = path.parent().unwrap_or(path);
+        let parent_abs = parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf());
+        match path.file_name() {
+            Some(name) => parent_abs.join(name),
+            None => parent_abs,
+        }
+    };
+    candidate.starts_with(&root_abs)
+}
+
+fn apply_workspace_edit(edit: &Value, root: &Path) -> Result<String, String> {
+    let mut by_path: HashMap<PathBuf, Vec<Value>> = HashMap::new();
+    if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
+        for (uri, edits) in changes {
+            let Some(path) = uri_to_path(uri) else {
+                continue;
+            };
+            if !path_within_root(&path, root) {
+                return Err(format!(
+                    "workspace edit path is outside project root: {}",
+                    path.display()
+                ));
+            }
+            if let Some(arr) = edits.as_array() {
+                by_path.entry(path).or_default().extend(arr.iter().cloned());
+            }
+        }
+    }
+    let mut resource_lines = Vec::new();
+    if let Some(doc_changes) = edit.get("documentChanges").and_then(Value::as_array) {
+        for change in doc_changes {
+            let kind = change.get("kind").and_then(Value::as_str).unwrap_or("edit");
+            if kind == "create" || kind == "delete" || kind == "rename" {
+                let old_uri = change
+                    .get("oldUri")
+                    .or_else(|| change.get("uri"))
+                    .and_then(Value::as_str);
+                let new_uri = change
+                    .get("newUri")
+                    .or_else(|| change.get("uri"))
+                    .and_then(Value::as_str);
+                for (label, uri) in [("old", old_uri), ("new", new_uri)] {
+                    if let Some(uri) = uri {
+                        let Some(path) = uri_to_path(uri) else {
+                            continue;
+                        };
+                        if !path_within_root(&path, root) {
+                            return Err(format!(
+                                "workspace edit {label} path is outside project root: {}",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+                match kind {
+                    "create" => {
+                        if let Some(path) = old_uri.and_then(uri_to_path) {
+                            if let Some(parent) = path.parent() {
+                                fs::create_dir_all(parent).map_err(|e| {
+                                    format!("create dir {}: {}", parent.display(), e)
+                                })?;
+                            }
+                            fs::write(&path, "")
+                                .map_err(|e| format!("create {}: {}", path.display(), e))?;
+                            resource_lines.push(format!("- {} (created)", path.display()));
+                        }
+                    }
+                    "delete" => {
+                        if let Some(path) = old_uri.and_then(uri_to_path) {
+                            if path.exists() {
+                                fs::remove_file(&path)
+                                    .map_err(|e| format!("delete {}: {}", path.display(), e))?;
+                                resource_lines.push(format!("- {} (deleted)", path.display()));
+                            }
+                        }
+                    }
+                    "rename" => {
+                        if let (Some(from), Some(to)) =
+                            (old_uri.and_then(uri_to_path), new_uri.and_then(uri_to_path))
+                        {
+                            if let Some(parent) = to.parent() {
+                                fs::create_dir_all(parent).map_err(|e| {
+                                    format!("create dir {}: {}", parent.display(), e)
+                                })?;
+                            }
+                            fs::rename(&from, &to).map_err(|e| {
+                                format!("rename {} -> {}: {}", from.display(), to.display(), e)
+                            })?;
+                            resource_lines.push(format!(
+                                "- {} -> {} (renamed)",
+                                from.display(),
+                                to.display()
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let Some(uri) = change.pointer("/textDocument/uri").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(path) = uri_to_path(uri) else {
+                continue;
+            };
+            if !path_within_root(&path, root) {
+                return Err(format!(
+                    "workspace edit path is outside project root: {}",
+                    path.display()
+                ));
+            }
+            if let Some(arr) = change.get("edits").and_then(Value::as_array) {
+                by_path.entry(path).or_default().extend(arr.iter().cloned());
+            }
+        }
+    }
+    if by_path.is_empty() && resource_lines.is_empty() {
+        return Ok("(no text edits returned)".to_string());
+    }
+    let mut lines = resource_lines;
+    let mut total = 0usize;
+    for (path, edits) in by_path {
+        let count = apply_text_edits_to_path(&path, &edits)?;
+        total += count;
+        lines.push(format!("- {} ({} edit(s))", path.display(), count));
+    }
+    if total == 0 && !lines.is_empty() {
+        return Ok(format!("Applied workspace changes:\n{}", lines.join("\n")));
+    }
+    Ok(format!("Applied {} edit(s):\n{}", total, lines.join("\n")))
+}
+
+fn describe_workspace_edit(edit: &Value) -> String {
+    let mut files: Vec<(String, usize)> = Vec::new();
+    if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
+        for (uri, edits) in changes {
+            let n = edits.as_array().map(|a| a.len()).unwrap_or(0);
+            files.push((uri.clone(), n));
+        }
+    }
+    if let Some(doc_changes) = edit.get("documentChanges").and_then(Value::as_array) {
+        for change in doc_changes {
+            if let Some(uri) = change.pointer("/textDocument/uri").and_then(Value::as_str) {
+                let n = change
+                    .get("edits")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                files.push((uri.to_string(), n));
+            }
+        }
+    }
+    if files.is_empty() {
+        return "(no workspace edits)".to_string();
+    }
+    files
+        .into_iter()
+        .map(|(uri, n)| {
+            format!(
+                "- {} ({} edit(s))",
+                uri_to_path(&uri)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or(uri),
+                n
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_signature_help(res: &Value) -> String {
+    let Some(sigs) = res.get("signatures").and_then(Value::as_array) else {
+        return "(No signature help available)".to_string();
+    };
+    if sigs.is_empty() {
+        return "(No signature help available)".to_string();
+    }
+    let active = res
+        .get("activeSignature")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let active_param = res
+        .get("activeParameter")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    sigs.iter()
+        .enumerate()
+        .map(|(idx, sig)| {
+            let label = sig.get("label").and_then(Value::as_str).unwrap_or("?");
+            let mut out = format!("{}{}", if idx == active { "→ " } else { "  " }, label);
+            if let Some(params) = sig.get("parameters").and_then(Value::as_array) {
+                if let Some(ap) = active_param {
+                    if let Some(p) = params.get(ap) {
+                        if let Some(l) = p.get("label").and_then(Value::as_str) {
+                            out.push_str(&format!("  [param: {}]", l));
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Executes Language Server Protocol operations: definition, references, hover, symbols, diagnostics, etc.
 pub fn exec_lsp(ctx: &mut ToolContext, args: &Value) -> String {
     let op = get_str_alias(args, &["op", "action", "mode"]).to_ascii_lowercase();
@@ -995,9 +1268,176 @@ pub fn exec_lsp(ctx: &mut ToolContext, args: &Value) -> String {
                 Err(e) => format!("LSP error (typeDefinition): {}", e),
             }
         }
+        "signature_help" | "signature" => {
+            match client.send_request(
+                "textDocument/signatureHelp",
+                position_param,
+                Duration::from_secs(20),
+            ) {
+                Ok(res) => format_signature_help(&res),
+                Err(e) => format!("LSP error (signatureHelp): {}", e),
+            }
+        }
+        "code_actions" | "code_action" => {
+            let mut params = position_param.clone();
+            let range = json!({
+                "start": params.pointer("/position").cloned().unwrap_or(json!({"line":0,"character":0})),
+                "end": params.pointer("/position").cloned().unwrap_or(json!({"line":0,"character":0}))
+            });
+            params["range"] = range;
+            params["context"] = json!({"diagnostics": []});
+            match client.send_request("textDocument/codeAction", params, Duration::from_secs(20)) {
+                Ok(res) => {
+                    let Some(actions) = res.as_array() else {
+                        return "(No code actions available)".to_string();
+                    };
+                    if actions.is_empty() {
+                        return "(No code actions available)".to_string();
+                    }
+                    let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
+                    if apply {
+                        let idx = args
+                            .get("action_index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        let Some(mut action) = actions.get(idx).cloned() else {
+                            return format!("LSP error: action_index {} out of range", idx);
+                        };
+                        if action.get("edit").is_none() && action.get("data").is_some() {
+                            if let Ok(resolved) = client.send_request(
+                                "codeAction/resolve",
+                                action.clone(),
+                                Duration::from_secs(20),
+                            ) {
+                                action = resolved;
+                            }
+                        }
+                        if let Some(edit) = action.get("edit") {
+                            return match apply_workspace_edit(edit, &workspace_root) {
+                                Ok(msg) => format!(
+                                    "Applied code action: {}\n{}",
+                                    action.get("title").and_then(Value::as_str).unwrap_or("?"),
+                                    msg
+                                ),
+                                Err(e) => format!("LSP error applying code action: {}", e),
+                            };
+                        }
+                        if let Some(cmd) = action.get("command") {
+                            let command = cmd.get("command").and_then(Value::as_str).unwrap_or("");
+                            let arguments =
+                                cmd.get("arguments").cloned().unwrap_or_else(|| json!([]));
+                            if !command.is_empty() {
+                                return match client.send_request(
+                                    "workspace/executeCommand",
+                                    json!({"command": command, "arguments": arguments}),
+                                    Duration::from_secs(20),
+                                ) {
+                                    Ok(_) => format!(
+                                        "Executed command for code action: {}",
+                                        action.get("title").and_then(Value::as_str).unwrap_or("?")
+                                    ),
+                                    Err(e) => format!("LSP error executing command: {}", e),
+                                };
+                            }
+                        }
+                        return "LSP error: selected code action has no edit or command"
+                            .to_string();
+                    }
+                    actions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| {
+                            format!(
+                                "- [{}] {} ({}){}",
+                                i,
+                                a.get("title").and_then(Value::as_str).unwrap_or("?"),
+                                a.get("kind").and_then(Value::as_str).unwrap_or("action"),
+                                if a.get("isPreferred").and_then(Value::as_bool) == Some(true) {
+                                    " ★"
+                                } else {
+                                    ""
+                                }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+                Err(e) => format!("LSP error (codeAction): {}", e),
+            }
+        }
+        "formatting" | "format" => {
+            let tab_size = args.get("tab_size").and_then(Value::as_u64).unwrap_or(4);
+            let insert_spaces = args
+                .get("insert_spaces")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match client.send_request(
+                "textDocument/formatting",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "options": {"tabSize": tab_size, "insertSpaces": insert_spaces}
+                }),
+                Duration::from_secs(20),
+            ) {
+                Ok(res) => {
+                    let edits = res.as_array().cloned().unwrap_or_default();
+                    if edits.is_empty() {
+                        return format!("(No formatting edits for {})", effective_path.display());
+                    }
+                    let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(true);
+                    if apply {
+                        match apply_text_edits_to_path(&effective_path, &edits) {
+                            Ok(n) => {
+                                format!("Formatted {} ({} edit(s))", effective_path.display(), n)
+                            }
+                            Err(e) => format!("LSP error applying formatting: {}", e),
+                        }
+                    } else {
+                        format!(
+                            "Formatting preview for {}: {} edit(s) (pass apply=true to write)",
+                            effective_path.display(),
+                            edits.len()
+                        )
+                    }
+                }
+                Err(e) => format!("LSP error (formatting): {}", e),
+            }
+        }
+        "rename" => {
+            let new_name = get_str_alias(args, &["new_name", "newName", "to"]);
+            if new_name.trim().is_empty() {
+                return "LSP error: op='rename' requires `new_name`.".to_string();
+            }
+            match client.send_request(
+                "textDocument/rename",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": lsp_line, "character": lsp_char},
+                    "newName": new_name.trim()
+                }),
+                Duration::from_secs(30),
+            ) {
+                Ok(res) => {
+                    let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
+                    if apply {
+                        match apply_workspace_edit(&res, &workspace_root) {
+                            Ok(msg) => format!("Applied rename to `{}`:\n{}", new_name, msg),
+                            Err(e) => format!("LSP error applying rename: {}", e),
+                        }
+                    } else {
+                        format!(
+                            "Rename preview `{}` (pass apply=true to write):\n{}",
+                            new_name,
+                            describe_workspace_edit(&res)
+                        )
+                    }
+                }
+                Err(e) => format!("LSP error (rename): {}", e),
+            }
+        }
         _ => {
             format!(
-                "Unknown LSP op '{}'. Supported ops: definition, references, hover, symbols, diagnostics, implementation, type_definition, workspace_symbol.",
+                "Unknown LSP op '{}'. Supported ops: definition, references, hover, symbols, diagnostics, implementation, type_definition, workspace_symbol, signature_help, code_actions, formatting, rename.",
                 op
             )
         }

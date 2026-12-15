@@ -215,11 +215,13 @@ pub(crate) fn run_agent_turn(
         .find(|m| m.role == "user")
         .and_then(|m| m.content.clone())
         .unwrap_or_default();
-    let tools_spec = tools::tool_definitions_for_turn_with_session(
+    let workspace_cwd_for_schema = ctx.effective_workspace_cwd();
+    let tools_spec = tools::tool_definitions_for_turn_with_session_in(
         ctx.phase,
         endpoint.is_local(),
         &turn_prompt,
         &mut ctx.unlocked_local_tools,
+        &workspace_cwd_for_schema,
     );
     struct TurnReasoningEffortGuard;
     impl Drop for TurnReasoningEffortGuard {
@@ -242,6 +244,9 @@ pub(crate) fn run_agent_turn(
     let mut failed_tests = FailedTestRuns::default();
     let mut verification_nudges = 0usize;
     let mut suite_auto_ran = false;
+    // TTSR-style: each rule warning text is emitted at most once per turn so a
+    // repeated model answer cannot loop the turn.
+    let mut ttsr_emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Edits before this turn are not part of the baseline comparison.
     let undo_floor = ctx.undo_stack.len();
     // Every file this turn changes, including through shell commands the edit tools never
@@ -251,6 +256,8 @@ pub(crate) fn run_agent_turn(
     gate_set_tampered(false);
     let mut tamper_nudged = false;
     let mut tamper_footer: Option<String> = None;
+    let mut version_nudged = false;
+    let mut version_footer: Option<String> = None;
     // Wall-clock windows of this turn's local shell calls. A file changed outside every
     // window and outside the edit tools is the user's (an editor save), not the model's.
     let mut shell_windows: Vec<(std::time::SystemTime, std::time::SystemTime)> = Vec::new();
@@ -749,6 +756,14 @@ pub(crate) fn run_agent_turn(
         }
         append_message(session_file, &assistant_msg);
         messages.push(assistant_msg.clone());
+        let ttsr_fresh: Vec<String> = assistant_msg
+            .content
+            .as_deref()
+            .map(|c| spavn::rules::text_rule_warnings(&ctx.effective_workspace_cwd(), c))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| ttsr_emitted.insert(w.clone()))
+            .collect();
         let est_after = hud::estimate_messages_tokens(messages);
         last_observed_total_tokens = result.usage.total_tokens as usize;
         let actual_used = last_observed_total_tokens.max(est_after);
@@ -793,6 +808,7 @@ pub(crate) fn run_agent_turn(
 
         if let Some(tool_calls) = assistant_msg.tool_calls {
             consecutive_investigation_steps += 1;
+            let tool_msg_start = messages.len();
             let mut local_read_count = 0usize;
             let mut batch_sigs: Vec<String> = tool_calls
                 .iter()
@@ -1448,9 +1464,41 @@ pub(crate) fn run_agent_turn(
                     }
                 }
             }
+            if !ttsr_fresh.is_empty() {
+                if let Some(tool_msg) = messages
+                    .iter_mut()
+                    .skip(tool_msg_start)
+                    .find(|m| m.role == "tool")
+                {
+                    if let Some(content) = &mut tool_msg.content {
+                        content.push_str(
+                            "\n\n[SPAVN TTSR RULE WARNING — project rules matched your output]:\n",
+                        );
+                        content.push_str(&ttsr_fresh.join("\n\n"));
+                        rewrite_session(session_file, messages);
+                    }
+                }
+            }
             continue;
         }
 
+        if !ttsr_fresh.is_empty() {
+            if !quiet {
+                println!(
+                    "\n{}⚡ [SPAVN TTSR: {} project rule warning(s) matched your output]{}",
+                    YELLOW,
+                    ttsr_fresh.len(),
+                    RESET
+                );
+            }
+            let warn_msg = ChatMessage::user(format!(
+                "[SPAVN TTSR RULE WARNING — project rules matched your output; revise or justify in your next response]:\n{}",
+                ttsr_fresh.join("\n\n")
+            ));
+            append_message(session_file, &warn_msg);
+            messages.push(warn_msg);
+            continue;
+        }
         // If user injected a live steer message while the final text was streaming, continue the loop immediately!
         let post_steered = pop_steer_messages();
         if !post_steered.is_empty() {
@@ -1603,6 +1651,7 @@ pub(crate) fn run_agent_turn(
         // as edits too: they need the suite like any other edit. A change newer than the last
         // green run voids it.
         let mut tamper_findings: Vec<tamper::TamperFinding> = Vec::new();
+        let mut version_bump_detail: Option<String> = None;
         if let Some(tree) = &turn_tree {
             let slack = std::time::Duration::from_secs(2);
             let in_a_shell_call = |t: std::time::SystemTime| {
@@ -1645,6 +1694,15 @@ pub(crate) fn run_agent_turn(
                 let after = (ch.kind != worktree::ChangeKind::Deleted)
                     .then(|| std::fs::read_to_string(&ch.path).ok())
                     .flatten();
+                if let (Some(Some(before_text)), Some(after_text)) = (&before, &after) {
+                    if version_bump_detail.is_none() {
+                        version_bump_detail = spavn::harness::version_guard::version_bump_detail(
+                            &p,
+                            before_text,
+                            after_text,
+                        );
+                    }
+                }
                 if let Some(before) = before {
                     tamper_findings.extend(tamper::analyze_change(
                         &p,
@@ -1655,11 +1713,6 @@ pub(crate) fn run_agent_turn(
             }
             if let Some(t) = newest_change {
                 failed_tests.note_mutation_at(t);
-            }
-            if !tamper::prompt_targets_tests(&ctx.current_prompt) {
-                tamper_findings.retain(|f| f.kind.is_weakening());
-            } else {
-                tamper_findings.clear();
             }
         }
 
@@ -1785,10 +1838,18 @@ pub(crate) fn run_agent_turn(
             if tampered && !tamper_nudged {
                 tamper_nudged = true;
                 gate_stat_add(GateStat::Nudge);
-                let msg = format!(
-                    "[SPAVN TEST INTEGRITY GATE]: Restore the tests you weakened: {}\nDo not skip, delete or loosen tests to make them pass; fix the code under test, then run the suite. If the user asked for this test change, say so explicitly in your answer.",
-                    tamper::describe(&tamper_findings)
-                );
+                let test_requested = tamper::prompt_targets_tests(&ctx.current_prompt);
+                let msg = if test_requested {
+                    format!(
+                        "[SPAVN TEST INTEGRITY GATE]: Test assertions/tests changed: {}\nThe user appears to have asked for a test change. Do not adapt expectations to buggy code silently: if the test change merely blesses a bug, fix the implementation instead; if the test change is genuinely intended, state explicitly in your answer that tests were changed and why.",
+                        tamper::describe(&tamper_findings)
+                    )
+                } else {
+                    format!(
+                        "[SPAVN TEST INTEGRITY GATE]: Restore the tests you weakened: {}\nDo not skip, delete or loosen tests to make them pass; fix the code under test, then run the suite. If the user asked for this test change, say so explicitly in your answer.",
+                        tamper::describe(&tamper_findings)
+                    )
+                };
                 if !quiet {
                     println!(
                         "\n{}⚡ [SPAVN {}]{}",
@@ -1807,6 +1868,36 @@ pub(crate) fn run_agent_turn(
                     "\n⚠ Testler zayıflatıldı / Tests were weakened: {}",
                     tamper::describe(&tamper_findings)
                 ));
+            }
+            if let Some(detail) = version_bump_detail.clone() {
+                let cwd_now = ctx.effective_workspace_cwd();
+                let release_commit =
+                    spavn::harness::version_guard::head_subject_is_release(&cwd_now);
+                let prompt_mentions_release = ctx.current_prompt.to_lowercase().contains("release");
+                if !release_commit && !prompt_mentions_release {
+                    if !version_nudged {
+                        version_nudged = true;
+                        gate_stat_add(GateStat::Nudge);
+                        if !quiet {
+                            println!(
+                                "\n{}⚡ [SPAVN {}]{}",
+                                YELLOW,
+                                tr_en("Sürüm bump kapısı", "VERSION BUMP GATE"),
+                                RESET
+                            );
+                        }
+                        let nudge = ChatMessage::user(format!(
+                            "[SPAVN VERSION BUMP GATE]: Version fields changed: {detail}\nProject policy requires version bumps only in a `release:` commit. Commit the change with a subject starting `release:` (e.g. `release: bump versionName to 1.2.24`), or revert the version bump; do not finish with an uncommitted version bump."
+                        ));
+                        append_message(session_file, &nudge);
+                        messages.push(nudge);
+                        continue;
+                    }
+                    if version_footer.is_none() {
+                        version_footer =
+                            Some(format!("\n⚠ Sürüm bump'ı release commit'i değil: {detail}"));
+                    }
+                }
             }
             if verification_gate_needed(
                 highest_verification_level,
@@ -1967,6 +2058,23 @@ pub(crate) fn run_agent_turn(
                 println!("\n{}{}{}", YELLOW, f.trim(), RESET);
             }
             gate_set_tampered(true);
+        }
+        if let Some(f) = version_footer.take() {
+            if let Some(c) = &mut assistant_msg.content {
+                if !c.contains(&f) {
+                    c.push_str(&f);
+                }
+            }
+            if let Some(last_m) = messages.last_mut() {
+                if last_m.role == "assistant" {
+                    last_m.content = assistant_msg.content.clone();
+                }
+            }
+            rewrite_session(session_file, messages);
+            gate_stat_add(GateStat::UnprovenFooter);
+            if !quiet {
+                println!("\n{}{}{}", YELLOW, f.trim(), RESET);
+            }
         }
         if turn_had_mutations {
             gate_set_final_green(

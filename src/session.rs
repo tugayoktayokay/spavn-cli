@@ -892,6 +892,204 @@ pub fn perform_manual_compact(
     perform_compact_inner(endpoint, messages, focus, true);
 }
 
+/// Finds the git root that owns the files touched in this session (the process cwd is not
+/// necessarily the project directory: spavn is often launched from $HOME).
+fn repo_root_from_touched(touched_tools: &[String]) -> Option<std::path::PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(c) = &cwd {
+        candidates.push(c.clone());
+    }
+    for item in touched_tools {
+        let Some(start) = item.find('(') else {
+            continue;
+        };
+        let Some(end) = item.rfind(')') else { continue };
+        if end <= start + 1 {
+            continue;
+        }
+        let raw = item[start + 1..end].trim().trim_matches('"');
+        if raw.is_empty() || raw.contains("://") {
+            continue;
+        }
+        let path = if raw.starts_with('/') {
+            std::path::PathBuf::from(raw)
+        } else {
+            match &cwd {
+                Some(c) => c.join(raw),
+                None => continue,
+            }
+        };
+        let dir = if path.is_dir() {
+            path
+        } else {
+            match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => continue,
+            }
+        };
+        candidates.push(dir);
+    }
+    for c in candidates {
+        if !c.exists() {
+            continue;
+        }
+        if let Ok(out) = std::process::Command::new("git")
+            .args([
+                "-C",
+                c.to_string_lossy().as_ref(),
+                "rev-parse",
+                "--show-toplevel",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !root.is_empty() {
+                    return Some(std::path::PathBuf::from(root));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Collects durable failed-attempt/revert notes for the compaction summary. The LLM summary
+/// prompt asks for dead ends, but local models skip the LLM round-trip entirely and a
+/// summarizer can drop a line. This mechanical section is fed by a project-owned compaction
+/// context provider (no harness-hardcoded doc path):
+///   - `.spavn/compaction-context.md`
+///   - `.spavn/compaction/*.{md,txt}`
+///   - paths listed in `.spavn/compaction-context-paths` (one per line)
+///
+/// plus recent revert/rollback commits from git.
+fn experiment_notes_for_compaction(touched_tools: &[String]) -> Option<String> {
+    let root = repo_root_from_touched(touched_tools)?;
+    failed_experiment_notes_at_root(&root)
+}
+
+fn collect_compaction_sources(root: &Path) -> Vec<PathBuf> {
+    let mut sources: Vec<PathBuf> = Vec::new();
+    let single = root.join(".spavn/compaction-context.md");
+    if single.is_file() {
+        sources.push(single);
+    }
+    let dir = root.join(".spavn/compaction");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "txt"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        sources.extend(files);
+    }
+    if let Ok(manifest) = std::fs::read_to_string(root.join(".spavn/compaction-context-paths")) {
+        for line in manifest.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let p = Path::new(line);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            };
+            if resolved.is_file() {
+                sources.push(resolved);
+            }
+        }
+    }
+    sources.sort();
+    sources.dedup();
+    sources
+}
+
+fn failed_experiment_notes_at_root(root: &Path) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+    for ctx in crate::hooks::run_compacting_hooks(root) {
+        if !ctx.trim().is_empty() {
+            sections.push(ctx);
+        }
+    }
+    for source in collect_compaction_sources(root) {
+        let Ok(content) = std::fs::read_to_string(&source) else {
+            continue;
+        };
+        let blocks: Vec<&str> = content.split("\n## ").skip(1).collect();
+        if blocks.is_empty() {
+            let tail: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+            let start = tail.len().saturating_sub(6);
+            if !tail.is_empty() {
+                sections.push(tail[start..].join("\n"));
+            }
+            continue;
+        }
+        for block in blocks.iter().rev().take(4) {
+            let mut lines = Vec::new();
+            for (i, line) in block.lines().enumerate() {
+                let t = line.trim();
+                if i == 0 {
+                    lines.push(format!("## {}", t));
+                } else if t.starts_with("- Sonuç:")
+                    || t.starts_with("- Not:")
+                    || t.starts_with("- Hipotez:")
+                    || t.starts_with("- Outcome:")
+                    || t.starts_with("- Note:")
+                {
+                    lines.push(t.to_string());
+                }
+            }
+            if lines.len() > 1 {
+                sections.push(lines.join("\n"));
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("git")
+        .args([
+            "-C",
+            root.to_string_lossy().as_ref(),
+            "log",
+            "--oneline",
+            "-40",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let reverts: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| {
+                    let lower = l.to_lowercase();
+                    lower.contains("revert")
+                        || lower.contains("geri al")
+                        || lower.contains("rollback")
+                })
+                .take(5)
+                .map(|l| l.to_string())
+                .collect();
+            if !reverts.is_empty() {
+                sections.push(format!("Git revert commits:\n{}", reverts.join("\n")));
+            }
+        }
+    }
+    if sections.is_empty() {
+        return None;
+    }
+    let joined = sections.join("\n\n");
+    let clipped: String = joined.chars().take(1500).collect();
+    Some(format!(
+        "[Known Failed Attempts / Reverts — do not retry without new evidence]:\n{}",
+        clipped
+    ))
+}
+
 pub fn perform_auto_compact(endpoint: &ModelEndpoint, messages: &mut Vec<ChatMessage>) {
     perform_compact_inner(endpoint, messages, None, false);
 }
@@ -920,6 +1118,11 @@ fn perform_compact_inner(
     }
 
     let before_tok = estimate_tokens(messages);
+    if let Ok(cwd) = std::env::current_dir() {
+        let root = crate::rules::find_project_root(&cwd);
+        let _ = crate::memory::capture_decisions_from_messages_in(&spavn_dir(), &root, messages);
+    }
+    let snapcompact_note = crate::snapcompact::render_compaction_note(messages);
     let active_user_idx = messages.iter().rposition(|m| {
         m.role == "user" && clean_user_message(m.content.as_deref().unwrap_or("")).is_some()
     });
@@ -1279,6 +1482,13 @@ fn perform_compact_inner(
                 handoff_text.push_str("\n\n");
                 handoff_text.push_str(&user_messages_section);
             }
+            if let Some(notes) = experiment_notes_for_compaction(&touched_tools) {
+                handoff_text.push_str("\n\n");
+                handoff_text.push_str(&notes);
+            }
+            if !snapcompact_note.is_empty() {
+                handoff_text.push_str(&snapcompact_note);
+            }
             handoff_text.push_str(&preserved_user_suffix);
             new_msgs.push(ChatMessage::user(handoff_text));
         } else if !transcript_lines.is_empty()
@@ -1307,6 +1517,18 @@ fn perform_compact_inner(
                     summary_body.push_str("\n\n");
                 }
                 summary_body.push_str(&user_messages_section);
+            }
+            if let Some(notes) = experiment_notes_for_compaction(&touched_tools) {
+                if !summary_body.is_empty() {
+                    summary_body.push_str("\n\n");
+                }
+                summary_body.push_str(&notes);
+            }
+            if !snapcompact_note.is_empty() {
+                if !summary_body.is_empty() {
+                    summary_body.push_str("\n\n");
+                }
+                summary_body.push_str(&snapcompact_note);
             }
             summary_body.push_str(&preserved_user_suffix);
 
@@ -1435,6 +1657,29 @@ mod tests {
     // process-global `SPAVN_HOME`. The lock is the crate-wide one: prompt-building tests read the
     // same variable, and a module-local lock let them observe a swapped root mid-build.
     use crate::test_support::with_spavn_home;
+
+    #[test]
+    fn compaction_keeps_failed_experiment_notes_from_docs() {
+        let dir = std::env::temp_dir().join(format!("spavn-exp-notes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::create_dir_all(dir.join(".spavn")).unwrap();
+        fs::write(
+            dir.join("docs/experiments.md"),
+            "# Deneyler\n\n## 2026-12-14 — Eski deney\n- Hipotez: x\n- Sonuç: GERİ ALINDI\n- Not: tekrar denemeyin\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".spavn/compaction-context-paths"),
+            "# project-owned context list\ndocs/experiments.md\n",
+        )
+        .unwrap();
+        let notes = failed_experiment_notes_at_root(&dir).expect("notes");
+        assert!(notes.contains("Eski deney"));
+        assert!(notes.contains("GERİ ALINDI"));
+        assert!(notes.contains("tekrar denemeyin"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn session_model_sidecar_is_scoped_per_session() {

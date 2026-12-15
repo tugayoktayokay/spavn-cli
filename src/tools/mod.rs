@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod browser;
+pub mod dap;
 pub mod digest;
 pub mod edit;
 pub mod eval;
@@ -7,6 +8,7 @@ pub mod find;
 pub mod lsp;
 pub mod mcp_subagent;
 pub mod read;
+pub mod registry;
 pub mod schema;
 pub mod search;
 pub mod shell;
@@ -18,6 +20,7 @@ pub mod web_search;
 
 pub(crate) use archive::*;
 pub(crate) use browser::*;
+pub(crate) use dap::*;
 pub(crate) use digest::*;
 pub(crate) use edit::*;
 pub use edit::{
@@ -31,7 +34,7 @@ pub(crate) use mcp_subagent::*;
 pub(crate) use read::*;
 pub use schema::{
     tool_definitions, tool_definitions_for_phase, tool_definitions_for_turn,
-    tool_definitions_for_turn_with_session,
+    tool_definitions_for_turn_with_session, tool_definitions_for_turn_with_session_in,
 };
 pub(crate) use search::*;
 pub(crate) use shell::*;
@@ -918,22 +921,48 @@ pub(crate) fn prompt_user_approval(
 }
 
 pub fn execute_tool(ctx: &mut ToolContext, name: &str, args_json: &str) -> String {
+    execute_tool_pipeline(ctx, name, args_json).text
+}
+
+/// Typed tool pipeline: policy checks (phase lock, argument parse, pre-hooks),
+/// dispatch, post-hooks and context injection, returning a `ToolOutcome`.
+pub(crate) fn execute_tool_pipeline(
+    ctx: &mut ToolContext,
+    name: &str,
+    args_json: &str,
+) -> crate::tools::registry::ToolOutcome {
+    use crate::tools::registry::{ToolOutcome, ToolSource};
     ctx.tool_step_counter += 1;
     let normalized = name.trim().to_lowercase();
+    let mut source = if normalized.starts_with("mcp__") {
+        ToolSource::Mcp
+    } else {
+        ToolSource::Builtin
+    };
     if ctx.phase == crate::spavn_engine::AgentPhase::Plan && phase_locked_tool(&normalized) {
-        return format!(
-            "[SPAVN] READ-ONLY PHASE (PLAN): tool '{}' is locked. Present your plan and stop; the user unlocks changes with /code or \\\\ . Do not retry write, edit or bash.",
-            normalized
+        return ToolOutcome::blocked(
+            format!(
+                "[SPAVN] READ-ONLY PHASE (PLAN): tool '{}' is locked. Present your plan and stop; the user unlocks changes with /code or \\\\ . Do not retry write, edit or bash.",
+                normalized
+            ),
+            source,
         );
     }
-    let args = match parse_args_resilient(args_json) {
+    let mut args = match parse_args_resilient(args_json) {
         Ok(args) => args,
-        Err(defect) => return malformed_args_error(&normalized, &defect),
+        Err(defect) => {
+            return ToolOutcome::blocked(malformed_args_error(&normalized, &defect), source)
+        }
     };
-    match normalized.as_str() {
+    let hook_cwd = ctx.effective_workspace_cwd();
+    let pre_contexts = match crate::hooks::run_pre_tool(&hook_cwd, &normalized, &mut args) {
+        Ok(contexts) => contexts,
+        Err(blocked) => return ToolOutcome::blocked(blocked, source),
+    };
+    let mut tool_output = match normalized.as_str() {
         "read" | "read_file" | "cat" | "view" => exec_read(ctx, &args),
-        "edit" | "edit_file" | "replace" | "patch" => exec_edit(ctx, &args),
-        "write" | "write_file" | "create_file" | "save" => exec_write(ctx, &args),
+        "edit" | "edit_file" | "replace" | "patch" => exec_edit_guarded(ctx, &args),
+        "write" | "write_file" | "create_file" | "save" => exec_write_guarded(ctx, &args),
         "bash" | "run_command" | "shell" | "exec" | "terminal" => exec_bash(ctx, &args),
         "search" | "grep" | "rg" | "find_in_files" => exec_search(ctx, &args),
         "glob" | "find_files" | "list_files" | "file_glob" => exec_glob(ctx, &args),
@@ -945,17 +974,108 @@ pub fn execute_tool(ctx: &mut ToolContext, name: &str, args_json: &str) -> Strin
             exec_lsp_and_mcp(ctx, &args)
         }
         "ast_grep" | "ast_edit" | "sg" => exec_ast_grep(ctx, &args),
+        "debug" | "dap" => exec_dap(ctx, &args),
         "eval" | "repl" | "python" | "notebook" => exec_eval(ctx, &args),
         "browser" | "browse" | "screenshot" => exec_browser(ctx, &args),
         "archive" | "history" | "session_history" => exec_archive(&args),
         "find" | "find_code" | "locate" => exec_find(ctx, &args),
         other if other.starts_with("mcp__") => exec_mcp_direct(ctx, other, &args),
         "ask" | "ask_user" | "clarify" => exec_ask(ctx, &args),
-        _ => format!(
-            "Unknown tool '{}'. Valid tools are: read, edit, write, bash, search, find, glob, memory, archive, skill, web, subagent, lsp, ast_grep, eval, browser, ask.",
-            name
-        ),
+        _ => {
+            if let Some(ext_out) = crate::hooks::run_extension_tool(&hook_cwd, &normalized, &args) {
+                source = ToolSource::Extension;
+                ext_out
+            } else {
+                return ToolOutcome::blocked(
+                    format!(
+                        "Unknown tool '{}'. Valid tools are: read, edit, write, bash, search, find, glob, memory, archive, skill, web, subagent, lsp, debug, ast_grep, eval, browser, ask.",
+                        name
+                    ),
+                    source,
+                );
+            }
+        }
+    };
+    tool_output = crate::hooks::run_post_tool(&hook_cwd, &normalized, &args, &tool_output);
+    if !pre_contexts.is_empty() {
+        tool_output.push_str("\n\n");
+        tool_output.push_str(&pre_contexts.join("\n\n"));
     }
+    ToolOutcome::ok(tool_output).with_source(source)
+}
+
+fn rule_target_path(raw: &str) -> &str {
+    if let Some((head, tail)) = raw.rsplit_once(':') {
+        if !tail.is_empty()
+            && tail
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == ',' || c == ' ')
+        {
+            return head;
+        }
+    }
+    raw
+}
+
+fn append_rule_warnings(out: &mut String, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    out.push_str("\n\n");
+    out.push_str(&warnings.join("\n\n"));
+}
+
+/// Runs `.spavn/rules` trigger rules around an edit. Block rules reject before touching the
+/// file; remind rules are appended to the successful tool result so the model sees them
+/// immediately in the same turn.
+fn exec_edit_guarded(ctx: &mut ToolContext, args: &Value) -> String {
+    let raw_path = get_str_alias(args, &["path", "file_path", "file", "filepath"]);
+    let path = rule_target_path(raw_path);
+    let new_text = get_str_alias(
+        args,
+        &[
+            "new_text",
+            "new_string",
+            "new_str",
+            "replace",
+            "replacement",
+        ],
+    );
+    let cwd = ctx.effective_workspace_cwd();
+    let mut warnings: Vec<String> = Vec::new();
+    match crate::rules::check_edit_content(&cwd, "edit", path, new_text) {
+        Err(block) => return block,
+        Ok(w) => warnings.extend(w),
+    }
+    let mut out = exec_edit(ctx, args);
+    if out.starts_with("Successfully") {
+        if new_text.trim().is_empty() {
+            warnings.clear();
+        }
+        let extra = crate::rules::post_edit_reminders(&cwd, "edit", path, &warnings);
+        warnings.extend(extra);
+        append_rule_warnings(&mut out, &warnings);
+    }
+    out
+}
+
+fn exec_write_guarded(ctx: &mut ToolContext, args: &Value) -> String {
+    let raw_path = get_str_alias(args, &["path", "file_path", "file", "filepath"]);
+    let path = rule_target_path(raw_path);
+    let content = get_str_alias(args, &["content", "text", "body", "code"]);
+    let cwd = ctx.effective_workspace_cwd();
+    let mut warnings: Vec<String> = Vec::new();
+    match crate::rules::check_edit_content(&cwd, "write", path, content) {
+        Err(block) => return block,
+        Ok(w) => warnings.extend(w),
+    }
+    let mut out = exec_write(ctx, args);
+    if out.starts_with("Successfully") {
+        let extra = crate::rules::post_edit_reminders(&cwd, "write", path, &warnings);
+        warnings.extend(extra);
+        append_rule_warnings(&mut out, &warnings);
+    }
+    out
 }
 
 /// Asks the human a clarifying question. Without someone to answer (sub-agent, headless run,

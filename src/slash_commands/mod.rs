@@ -197,6 +197,11 @@ type SlashHandler = fn(&mut SlashCtx<'_>, &str) -> Option<SlashOutcome>;
 static SLASH_HANDLERS: &[SlashHandler] = &[
     cmd_exit,
     cmd_reload,
+    cmd_profile,
+    cmd_tools,
+    cmd_rules,
+    cmd_checks,
+    cmd_extensions,
     cmd_byok,
     cmd_lang,
     cmd_lang_switch,
@@ -249,13 +254,82 @@ static SLASH_HANDLERS: &[SlashHandler] = &[
     cmd_jobs,
     cmd_update,
     cmd_help,
+    cmd_extension,
 ];
 
-fn cmd_exit(_c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
+fn cmd_extension(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
+    if !input.starts_with('/') {
+        return None;
+    }
+    let body = input.trim_start_matches('/');
+    let mut parts = body.splitn(2, char::is_whitespace);
+    let name = parts.next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let args = parts.next().unwrap_or("").trim();
+    let cwd = c.cwd;
+    let out = crate::hooks::run_extension_command(Path::new(cwd), name, args)?;
+    println!("{}", out);
+    Some(SlashOutcome::Handled)
+}
+
+fn cmd_rules(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
+    let cmd = input.trim();
+    if cmd == "/rules" || cmd == "/kurallar" {
+        let profile = crate::profile::ProjectProfile::load(std::path::Path::new(c.cwd));
+        println!("\n{}\n", profile.rules_report());
+        return Some(SlashOutcome::Handled);
+    }
+    None
+}
+
+fn cmd_checks(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
+    let cmd = input.trim();
+    if cmd == "/checks" || cmd == "/kontroller" {
+        let profile = crate::profile::ProjectProfile::load(std::path::Path::new(c.cwd));
+        println!("\n{}\n", profile.checks_report());
+        return Some(SlashOutcome::Handled);
+    }
+    None
+}
+
+fn cmd_extensions(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
+    let cmd = input.trim();
+    if cmd == "/extensions" || cmd == "/eklentiler" {
+        let profile = crate::profile::ProjectProfile::load(std::path::Path::new(c.cwd));
+        println!("\n{}\n", profile.extensions_report());
+        return Some(SlashOutcome::Handled);
+    }
+    None
+}
+
+fn cmd_tools(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
+    if input.trim() == "/tools" || input.trim() == "/araçlar" {
+        let registry = crate::tools::registry::ToolRegistry::load(std::path::Path::new(c.cwd));
+        println!("\n{}\n", registry.summary());
+        return Some(SlashOutcome::Handled);
+    }
+    None
+}
+
+fn cmd_profile(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
+    if input.trim() == "/profile" || input.trim() == "/profil" {
+        let profile = crate::profile::ProjectProfile::load(std::path::Path::new(c.cwd));
+        println!("\n{}\n", profile.summary());
+        return Some(SlashOutcome::Handled);
+    }
+    None
+}
+
+fn cmd_exit(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
     if matches!(
         input,
         "/exit" | "/quit" | "/x" | ":q" | ":wq" | "q!" | "exit" | "quit"
     ) {
+        let cwd = c.cwd;
+        let messages = &*c.messages;
+        let _ = crate::memory::capture_decisions_from_messages(cwd, messages);
         reset_scroll_region();
         return Some(SlashOutcome::ExitLoop);
     }
@@ -272,6 +346,7 @@ fn cmd_reload(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
     if input == "/reload" || input == "/r" || input == "/reload bin" || input == "/rb" {
         crate::tools::mcp_subagent::invalidate_mcp_discovery_cache();
         crate::memory::invalidate_system_prompt_cache();
+        crate::ext_worker::reset();
         if !messages.is_empty() {
             messages.retain(|m| {
                 !(m.role == "assistant"

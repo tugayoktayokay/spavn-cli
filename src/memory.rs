@@ -1,12 +1,526 @@
 use crate::config::{agent_display_name, load_user_profile_markdown};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn current_workdir() -> String {
     std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| ".".to_string())
+}
+
+fn context_walk_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let start = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let home = crate::config::home_dir();
+    let home = home.canonicalize().unwrap_or(home);
+    let mut dirs = Vec::new();
+    let mut cur = Some(start.as_path());
+    let mut depth = 0usize;
+    while let Some(dir) = cur {
+        dirs.push(dir.to_path_buf());
+        if dir.join(".git").exists() || dir == home.as_path() || depth >= 8 {
+            break;
+        }
+        depth += 1;
+        cur = dir.parent();
+    }
+    dirs.reverse();
+    dirs
+}
+
+fn expand_context_imports(
+    content: &str,
+    base_dir: &Path,
+    depth: usize,
+    seen: &mut std::collections::HashSet<PathBuf>,
+) -> String {
+    if depth >= 5 {
+        return content.to_string();
+    }
+    let home = crate::config::home_dir();
+    let mut out = String::new();
+    let mut in_fence = false;
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if in_fence {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut line_out = String::new();
+        let mut in_code = false;
+        while i < line.len() {
+            let ch = line[i..].chars().next().unwrap();
+            if ch == '`' {
+                in_code = !in_code;
+                line_out.push(ch);
+                i += 1;
+                continue;
+            }
+            if ch == '@' && !in_code && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                let mut end = i + 1;
+                for (off, c) in line[i + 1..].char_indices() {
+                    if c.is_whitespace() {
+                        break;
+                    }
+                    end = i + 1 + off + c.len_utf8();
+                }
+                let mut token = &line[i + 1..end];
+                while let Some(c) = token.chars().last() {
+                    if matches!(
+                        c,
+                        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '"' | '\''
+                    ) {
+                        token = &token[..token.len() - c.len_utf8()];
+                    } else {
+                        break;
+                    }
+                }
+                if !token.is_empty() && !token.contains('@') && !token.starts_with("http") {
+                    let path = if token == "~" {
+                        Some(home.clone())
+                    } else if let Some(rest) = token.strip_prefix("~/") {
+                        Some(home.join(rest))
+                    } else {
+                        let p = Path::new(token);
+                        if p.is_absolute() {
+                            Some(p.to_path_buf())
+                        } else {
+                            Some(base_dir.join(p))
+                        }
+                    };
+                    if let Some(path) = path {
+                        if path.is_file() {
+                            let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+                            if seen.insert(canon) {
+                                if let Ok(imported) = fs::read_to_string(&path) {
+                                    let expanded = expand_context_imports(
+                                        &imported,
+                                        path.parent().unwrap_or(base_dir),
+                                        depth + 1,
+                                        seen,
+                                    );
+                                    line_out.push_str(expanded.trim_end());
+                                    let token_end = i + 1 + token.len();
+                                    line_out.push_str(&line[token_end..end]);
+                                    i = end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                line_out.push(ch);
+                i += 1;
+                continue;
+            }
+            line_out.push(ch);
+            i += ch.len_utf8();
+        }
+        out.push_str(&line_out);
+        out.push('\n');
+    }
+    out
+}
+
+fn build_project_context(cwd: &str, compact: bool) -> String {
+    const CONTEXT_BUDGET_FULL: usize = 6000;
+    const STICKY_BUDGET_FULL: usize = 2000;
+    let context_budget = if compact {
+        CONTEXT_BUDGET_FULL / 2
+    } else {
+        CONTEXT_BUDGET_FULL
+    };
+    let sticky_budget = if compact {
+        STICKY_BUDGET_FULL / 2
+    } else {
+        STICKY_BUDGET_FULL
+    };
+    let mut out = String::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let user_dir = crate::config::spavn_dir();
+    let cwd_path = Path::new(cwd);
+    let walk = context_walk_dirs(cwd_path);
+
+    let mut context_files: Vec<PathBuf> = Vec::new();
+    let user_candidates = [
+        user_dir.join("AGENTS.md"),
+        crate::config::home_dir().join(".omp/agent/AGENTS.md"),
+        crate::config::home_dir().join(".agent/AGENTS.md"),
+        crate::config::home_dir().join(".agents/AGENTS.md"),
+    ];
+    if let Some(user_agents) = user_candidates.iter().find(|p| p.is_file()) {
+        context_files.push(user_agents.clone());
+    }
+    for dir in &walk {
+        // Priority mirrors OMP: native (.spavn/.omp) > claude > agents > standalone
+        // AGENTS.md/CLAUDE.md, one file per directory depth.
+        for cand in [
+            ".spavn/AGENTS.md",
+            ".omp/AGENTS.md",
+            ".claude/CLAUDE.md",
+            ".agent/AGENTS.md",
+            ".agents/AGENTS.md",
+            "AGENTS.md",
+            "CLAUDE.md",
+        ] {
+            let candidate = dir.join(cand);
+            if candidate.is_file() {
+                context_files.push(candidate);
+                break;
+            }
+        }
+    }
+    let mut used = 0usize;
+    for path in context_files {
+        if used >= context_budget {
+            break;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let base = path.parent().unwrap_or(cwd_path);
+        let expanded = expand_context_imports(&raw, base, 0, &mut seen);
+        let trimmed = expanded.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let remaining = context_budget.saturating_sub(used);
+        let cap = remaining.min(if compact { 2000 } else { 4000 });
+        let snippet: String = trimmed.chars().take(cap).collect();
+        if snippet.trim().is_empty() {
+            continue;
+        }
+        used += snippet.chars().count();
+        out.push_str(&format!(
+            "\n## Project Context ({})\n{}\n",
+            path.display(),
+            snippet
+        ));
+    }
+
+    let mut sticky_files: Vec<PathBuf> = Vec::new();
+    let user_rules = user_dir.join("RULES.md");
+    if user_rules.is_file() {
+        sticky_files.push(user_rules);
+    }
+    for dir in walk.iter().rev() {
+        let mut found = None;
+        for cand in [".spavn/RULES.md", ".omp/RULES.md", "RULES.md"] {
+            let candidate = dir.join(cand);
+            if candidate.is_file() {
+                found = Some(candidate);
+                break;
+            }
+        }
+        if let Some(path) = found {
+            sticky_files.push(path);
+            break;
+        }
+    }
+    let mut sticky_used = 0usize;
+    for path in sticky_files {
+        if sticky_used >= sticky_budget {
+            break;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let base = path.parent().unwrap_or(cwd_path);
+        let expanded = expand_context_imports(&raw, base, 0, &mut seen);
+        let trimmed = expanded.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let remaining = sticky_budget.saturating_sub(sticky_used);
+        let snippet: String = trimmed.chars().take(remaining).collect();
+        sticky_used += snippet.chars().count();
+        out.push_str(&format!(
+            "\n## Sticky Project Rules ({})\n{}\n",
+            path.display(),
+            snippet
+        ));
+    }
+    let decisions =
+        load_project_decisions_in(&user_dir, cwd_path, if compact { 1200 } else { 2400 });
+    if !decisions.trim().is_empty() {
+        out.push_str(&format!(
+            "\n## Project Decision Memory (architecture / product / style)\n{}\n",
+            decisions.trim()
+        ));
+    }
+    out
+}
+
+/// Stable per-project home under `~/.spavn/projects/<slug>-<hash>/`.
+fn project_home_dir(spavn_home: &Path, cwd: &Path) -> PathBuf {
+    let root = crate::rules::find_project_root(cwd);
+    let canon = root.canonicalize().unwrap_or(root);
+    let base = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project");
+    let slug: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('-').to_string();
+    let slug = if slug.is_empty() {
+        "project".to_string()
+    } else {
+        slug
+    };
+    let hash = crate::tools::fnv1a_hash64(canon.to_string_lossy().as_bytes());
+    spavn_home
+        .join("projects")
+        .join(format!("{}-{:08x}", slug, hash as u32))
+}
+
+fn legacy_project_home_dir(spavn_home: &Path, cwd: &Path) -> PathBuf {
+    let new_home = project_home_dir(spavn_home, cwd);
+    let name = new_home
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    spavn_home.join("memories").join(name)
+}
+
+fn project_memory_dir(spavn_home: &Path, cwd: &Path) -> PathBuf {
+    project_home_dir(spavn_home, cwd).join("decisions")
+}
+
+fn decision_file(category: &str) -> Option<(&'static str, &'static str)> {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "architecture" | "arch" | "mimari" | "karar" => Some(("architecture.md", "Architecture")),
+        "product" | "urun" | "ürün" => Some(("product.md", "Product")),
+        "style" | "stil" | "tercih" => Some(("style.md", "Style")),
+        _ => None,
+    }
+}
+
+fn load_project_decisions_in(spavn_home: &Path, cwd: &Path, budget: usize) -> String {
+    let dir = project_memory_dir(spavn_home, cwd);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for (file, title) in [
+        ("architecture.md", "Architecture"),
+        ("product.md", "Product"),
+        ("style.md", "Style"),
+    ] {
+        if used >= budget {
+            break;
+        }
+        let content = fs::read_to_string(dir.join(file)).ok().or_else(|| {
+            // Legacy layout (`~/.spavn/memories/<slug>-<hash>/<file>`) fallback.
+            fs::read_to_string(legacy_project_home_dir(spavn_home, cwd).join(file)).ok()
+        });
+        let Some(content) = content else {
+            continue;
+        };
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let remaining = budget.saturating_sub(used);
+        let snippet: String = clip(trimmed, remaining.min(1200));
+        used += snippet.chars().count();
+        out.push_str(&format!("### {}\n{}\n", title, snippet));
+    }
+    out
+}
+
+/// Appends a durable project decision to the sharpshooter-style bank.
+/// Categories: `architecture`, `product`, `style` (Turkish aliases `mimari`,
+/// `urun`, `stil`/`tercih` also map). Deduplicates exact bullets.
+pub fn record_project_decision_in(
+    spavn_home: &Path,
+    cwd: &Path,
+    category: &str,
+    text: &str,
+) -> Result<PathBuf, String> {
+    record_project_decision_with_source_in(spavn_home, cwd, category, text, "user")
+}
+
+/// Decision text without date/source decoration, lowercased for dedupe.
+fn decision_line_text(line: &str) -> String {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with('#') {
+        return String::new();
+    }
+    let body = t.trim_start_matches('-').trim();
+    let mut rest = body;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        rest = rest[10..].trim();
+    }
+    if let Some(after_open) = rest.strip_prefix('[') {
+        if let Some(end) = after_open.find(']') {
+            rest = after_open[end + 1..].trim_start_matches(':').trim();
+        }
+    } else if let Some(after_colon) = rest.strip_prefix(':') {
+        rest = after_colon.trim();
+    }
+    rest.to_lowercase()
+}
+
+/// Same as [`record_project_decision_in`] with explicit provenance
+/// (`user`, `auto`, `agent`) stored in the bullet.
+pub fn record_project_decision_with_source_in(
+    spavn_home: &Path,
+    cwd: &Path,
+    category: &str,
+    text: &str,
+    source: &str,
+) -> Result<PathBuf, String> {
+    let (file, title) = decision_file(category).ok_or_else(|| {
+        format!("unknown category `{category}` (use architecture, product, style)")
+    })?;
+    let cleaned: String = text
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return Err("decision text cannot be empty".to_string());
+    }
+    let dir = project_memory_dir(spavn_home, cwd);
+    fs::create_dir_all(&dir).map_err(|e| format!("memory dir error: {e}"))?;
+    let path = dir.join(file);
+    let mut existing = fs::read_to_string(&path).unwrap_or_default();
+    if existing.trim().is_empty() {
+        // Migrate legacy bank content on first write.
+        if let Ok(legacy) = fs::read_to_string(legacy_project_home_dir(spavn_home, cwd).join(file))
+        {
+            existing = legacy;
+        }
+    }
+    let source = source.trim();
+    let line = if source.is_empty() {
+        format!(
+            "- {}: {}",
+            crate::spavn_engine::today_ymd(),
+            clip(&cleaned, 400)
+        )
+    } else {
+        format!(
+            "- {} [{}]: {}",
+            crate::spavn_engine::today_ymd(),
+            source,
+            clip(&cleaned, 400)
+        )
+    };
+    let normalized_text = clip(&cleaned, 400).to_lowercase();
+    if existing
+        .lines()
+        .any(|l| decision_line_text(l) == normalized_text)
+    {
+        return Ok(path);
+    }
+    if existing.trim().is_empty() {
+        existing.push_str(&format!("# {} Decisions\n\n", title));
+    }
+    existing.push_str(&line);
+    existing.push('\n');
+    fs::write(&path, existing).map_err(|e| format!("memory write error: {e}"))?;
+    Ok(path)
+}
+
+pub fn record_project_decision(cwd: &str, category: &str, text: &str) -> Result<PathBuf, String> {
+    record_project_decision_in(&crate::config::spavn_dir(), Path::new(cwd), category, text)
+}
+
+/// Deterministic sharpshooter-style capture: scans user messages for durable
+/// decision markers ("asla", "tercih", "never", "must", ...) and stores them
+/// into the project decision bank. Runs at compaction and session exit.
+pub fn capture_decisions_from_messages_in(
+    spavn_home: &Path,
+    cwd: &Path,
+    messages: &[crate::router::ChatMessage],
+) -> usize {
+    let mut saved = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    for msg in messages.iter().filter(|m| m.role == "user") {
+        let Some(content) = msg.content.as_deref() else {
+            continue;
+        };
+        for raw_line in content.lines() {
+            let line = raw_line
+                .trim()
+                .trim_start_matches(['-', '*', '>', '•', ' '])
+                .trim();
+            if line.len() < 12 || line.len() > 320 || line.ends_with('?') {
+                continue;
+            }
+            let lower = line.to_lowercase();
+            let marker = [
+                "asla",
+                "yapma",
+                "unutma",
+                "kural",
+                "tercih",
+                "karar",
+                "always",
+                "never",
+                "don't",
+                "dont ",
+                "must ",
+                "prefer",
+                "decision:",
+                "remember",
+            ]
+            .iter()
+            .any(|m| lower.contains(m));
+            if !marker || !seen.insert(lower.clone()) {
+                continue;
+            }
+            let category = if lower.contains("tercih")
+                || lower.contains("stil")
+                || lower.contains("style")
+                || lower.contains("format")
+            {
+                "style"
+            } else if lower.contains("mimari")
+                || lower.contains("architecture")
+                || lower.contains("pattern")
+                || lower.contains("policy")
+                || lower.contains("katman")
+            {
+                "architecture"
+            } else {
+                "product"
+            };
+            if record_project_decision_with_source_in(spavn_home, cwd, category, line, "auto")
+                .is_ok()
+            {
+                saved += 1;
+            }
+            if saved >= 8 {
+                return saved;
+            }
+        }
+    }
+    saved
+}
+
+pub fn capture_decisions_from_messages(
+    cwd: &str,
+    messages: &[crate::router::ChatMessage],
+) -> usize {
+    capture_decisions_from_messages_in(&crate::config::spavn_dir(), Path::new(cwd), messages)
 }
 
 fn build_workspace_repo_map(cwd: &str, compact: bool) -> String {
@@ -112,20 +626,11 @@ fn build_workspace_repo_map(cwd: &str, compact: bool) -> String {
         }
     }
 
-    // 3. Project-local AGENTS.md or CLAUDE.md if present
-    for rule_file in ["AGENTS.md", "CLAUDE.md"] {
-        let rp = root.join(rule_file);
-        if rp.exists() {
-            if let Ok(content) = fs::read_to_string(&rp) {
-                let snippet: String = content.lines().take(25).collect::<Vec<_>>().join("\n");
-                map.push_str(&format!(
-                    "\n## Project Rules ({})\n{}\n",
-                    rule_file, snippet
-                ));
-                break;
-            }
-        }
-    }
+    // 3. Hierarchical project + user context (AGENTS.md/CLAUDE.md), sticky RULES.md, and the
+    // native `.spavn/rules` rulebook/trigger index. The resolver walks cwd→repo root, expands
+    // `@import` tokens, and keeps the old 25-line cap out of the picture.
+    map.push_str(&build_project_context(cwd, compact));
+    map.push_str(&crate::rules::prompt_section(cwd, compact));
 
     // 4. Spavn Context Pins (`/pin`) and Active Project Goals (`/goal`)
     let pins = crate::spavn_engine::load_pins(cwd);
@@ -356,6 +861,22 @@ pub fn invalidate_system_prompt_cache() {
 /// Sanitisation lives in [`crate::config::sanitize_agent_name`] so the HUD and the prompt cannot
 /// disagree about what the agent is called.
 pub fn build_system_prompt(cwd: &str, compact: bool) -> String {
+    if let Ok(profile) =
+        std::panic::catch_unwind(|| crate::profile::ProjectProfile::load(Path::new(cwd)))
+    {
+        let trust = if profile.scripts_enabled() {
+            "trusted"
+        } else {
+            "UNTRUSTED"
+        };
+        crate::hud::set_project_status_badge(format!(
+            "{} · rules {} · checks {} · ext {}",
+            trust,
+            profile.rule_count,
+            profile.checks.len(),
+            profile.extensions.len()
+        ));
+    }
     build_prompt(
         cwd,
         compact,
@@ -434,6 +955,217 @@ You are **{agent_name}** (`spavn.dev`), an elite autonomous software engineering
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    #[test]
+    fn project_rules_load_beyond_25_lines_and_sticky_rules_are_included() {
+        let dir = std::env::temp_dir().join(format!("spavn-memory-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".spavn")).unwrap();
+        let mut agents = String::from("# Project rules\n");
+        for i in 1..=40 {
+            agents.push_str(&format!("- rule line {i}\n"));
+        }
+        std::fs::write(dir.join("AGENTS.md"), &agents).unwrap();
+        std::fs::write(
+            dir.join(".spavn/RULES.md"),
+            "# Sticky\n- never block the main thread\n",
+        )
+        .unwrap();
+
+        let map = super::build_workspace_repo_map(dir.to_str().unwrap(), false);
+        assert!(
+            map.contains("- rule line 40"),
+            "rules below line 25 must be loaded: {map}"
+        );
+        assert!(
+            map.contains("never block the main thread"),
+            "sticky .spavn/RULES.md must be loaded: {map}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_resolver_walks_ancestors_and_expands_imports() {
+        let base = std::env::temp_dir().join(format!(
+            "spavn-ctx-resolver-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let root = base.join("repo");
+        let child = root.join("packages/app");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".spavn")).unwrap();
+        fs::create_dir_all(&child).unwrap();
+        fs::write(
+            root.join("AGENTS.md"),
+            "ROOT-CTX\n@packages/app/imported.md\n",
+        )
+        .unwrap();
+        fs::write(root.join("packages/app/imported.md"), "IMPORTED-BODY\n").unwrap();
+        fs::write(child.join("AGENTS.md"), "CHILD-CTX\n").unwrap();
+        fs::write(root.join(".spavn/RULES.md"), "ROOT-STICKY\n").unwrap();
+
+        let ctx = super::build_project_context(child.to_str().unwrap(), false);
+        assert!(ctx.contains("ROOT-CTX"), "{ctx}");
+        assert!(ctx.contains("IMPORTED-BODY"), "@import not expanded: {ctx}");
+        assert!(ctx.contains("CHILD-CTX"), "{ctx}");
+        assert!(ctx.contains("ROOT-STICKY"), "{ctx}");
+        let root_pos = ctx.find("ROOT-CTX").unwrap();
+        let child_pos = ctx.find("CHILD-CTX").unwrap();
+        assert!(
+            root_pos < child_pos,
+            "root context must come before child: {ctx}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decision_memory_records_dedups_and_loads_per_project() {
+        let base = std::env::temp_dir().join(format!(
+            "spavn-decisions-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let home = base.join("home");
+        let project = base.join("project");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(project.join(".git")).unwrap();
+        let p1 =
+            super::record_project_decision_in(&home, &project, "style", "Use boring code").unwrap();
+        assert!(p1.exists());
+        let _ = super::record_project_decision_in(&home, &project, "style", "Use boring code");
+        let content = fs::read_to_string(&p1).unwrap();
+        assert_eq!(content.matches("Use boring code").count(), 1, "{content}");
+        super::record_project_decision_in(
+            &home,
+            &project,
+            "architecture",
+            "Policy object for decisions",
+        )
+        .unwrap();
+        super::record_project_decision_in(
+            &home,
+            &project,
+            "product",
+            "Car owner is the primary user",
+        )
+        .unwrap();
+        let loaded = super::load_project_decisions_in(&home, &project, 5000);
+        assert!(loaded.contains("Use boring code"), "{loaded}");
+        assert!(loaded.contains("Policy object for decisions"), "{loaded}");
+        assert!(loaded.contains("Car owner is the primary user"), "{loaded}");
+        assert!(loaded.contains("### Style"), "{loaded}");
+        // Different project gets a separate bank.
+        let other = base.join("other");
+        fs::create_dir_all(other.join(".git")).unwrap();
+        let loaded_other = super::load_project_decisions_in(&home, &other, 5000);
+        assert!(!loaded_other.contains("Use boring code"), "{loaded_other}");
+        assert!(super::record_project_decision_in(&home, &project, "nope", "x").is_err());
+        // New layout: decisions live under projects/<slug>-<hash>/decisions/.
+        assert!(
+            p1.to_string_lossy().contains("/projects/"),
+            "{}",
+            p1.display()
+        );
+        assert!(p1.ends_with("decisions/style.md"), "{}", p1.display());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn same_decision_with_different_source_is_not_duplicated() {
+        let base = std::env::temp_dir().join(format!(
+            "spavn-dedupe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let home = base.join("home");
+        let project = base.join("proj");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(project.join(".git")).unwrap();
+        let p = super::record_project_decision_with_source_in(
+            &home,
+            &project,
+            "style",
+            "Use snake_case for new functions",
+            "user",
+        )
+        .unwrap();
+        super::record_project_decision_with_source_in(
+            &home,
+            &project,
+            "style",
+            "Use snake_case for new functions",
+            "auto",
+        )
+        .unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.contains("Use snake_case for new functions"))
+                .count(),
+            1,
+            "{text}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_memories_bank_is_read_and_migrated_on_write() {
+        let base = std::env::temp_dir().join(format!(
+            "spavn-memory-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let home = base.join("home");
+        let project = base.join("project");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let legacy = super::legacy_project_home_dir(&home, &project);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(
+            legacy.join("architecture.md"),
+            "# Architecture Decisions\n\n- 2026-12-01: Legacy policy object rule\n",
+        )
+        .unwrap();
+        let loaded = super::load_project_decisions_in(&home, &project, 4000);
+        assert!(loaded.contains("Legacy policy object rule"), "{loaded}");
+        let path = super::record_project_decision_with_source_in(
+            &home,
+            &project,
+            "architecture",
+            "New runtime policy",
+            "auto",
+        )
+        .unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(
+            content.contains("Legacy policy object rule"),
+            "migration kept legacy: {content}"
+        );
+        assert!(
+            content.contains("[auto]"),
+            "source attribution missing: {content}"
+        );
+        assert!(content.contains("New runtime policy"), "{content}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn symbol_map_stays_within_budget() {
         // The prompt embeds `~/.spavn/PROFILE.md`, resolved through `spavn_dir()` on every build;
@@ -546,5 +1278,57 @@ mod clip_tests {
     fn clip_is_char_safe() {
         assert_eq!(super::clip("çğüşö", 3), "çğü");
         assert_eq!(super::clip("ab", 10), "ab");
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn msg(role: &str, content: &str) -> crate::router::ChatMessage {
+        crate::router::ChatMessage {
+            role: role.to_string(),
+            content: Some(content.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            thought_signature: None,
+            reasoning_content: None,
+        }
+    }
+
+    #[test]
+    fn captures_durable_decisions_but_ignores_questions_and_chatter() {
+        let home = std::env::temp_dir().join(format!(
+            "spavn-capture-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let project = home.join("proj");
+        fs::create_dir_all(&project).unwrap();
+        let messages = vec![
+            msg("user", "bugün hava güzel"),
+            msg("user", "Asla main thread'de bekleme yapma"),
+            msg("user", "Tercih: minimal stil kullan"),
+            msg("user", "Bunu neden yaptın?"),
+            msg("assistant", "Never do X by the way"),
+        ];
+        let saved = capture_decisions_from_messages_in(&home, &project, &messages);
+        assert_eq!(saved, 2, "only durable user decisions should be captured");
+        let loaded = load_project_decisions_in(&home, &project, 4000);
+        assert!(loaded.contains("main thread"), "{loaded}");
+        assert!(loaded.contains("minimal stil"), "{loaded}");
+        assert!(!loaded.contains("hava güzel"), "{loaded}");
+        assert!(!loaded.contains("Never do X"), "{loaded}");
+        // Re-capturing the same messages is idempotent (same bullet line).
+        let _ = capture_decisions_from_messages_in(&home, &project, &messages);
+        let loaded_again = load_project_decisions_in(&home, &project, 4000);
+        assert_eq!(loaded.matches("main thread").count(), 1);
+        assert_eq!(loaded_again.matches("main thread").count(), 1);
+        let _ = fs::remove_dir_all(&home);
     }
 }

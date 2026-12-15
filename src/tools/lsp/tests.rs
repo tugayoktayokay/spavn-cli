@@ -290,3 +290,101 @@ fn format_warm_diagnostics_filters_errors_and_warnings() {
         "typescript-language-server"
     ));
 }
+
+#[test]
+fn lsp_text_edits_apply_in_reverse_order_with_utf16_columns() {
+    let dir = std::env::temp_dir().join(format!("spavn-lsp-edit-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.ts");
+    fs::write(&file, "const x = 1;\nconst y = 2;\n").unwrap();
+    let edits = vec![
+        json!({
+            "range": {
+                "start": {"line": 0, "character": 6},
+                "end": {"line": 0, "character": 7}
+            },
+            "newText": "value"
+        }),
+        json!({
+            "range": {
+                "start": {"line": 1, "character": 6},
+                "end": {"line": 1, "character": 7}
+            },
+            "newText": "other"
+        }),
+    ];
+    let n = apply_text_edits_to_path(&file, &edits).unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "const value = 1;\nconst other = 2;\n"
+    );
+    // Emoji before edit point: LSP character offsets are UTF-16 code units.
+    fs::write(&file, "// 😀\nconst x = 1;\n").unwrap();
+    let offset = lsp_byte_offset("// 😀\nconst x = 1;\n", 1, 6);
+    assert_eq!(&"// 😀\nconst x = 1;\n"[offset..offset + 1], "x");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_edit_is_confined_to_project_root() {
+    let base = std::env::temp_dir().join(format!(
+        "spavn-lsp-root-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let root = base.join("root");
+    let outside = base.join("outside.txt");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&outside, "secret\n").unwrap();
+    let outside_uri = format!("file://{}", outside.display());
+    let edit = json!({
+        "changes": {
+            outside_uri: [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                "newText": "hacked"
+            }]
+        }
+    });
+    let err = apply_workspace_edit(&edit, &root).unwrap_err();
+    assert!(err.contains("outside project root"), "{err}");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "secret\n");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn workspace_edit_handles_resource_operations() {
+    let root = std::env::temp_dir().join(format!(
+        "spavn-lsp-res-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let created = root.join("new.py");
+    let renamed = root.join("renamed.py");
+    let edit = json!({
+        "documentChanges": [
+            {"kind": "create", "uri": format!("file://{}", created.display())},
+            {"kind": "rename", "oldUri": format!("file://{}", created.display()), "newUri": format!("file://{}", renamed.display())}
+        ]
+    });
+    let msg = apply_workspace_edit(&edit, &root).unwrap();
+    assert!(msg.contains("created"), "{msg}");
+    assert!(msg.contains("renamed"), "{msg}");
+    assert!(renamed.exists());
+    assert!(!created.exists());
+    let delete = json!({
+        "documentChanges": [{"kind": "delete", "uri": format!("file://{}", renamed.display())}]
+    });
+    apply_workspace_edit(&delete, &root).unwrap();
+    assert!(!renamed.exists());
+    let _ = fs::remove_dir_all(&root);
+}

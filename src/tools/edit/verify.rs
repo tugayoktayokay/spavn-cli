@@ -528,6 +528,90 @@ pub fn run_project_verification_gate(cwd: &str, modified_files: &[String]) -> Op
             }
         }
     }
+    if let Some(check_err) = run_project_checks_gate(&root) {
+        return Some(check_err);
+    }
+    None
+}
+
+/// Runs executable checks from `<project>/.spavn/checks/*` (sorted by filename) with a
+/// generous timeout. Unlike the compiler gate, this is project-owned deterministic policy:
+/// a non-zero exit blocks the turn and feeds the tail of the output back to the model.
+fn run_project_checks_gate(cwd_root: &Path) -> Option<String> {
+    let root = crate::rules::find_project_root(cwd_root);
+    if !crate::rules::is_project_trusted_for_execution(&root) {
+        return None;
+    }
+    let dir = root.join(".spavn/checks");
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut scripts: Vec<PathBuf> = fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with('.') || n.ends_with('~'))
+                    .unwrap_or(true)
+        })
+        .collect();
+    scripts.sort();
+    if scripts.is_empty() {
+        return None;
+    }
+    for script in scripts {
+        let name = script
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("check")
+            .to_string();
+        let ext = script
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut cmd = match ext.as_str() {
+            "py" => {
+                let mut c = Command::new("python3");
+                c.arg(&script);
+                c
+            }
+            "sh" | "bash" | "" => {
+                let mut c = Command::new("bash");
+                c.arg(&script);
+                c
+            }
+            _ => Command::new(&script),
+        };
+        cmd.current_dir(&root);
+        match run_command_with_timeout(cmd, 120) {
+            Ok((code, out, err, timed_out)) => {
+                if timed_out {
+                    return Some(format!(
+                        "[SPAVN PROJECT CHECKS GATE]: `.spavn/checks/{}` timed out after 120s. Fix or optimize the check before finishing.",
+                        name
+                    ));
+                }
+                if code != 0 {
+                    let diag = first_n_diagnostic_lines(&out, &err, 30);
+                    return Some(format!(
+                        "[SPAVN PROJECT CHECKS GATE]: `.spavn/checks/{}` failed (exit {}). Fix these failures before finishing:\n{}",
+                        name, code, diag
+                    ));
+                }
+            }
+            Err(e) => {
+                return Some(format!(
+                    "[SPAVN PROJECT CHECKS GATE]: could not run `.spavn/checks/{}`: {}",
+                    name, e
+                ));
+            }
+        }
+    }
     None
 }
 
@@ -919,5 +1003,39 @@ pub(crate) fn run_instant_syntax_check(raw_path: &str, content: &str) -> String 
             }
         }
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn project_checks_gate_blocks_on_nonzero_and_passes_on_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "spavn-checks-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".spavn/checks")).unwrap();
+        let check = dir.join(".spavn/checks/01-unit.sh");
+        fs::write(
+            &check,
+            "#!/usr/bin/env bash\necho check-failure-marker\nexit 3\n",
+        )
+        .unwrap();
+        let err = run_project_verification_gate(dir.to_str().unwrap(), &[])
+            .expect("failing check must produce a gate error");
+        assert!(err.contains("SPAVN PROJECT CHECKS GATE"), "{err}");
+        assert!(err.contains("check-failure-marker"), "{err}");
+        assert!(err.contains("exit 3"), "{err}");
+
+        fs::write(&check, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        assert!(run_project_verification_gate(dir.to_str().unwrap(), &[]).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

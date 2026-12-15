@@ -259,6 +259,10 @@ pub fn tool_definitions() -> Value {
                                 "implementation",
                                 "type_definition",
                                 "workspace_symbol",
+                                "signature_help",
+                                "code_actions",
+                                "formatting",
+                                "rename",
                                 "mcp"
                             ],
                             "description": "LSP or MCP operation to perform"
@@ -270,7 +274,48 @@ pub fn tool_definitions() -> Value {
                         "timeout_sec": { "type": "integer", "description": "Timeout in seconds (e.g. wait time for diagnostics)" },
                         "server": { "type": "string", "description": "MCP server name (for op='mcp')" },
                         "tool": { "type": "string", "description": "MCP tool name (omit to list tools)" },
-                        "arguments": { "type": "object", "description": "MCP JSON arguments" }
+                        "arguments": { "type": "object", "description": "MCP JSON arguments" },
+                        "new_name": { "type": "string", "description": "New symbol name for op='rename'" },
+                        "apply": { "type": "boolean", "description": "Apply returned edits for code_actions/formatting/rename (formatting defaults true, others false)" },
+                        "action_index": { "type": "integer", "description": "Code action index to apply when op='code_actions' and apply=true" },
+                        "tab_size": { "type": "integer", "description": "Formatting tab size (default 4)" },
+                        "insert_spaces": { "type": "boolean", "description": "Formatting: use spaces instead of tabs (default true)" }
+                    },
+                    "required": ["op"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "debug",
+                "description": "Debug Adapter Protocol (DAP) client for configured adapters (`~/.spavn/dap.json` or `.spavn/dap.json`; defaults: gdb, lldb-dap, debugpy). Ops: launch, attach, status, disconnect, set_breakpoints, continue, next, step_in, step_out, pause, threads, stack_trace, scopes, variables, evaluate.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": {
+                            "type": "string",
+                            "enum": [
+                                "launch", "attach", "status", "disconnect",
+                                "set_breakpoints", "continue", "next", "step_in",
+                                "step_out", "pause", "threads", "stack_trace",
+                                "scopes", "variables", "evaluate"
+                            ]
+                        },
+                        "adapter": { "type": "string", "description": "Adapter name from dap.json (default: lldb-dap)" },
+                        "program": { "type": "string", "description": "Program/executable to launch" },
+                        "cwd": { "type": "string", "description": "Program working directory" },
+                        "program_args": { "type": "array", "items": { "type": "string" }, "description": "Arguments passed to the debuggee" },
+                        "stop_on_entry": { "type": "boolean", "description": "Stop at entry point" },
+                        "arguments": { "type": "object", "description": "Adapter-specific launch/attach arguments" },
+                        "path": { "type": "string", "description": "Source file for set_breakpoints" },
+                        "lines": { "type": "array", "items": { "type": "integer" }, "description": "Breakpoint lines" },
+                        "line": { "type": "integer", "description": "Single breakpoint line" },
+                        "thread_id": { "type": "integer", "description": "DAP thread id (default 1)" },
+                        "frame_id": { "type": "integer", "description": "Stack frame id for evaluate/scopes" },
+                        "variables_reference": { "type": "integer", "description": "Scope/variable reference for variables" },
+                        "expression": { "type": "string", "description": "Expression for evaluate" },
+                        "wait_stopped": { "type": "boolean", "description": "For continue: wait for next stopped event up to 5s" }
                     },
                     "required": ["op"]
                 }
@@ -455,7 +500,46 @@ pub fn tool_definitions_for_turn_with_session(
     user_prompt: &str,
     unlocked_local_tools: &mut std::collections::BTreeSet<String>,
 ) -> Value {
-    let base = tool_definitions_for_phase(phase);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    tool_definitions_for_turn_with_session_in(
+        phase,
+        is_local,
+        user_prompt,
+        unlocked_local_tools,
+        &cwd,
+    )
+}
+
+/// Same as [`tool_definitions_for_turn_with_session`] but resolves project
+/// extensions from an explicit workspace directory (spavn's process cwd is not
+/// necessarily the project root).
+pub fn tool_definitions_for_turn_with_session_in(
+    phase: crate::spavn_engine::AgentPhase,
+    is_local: bool,
+    user_prompt: &str,
+    unlocked_local_tools: &mut std::collections::BTreeSet<String>,
+    cwd: &std::path::Path,
+) -> Value {
+    let mut base = tool_definitions_for_phase(phase);
+    let ext_tools = crate::hooks::extension_tool_definitions(cwd);
+    if !ext_tools.is_empty() {
+        if let Value::Array(items) = &mut base {
+            for tool in ext_tools {
+                let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let exists = items.iter().any(|it| {
+                    it.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        == Some(name)
+                });
+                if !exists {
+                    items.push(json!({"type": "function", "function": tool}));
+                }
+            }
+        }
+    }
     if !is_local {
         return base;
     }
@@ -512,6 +596,13 @@ pub fn tool_definitions_for_turn_with_session(
     {
         unlocked_local_tools.insert("archive".to_string());
     }
+    if lower.contains("debug")
+        || lower.contains("dap")
+        || lower.contains("breakpoint")
+        || lower.contains("debugger")
+    {
+        unlocked_local_tools.insert("debug".to_string());
+    }
 
     if let Value::Array(items) = base {
         let filtered: Vec<Value> = items
@@ -525,7 +616,7 @@ pub fn tool_definitions_for_turn_with_session(
                 let keep = match name {
                     "read" | "edit" | "write" | "bash" | "search" | "glob" | "find" | "lsp"
                     | "web" | "memory" => true,
-                    "skill" | "subagent" | "ast_grep" | "eval" | "browser" | "archive" => {
+                    "skill" | "subagent" | "ast_grep" | "eval" | "browser" | "archive" | "debug" => {
                         unlocked_local_tools.contains(name)
                     }
                     "ask" => false,
