@@ -746,6 +746,7 @@ mod linux {
     use x11rb::protocol::xproto::{self, ConnectionExt as _};
     use x11rb::protocol::xtest::{self, ConnectionExt as _};
     use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
 
     fn connect() -> Result<(RustConnection, usize), String> {
         let (conn, screen) =
@@ -950,14 +951,11 @@ mod linux {
             Err(e) => return format!("computer move failed: {e}"),
         };
         let root = root(&conn, screen);
-        match conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x as i16, y as i16) {
-            Ok(cookie) => {
-                let _ = cookie;
-                let _ = conn.sync();
-                format!("Moved pointer to ({x:.0}, {y:.0}).")
-            }
-            Err(e) => format!("computer move failed: {e}"),
+        if let Err(e) = conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x as i16, y as i16) {
+            return format!("computer move failed: {e}");
         }
+        let _ = conn.sync();
+        format!("Moved pointer to ({x:.0}, {y:.0}).")
     }
 
     pub(super) fn scroll(dx: i64, dy: i64) -> String {
