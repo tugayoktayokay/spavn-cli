@@ -1,25 +1,90 @@
-//! Desktop automation tool (`computer`) for macOS hosts.
+//! Desktop automation tool (`computer`).
 //!
-//! Ops: `screenshot`, `type`, `key`, `click`, `move`, `scroll`, `paste`.
-//! Uses native macOS binaries (`screencapture`, `osascript`, `cliclick` when present);
-//! everywhere else returns an explicit unsupported error rather than pretending.
+//! On macOS input is injected natively with CoreGraphics `CGEvent` (no `cliclick` or
+//! `osascript` dependency): mouse move/click/scroll, Unicode typing, key codes and modifier
+//! flags — the same approach OMP's desktop backend uses. Screenshots use the built-in
+//! `screencapture` helper. Other platforms return an explicit unsupported error.
 
 use super::*;
 
-fn apple_script_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+pub(crate) fn exec_computer(_ctx: &mut ToolContext, args: &Value) -> String {
+    let op = get_str_alias(args, &["op", "action", "command"])
+        .trim()
+        .to_ascii_lowercase();
+    let op = if op.is_empty() {
+        "screenshot".to_string()
+    } else {
+        op
+    };
+    match op.as_str() {
+        "screenshot" | "screencapture" | "capture" => screenshot(args),
+        "type" | "text" => {
+            let text = get_str_alias(args, &["text", "value", "input"]);
+            if text.is_empty() {
+                return "computer error: op='type' requires `text`.".to_string();
+            }
+            platform_type(text)
+        }
+        "key" | "press" => {
+            let key = get_str_alias(args, &["key", "keys", "name"]);
+            if key.is_empty() {
+                return "computer error: op='key' requires `key` (e.g. return, tab, esc)."
+                    .to_string();
+            }
+            let mods: Vec<String> = args
+                .get("modifiers")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            platform_key(key.trim(), &mods)
+        }
+        "click" | "double_click" | "right_click" => {
+            let Some((x, y)) = parse_point(args) else {
+                return "computer error: op='click' requires numeric `x` and `y`.".to_string();
+            };
+            platform_click(x as f64, y as f64, &op)
+        }
+        "move" => {
+            let Some((x, y)) = parse_point(args) else {
+                return "computer error: op='move' requires numeric `x` and `y`.".to_string();
+            };
+            platform_move(x as f64, y as f64)
+        }
+        "scroll" => {
+            let dy = args
+                .get("dy")
+                .or_else(|| args.get("amount"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let dx = args.get("dx").and_then(Value::as_i64).unwrap_or(0);
+            if dx == 0 && dy == 0 {
+                return "computer error: op='scroll' requires nonzero `dy` or `dx`.".to_string();
+            }
+            platform_scroll(dx, dy)
+        }
+        "paste" => {
+            let text = get_str_alias(args, &["text", "value"]);
+            if text.is_empty() {
+                return "computer error: op='paste' requires `text`.".to_string();
+            }
+            platform_paste(text)
+        }
+        other => format!(
+            "computer error: unknown op `{other}`. Supported: screenshot, type, key, click, double_click, right_click, move, scroll, paste."
+        ),
+    }
 }
 
-fn osa(script: &str) -> Result<String, String> {
-    let out = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .map_err(|e| format!("osascript unavailable: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+fn parse_point(args: &Value) -> Option<(i64, i64)> {
+    let x = args.get("x").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })?;
+    let y = args.get("y").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })?;
+    Some((x, y))
 }
 
 fn screenshot_path(args: &Value) -> PathBuf {
@@ -36,190 +101,311 @@ fn screenshot_path(args: &Value) -> PathBuf {
         .join(format!("computer-{stamp}.png"))
 }
 
-fn parse_point(args: &Value) -> Option<(i64, i64)> {
-    let x = args.get("x").and_then(|v| {
-        v.as_i64()
-            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-    })?;
-    let y = args.get("y").and_then(|v| {
-        v.as_i64()
-            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-    })?;
-    Some((x, y))
+fn screenshot(args: &Value) -> String {
+    let path = screenshot_path(args);
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return format!("computer error: could not create screenshot dir: {e}");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match Command::new("screencapture").arg("-x").arg(&path).output() {
+            Ok(o) if o.status.success() => format!("Screenshot saved: {}", path.display()),
+            Ok(o) => format!(
+                "computer screenshot failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => format!("computer screenshot failed: {e}"),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        "computer screenshot is not implemented on this platform in this build".to_string()
+    }
 }
 
-fn run_cliclick(cmd: &str) -> Result<String, String> {
-    let out = Command::new("cliclick")
-        .arg(cmd)
-        .output()
-        .map_err(|e| format!("cliclick unavailable ({e}); install with `brew install cliclick`"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+#[cfg(target_os = "macos")]
+mod native {
+    use super::*;
+    use std::ffi::c_void;
+    use std::process::Stdio;
+
+    type CGEventRef = *mut c_void;
+    type CGEventSourceRef = *mut c_void;
+
+    #[repr(C)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
     }
-    Ok("ok".to_string())
+
+    const MOUSE_MOVED: u32 = 5;
+    const LEFT_DOWN: u32 = 1;
+    const LEFT_UP: u32 = 2;
+    const RIGHT_DOWN: u32 = 3;
+    const RIGHT_UP: u32 = 4;
+    const SCROLL_LINE: u32 = 1;
+
+    const FLAG_SHIFT: u64 = 1 << 17;
+    const FLAG_CONTROL: u64 = 1 << 18;
+    const FLAG_OPTION: u64 = 1 << 19;
+    const FLAG_COMMAND: u64 = 1 << 20;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn CGEventCreateMouseEvent(
+            source: CGEventSourceRef,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> CGEventRef;
+        fn CGEventCreateKeyboardEvent(
+            source: CGEventSourceRef,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> CGEventRef;
+        fn CGEventCreateScrollWheelEvent2(
+            source: CGEventSourceRef,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
+        ) -> CGEventRef;
+        fn CGEventPost(tap: u32, event: CGEventRef);
+        fn CGEventSetFlags(event: CGEventRef, flags: u64);
+        fn CGEventKeyboardSetUnicodeString(
+            event: CGEventRef,
+            length: usize,
+            unicode_string: *const u16,
+        );
+        fn CFRelease(cf: *mut c_void);
+    }
+
+    fn post_mouse(mouse_type: u32, x: f64, y: f64, button: u32) {
+        unsafe {
+            let ev =
+                CGEventCreateMouseEvent(std::ptr::null_mut(), mouse_type, CGPoint { x, y }, button);
+            if !ev.is_null() {
+                CGEventPost(0, ev);
+                CFRelease(ev);
+            }
+        }
+    }
+
+    fn post_key(code: u16, down: bool, flags: u64) {
+        unsafe {
+            let ev = CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, down);
+            if !ev.is_null() {
+                if flags != 0 {
+                    CGEventSetFlags(ev, flags);
+                }
+                CGEventPost(0, ev);
+                CFRelease(ev);
+            }
+        }
+    }
+
+    fn modifier_flags(mods: &[String]) -> u64 {
+        let mut flags = 0u64;
+        for m in mods {
+            flags |= match m.trim().to_ascii_lowercase().as_str() {
+                "shift" => FLAG_SHIFT,
+                "control" | "ctrl" => FLAG_CONTROL,
+                "option" | "alt" => FLAG_OPTION,
+                "command" | "cmd" | "meta" | "super" => FLAG_COMMAND,
+                _ => 0,
+            };
+        }
+        flags
+    }
+
+    fn key_code(name: &str) -> Option<u16> {
+        let lower = name.to_ascii_lowercase();
+        if let Ok(code) = lower.parse::<u16>() {
+            return Some(code);
+        }
+        Some(match lower.as_str() {
+            "return" | "enter" => 36,
+            "tab" => 48,
+            "space" => 49,
+            "delete" | "backspace" => 51,
+            "escape" | "esc" => 53,
+            "home" => 115,
+            "end" => 119,
+            "pageup" => 116,
+            "pagedown" => 121,
+            "left" | "arrowleft" => 123,
+            "right" | "arrowright" => 124,
+            "down" | "arrowdown" => 125,
+            "up" | "arrowup" => 126,
+            "f1" => 122,
+            "f2" => 120,
+            "f3" => 99,
+            "f4" => 118,
+            "f5" => 96,
+            "f6" => 97,
+            "f7" => 98,
+            "f8" => 100,
+            "f9" => 101,
+            "f10" => 109,
+            "f11" => 103,
+            "f12" => 111,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn type_text(text: &str) -> String {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            for chunk in utf16.chunks(20) {
+                let down = CGEventCreateKeyboardEvent(std::ptr::null_mut(), 0, true);
+                if down.is_null() {
+                    return "computer type failed: CGEventCreateKeyboardEvent returned null"
+                        .to_string();
+                }
+                CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                CGEventPost(0, down);
+                CFRelease(down);
+                let up = CGEventCreateKeyboardEvent(std::ptr::null_mut(), 0, false);
+                if !up.is_null() {
+                    CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                    CGEventPost(0, up);
+                    CFRelease(up);
+                }
+            }
+        }
+        format!("Typed {} character(s).", text.chars().count())
+    }
+
+    pub(super) fn key(name: &str, mods: &[String]) -> String {
+        let Some(code) = key_code(name) else {
+            return format!(
+                "computer error: unknown key `{name}` (use a name like return/tab/esc or a numeric key code)."
+            );
+        };
+        let flags = modifier_flags(mods);
+        post_key(code, true, flags);
+        post_key(code, false, flags);
+        format!("Pressed key: {name}")
+    }
+
+    pub(super) fn click(x: f64, y: f64, op: &str) -> String {
+        post_mouse(MOUSE_MOVED, x, y, 0);
+        match op {
+            "right_click" => {
+                post_mouse(RIGHT_DOWN, x, y, 1);
+                post_mouse(RIGHT_UP, x, y, 1);
+                format!("Right-clicked at ({x:.0}, {y:.0}).")
+            }
+            "double_click" => {
+                for _ in 0..2 {
+                    post_mouse(LEFT_DOWN, x, y, 0);
+                    post_mouse(LEFT_UP, x, y, 0);
+                }
+                format!("Double-clicked at ({x:.0}, {y:.0}).")
+            }
+            _ => {
+                post_mouse(LEFT_DOWN, x, y, 0);
+                post_mouse(LEFT_UP, x, y, 0);
+                format!("Clicked at ({x:.0}, {y:.0}).")
+            }
+        }
+    }
+
+    pub(super) fn r#move(x: f64, y: f64) -> String {
+        post_mouse(MOUSE_MOVED, x, y, 0);
+        format!("Moved pointer to ({x:.0}, {y:.0}).")
+    }
+
+    pub(super) fn scroll(dx: i64, dy: i64) -> String {
+        let dx = dx.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let dy = dy.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        unsafe {
+            let ev =
+                CGEventCreateScrollWheelEvent2(std::ptr::null_mut(), SCROLL_LINE, 2, dy, dx, 0);
+            if !ev.is_null() {
+                CGEventPost(0, ev);
+                CFRelease(ev);
+            }
+        }
+        format!("Scrolled dx={dx} dy={dy}.")
+    }
+
+    pub(super) fn paste(text: &str) -> String {
+        let mut child = match Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+            Ok(c) => c,
+            Err(e) => return format!("computer paste failed: pbcopy unavailable: {e}"),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write as _;
+            if stdin.write_all(text.as_bytes()).is_err() {
+                return "computer paste failed: could not write clipboard".to_string();
+            }
+        }
+        if let Ok(status) = child.wait() {
+            if !status.success() {
+                return "computer paste failed: pbcopy exited non-zero".to_string();
+            }
+        }
+        // Cmd+V
+        let v_code = 9u16;
+        post_key(v_code, true, FLAG_COMMAND);
+        post_key(v_code, false, FLAG_COMMAND);
+        "Pasted text via native clipboard + CGEvent Cmd+V.".to_string()
+    }
 }
 
-pub(crate) fn exec_computer(_ctx: &mut ToolContext, args: &Value) -> String {
-    let op = get_str_alias(args, &["op", "action", "command"])
-        .trim()
-        .to_ascii_lowercase();
-    let op = if op.is_empty() {
-        "screenshot".to_string()
-    } else {
-        op
-    };
-    match op.as_str() {
-        "screenshot" | "screencapture" | "capture" => {
-            let path = screenshot_path(args);
-            if let Some(parent) = path.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    return format!("computer error: could not create screenshot dir: {e}");
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let out = Command::new("screencapture")
-                    .arg("-x")
-                    .arg(&path)
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() => {
-                        format!("Screenshot saved: {}", path.display())
-                    }
-                    Ok(o) => format!(
-                        "computer screenshot failed: {}",
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    ),
-                    Err(e) => format!("computer screenshot failed: {e}"),
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = path;
-                "computer screenshot is only implemented on macOS".to_string()
-            }
-        }
-        "type" | "text" => {
-            let text = get_str_alias(args, &["text", "value", "input"]);
-            if text.is_empty() {
-                return "computer error: op='type' requires `text`.".to_string();
-            }
-            let script = format!(
-                "tell application \"System Events\" to keystroke \"{}\"",
-                apple_script_string(text)
-            );
-            match osa(&script) {
-                Ok(_) => format!("Typed {} character(s).", text.chars().count()),
-                Err(e) => format!("computer type failed: {e}"),
-            }
-        }
-        "key" | "press" => {
-            let key = get_str_alias(args, &["key", "keys", "name"]);
-            if key.is_empty() {
-                return "computer error: op='key' requires `key` (e.g. return, tab, esc or key code)."
-                    .to_string();
-            }
-            let script = if let Ok(code) = key.trim().parse::<u32>() {
-                format!("tell application \"System Events\" to key code {code}")
-            } else {
-                let name = match key.trim().to_ascii_lowercase().as_str() {
-                    "enter" => "return",
-                    "escape" => "esc",
-                    "space" => "space",
-                    "tab" => "tab",
-                    "backspace" => "delete",
-                    "up" | "down" | "left" | "right" => "arrow",
-                    _ => key.trim(),
-                };
-                let modifiers: Vec<String> = args
-                    .get("modifiers")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let using = if modifiers.is_empty() {
-                    String::new()
-                } else {
-                    format!(" using {{{} down}}", modifiers.join(" down, "))
-                };
-                format!(
-                    "tell application \"System Events\" to key \"{}\"{}",
-                    apple_script_string(name),
-                    using
-                )
-            };
-            match osa(&script) {
-                Ok(_) => format!("Pressed key: {key}"),
-                Err(e) => format!("computer key failed: {e}"),
-            }
-        }
-        "click" | "double_click" | "right_click" => {
-            let Some((x, y)) = parse_point(args) else {
-                return "computer error: op='click' requires numeric `x` and `y`.".to_string();
-            };
-            let verb = match op.as_str() {
-                "double_click" => "dc",
-                "right_click" => "rc",
-                _ => "c",
-            };
-            match run_cliclick(&format!("{verb}:{x},{y}")) {
-                Ok(_) => format!("Clicked at ({x}, {y})."),
-                Err(e) => format!("computer click failed: {e}"),
-            }
-        }
-        "move" => {
-            let Some((x, y)) = parse_point(args) else {
-                return "computer error: op='move' requires numeric `x` and `y`.".to_string();
-            };
-            match run_cliclick(&format!("m:{x},{y}")) {
-                Ok(_) => format!("Moved pointer to ({x}, {y})."),
-                Err(e) => format!("computer move failed: {e}"),
-            }
-        }
-        "scroll" => {
-            let dy = args
-                .get("dy")
-                .or_else(|| args.get("amount"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let dx = args.get("dx").and_then(Value::as_i64).unwrap_or(0);
-            let mut cmds = Vec::new();
-            if dy != 0 {
-                cmds.push(format!("{}:{}", if dy < 0 { "wu" } else { "wd" }, dy.abs()));
-            }
-            if dx != 0 {
-                cmds.push(format!("{}:{}", if dx < 0 { "wl" } else { "wr" }, dx.abs()));
-            }
-            if cmds.is_empty() {
-                return "computer error: op='scroll' requires nonzero `dy` or `dx`.".to_string();
-            }
-            match run_cliclick(&cmds.join(" ")) {
-                Ok(_) => format!("Scrolled dx={dx} dy={dy}."),
-                Err(e) => format!("computer scroll failed: {e}"),
-            }
-        }
-        "paste" => {
-            let text = get_str_alias(args, &["text", "value"]);
-            if text.is_empty() {
-                return "computer error: op='paste' requires `text`.".to_string();
-            }
-            let escaped = apple_script_string(text);
-            let script = format!(
-                "set the clipboard to \"{escaped}\"\ntell application \"System Events\" to keystroke \"v\" using command down"
-            );
-            match osa(&script) {
-                Ok(_) => "Pasted text via clipboard.".to_string(),
-                Err(e) => format!("computer paste failed: {e}"),
-            }
-        }
-        other => format!(
-            "computer error: unknown op `{other}`. Supported: screenshot, type, key, click, double_click, right_click, move, scroll, paste."
-        ),
-    }
+#[cfg(target_os = "macos")]
+fn platform_type(text: &str) -> String {
+    native::type_text(text)
+}
+#[cfg(target_os = "macos")]
+fn platform_key(key: &str, mods: &[String]) -> String {
+    native::key(key, mods)
+}
+#[cfg(target_os = "macos")]
+fn platform_click(x: f64, y: f64, op: &str) -> String {
+    native::click(x, y, op)
+}
+#[cfg(target_os = "macos")]
+fn platform_move(x: f64, y: f64) -> String {
+    native::r#move(x, y)
+}
+#[cfg(target_os = "macos")]
+fn platform_scroll(dx: i64, dy: i64) -> String {
+    native::scroll(dx, dy)
+}
+#[cfg(target_os = "macos")]
+fn platform_paste(text: &str) -> String {
+    native::paste(text)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_type(_text: &str) -> String {
+    "computer input is not implemented on this platform in this build".to_string()
+}
+#[cfg(not(target_os = "macos"))]
+fn platform_key(_key: &str, _mods: &[String]) -> String {
+    "computer input is not implemented on this platform in this build".to_string()
+}
+#[cfg(not(target_os = "macos"))]
+fn platform_click(_x: f64, _y: f64, _op: &str) -> String {
+    "computer input is not implemented on this platform in this build".to_string()
+}
+#[cfg(not(target_os = "macos"))]
+fn platform_move(_x: f64, _y: f64) -> String {
+    "computer input is not implemented on this platform in this build".to_string()
+}
+#[cfg(not(target_os = "macos"))]
+fn platform_scroll(_dx: i64, _dy: i64) -> String {
+    "computer input is not implemented on this platform in this build".to_string()
+}
+#[cfg(not(target_os = "macos"))]
+fn platform_paste(_text: &str) -> String {
+    "computer input is not implemented on this platform in this build".to_string()
 }
 
 #[cfg(test)]
@@ -227,10 +413,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn apple_script_escaping_and_points() {
-        assert_eq!(apple_script_string("a\"b\\c"), "a\\\"b\\\\c");
+    fn parses_points_and_unknown_ops_are_explicit() {
         let v = json!({"x": "12", "y": 34});
         assert_eq!(parse_point(&v), Some((12, 34)));
         assert_eq!(parse_point(&json!({"x": 1})), None);
+        let mut ctx = ToolContext::new(
+            AccessMode::Sovereign,
+            "local".to_string(),
+            std::env::temp_dir(),
+            crate::spavn_engine::AgentPhase::Code,
+        );
+        let out = exec_computer(&mut ctx, &json!({"op": "definitely-not-an-op"}));
+        assert!(out.contains("unknown op"), "{out}");
     }
 }

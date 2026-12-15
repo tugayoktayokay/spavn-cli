@@ -195,6 +195,29 @@ pub fn post_json(
     )
 }
 
+/// Same as [`post_json`] but returns the raw response body (e.g. audio/image bytes).
+pub fn post_json_bytes(
+    url: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+    timeout_secs: u64,
+) -> Result<(u16, Vec<u8>), String> {
+    let agent = agent_with_timeout(timeout_secs);
+    let mut request = agent.post(url).header("Content-Type", "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let mut response = request.send(body).map_err(|e| e.to_string())?;
+    let status = response.status().as_u16();
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_HTTP_BODY_BYTES)
+        .read_to_vec()
+        .map_err(|e| e.to_string())?;
+    Ok((status, bytes))
+}
+
 /// Form POST to a public host; DNS is pinned like [`get_text_public`]. No redirects are followed.
 pub fn post_form_public(
     url: &str,

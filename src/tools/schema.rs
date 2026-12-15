@@ -417,7 +417,7 @@ pub fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "computer",
-                "description": "Desktop automation (macOS): screenshot, type text, send keys, click/move/scroll, paste. Uses screencapture, osascript and cliclick when available.",
+                "description": "Desktop automation (macOS): screenshot, Unicode typing, keys/modifiers, click/move/scroll, paste. Mouse/keyboard input uses native CoreGraphics CGEvent (no external cliclick/osascript); screenshots use macOS screencapture.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -439,14 +439,17 @@ pub fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "tts",
-                "description": "Text-to-speech (macOS `say`). Optionally writes audio to `path` (AIFF) instead of speaking aloud.",
+                "description": "Text-to-speech. Uses an OpenAI-compatible /audio/speech endpoint (SPAVN_TTS_API_KEY or OPENAI_API_KEY; base URL from SPAVN_TTS_API_URL / OPENAI_BASE_URL / OPENAI_API_BASE) and saves audio to `path`; on macOS falls back to `say` when the API is unavailable.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "text": { "type": "string", "description": "Text to speak" },
-                        "voice": { "type": "string", "description": "Voice name (e.g. Samantha)" },
-                        "rate": { "type": "integer", "description": "Words per minute" },
-                        "path": { "type": "string", "description": "Optional output file path" }
+                        "voice": { "type": "string", "description": "Voice name (e.g. alloy, or a macOS say voice)" },
+                        "model": { "type": "string", "description": "Speech model (default tts-1)" },
+                        "format": { "type": "string", "description": "Audio format: mp3, wav, opus, aac, flac (default from output extension or mp3)" },
+                        "rate": { "type": "integer", "description": "Words per minute (macOS say fallback)" },
+                        "path": { "type": "string", "description": "Optional output file path" },
+                        "output_path": { "type": "string", "description": "Alias for path" }
                     },
                     "required": ["text"]
                 }

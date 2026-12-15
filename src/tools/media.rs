@@ -46,12 +46,104 @@ pub(crate) fn exec_tts(_ctx: &mut ToolContext, args: &Value) -> String {
     }
     let voice = get_str_alias(args, &["voice"]);
     let rate = args.get("rate").and_then(Value::as_u64).unwrap_or(0);
-    let raw_path = get_str_alias(args, &["path", "file", "output"]);
+    let raw_path = get_str_alias(args, &["path", "file", "output", "output_path"]);
     let path = if raw_path.trim().is_empty() {
         None
     } else {
         Some(expand_tilde(raw_path.trim()))
     };
+
+    // Cloud speech models first (OMP parity: OpenAI-compatible /audio/speech).
+    let api_key = std::env::var("SPAVN_TTS_API_KEY")
+        .or_else(|_| std::env::var("OPENAI_API_KEY"))
+        .unwrap_or_default();
+    let mut cloud_error: Option<String> = None;
+    if !api_key.trim().is_empty() {
+        let base = std::env::var("SPAVN_TTS_API_URL")
+            .or_else(|_| std::env::var("OPENAI_BASE_URL"))
+            .or_else(|_| std::env::var("OPENAI_API_BASE"))
+            .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+        let url = format!("{}/audio/speech", base.trim_end_matches('/'));
+        let model = args
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("tts-1");
+        let voice_name = if voice.trim().is_empty() {
+            "alloy"
+        } else {
+            voice.trim()
+        };
+        let out_path = path.clone().unwrap_or_else(|| {
+            crate::config::spavn_dir().join("tts").join(format!(
+                "speech-{}.mp3",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ))
+        });
+        let format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                out_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| "mp3".to_string());
+        let body = json!({
+            "model": model,
+            "input": text,
+            "voice": voice_name,
+            "response_format": format,
+        });
+        let auth = format!("Bearer {}", api_key.trim());
+        match crate::http::post_json_bytes(
+            &url,
+            &body.to_string(),
+            &[("Authorization", auth.as_str())],
+            120,
+        ) {
+            Ok((status, bytes)) if (200..300).contains(&status) => {
+                if let Some(parent) = out_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&out_path, bytes) {
+                    Ok(()) => {
+                        return format!(
+                            "TTS saved: {} (model={}, voice={}, format={})",
+                            out_path.display(),
+                            model,
+                            voice_name,
+                            format
+                        )
+                    }
+                    Err(e) => {
+                        cloud_error = Some(format!("tts write failed: {e}"));
+                    }
+                }
+            }
+            Ok((status, bytes)) => {
+                cloud_error = Some(format!(
+                    "tts API error ({status}): {}",
+                    String::from_utf8_lossy(&bytes)
+                        .chars()
+                        .take(400)
+                        .collect::<String>()
+                ));
+            }
+            Err(e) => {
+                cloud_error = Some(format!("tts HTTP error: {e}"));
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(err) = cloud_error {
+        return err;
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -74,8 +166,21 @@ pub(crate) fn exec_tts(_ctx: &mut ToolContext, args: &Value) -> String {
                 Some(p) => format!("TTS saved: {}", p.display()),
                 None => format!("Spoke {} character(s).", text.chars().count()),
             },
-            Ok(o) => format!("tts failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
-            Err(e) => format!("tts unavailable (`say`): {e}"),
+            Ok(o) => format!(
+                "tts failed: {}{}",
+                String::from_utf8_lossy(&o.stderr).trim(),
+                cloud_error
+                    .as_deref()
+                    .map(|e| format!(" (cloud: {e})"))
+                    .unwrap_or_default()
+            ),
+            Err(e) => format!(
+                "tts unavailable (`say`): {e}{}",
+                cloud_error
+                    .as_deref()
+                    .map(|c| format!(" (cloud: {c})"))
+                    .unwrap_or_default()
+            ),
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -147,7 +252,7 @@ pub(crate) fn exec_generate_image(_ctx: &mut ToolContext, args: &Value) -> Strin
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let raw_path = get_str_alias(args, &["path", "file", "output"]);
+    let raw_path = get_str_alias(args, &["path", "file", "output", "output_path"]);
     let mut saved = Vec::new();
     for (i, item) in data.iter().enumerate() {
         let bytes = if let Some(url) = item.get("url").and_then(Value::as_str) {
