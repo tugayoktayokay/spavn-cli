@@ -10,6 +10,10 @@
 //! - defaults to threshold 5 and exempts idle polling tools like `wait`;
 //! - keeps re-detecting past the threshold (a corrective redirect every turn) instead of firing
 //!   only once.
+//!
+//! Spavn adaptations: there is no structured `noop` flag or `exemptionAlias` on spavn tool
+//! results, so idle-poll detection uses known wait/no-pending result strings; the corrective is
+//! injected as a user message rather than OMP's `custom` message role.
 
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -119,7 +123,8 @@ impl ToolCallLoopGuard {
     }
 
     pub(crate) fn omp_default() -> Self {
-        Self::new(5, ["wait", "vibe_wait", "job"])
+        // Matches OMP DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS = ["wait", "vibe_wait"].
+        Self::new(5, ["wait", "vibe_wait"])
     }
 
     fn reset(&mut self) {
