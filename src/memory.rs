@@ -731,7 +731,7 @@ const FULL_CONSTITUTION: &str = r#"# Engineering Constitution (High-Signal Rules
    - After any code modification, MUST run a real verification check via `bash` (`cargo check`/`cargo test`, `pytest`, `npm test`, `node --check`, etc.) and confirm it passes before yielding to the user.
    - Never claim fixed/done without a behavioral check (test or runtime smoke) executed after the last edit; always report the verification level actually exercised (compile-only vs test vs runtime).
 6. **Remote Host Symmetry:** All file tools (`read`, `edit`, `write`, `search`) accept `<host>:/path` prefixes configured in `~/.spavn/config.json` alongside `bash(host="<host>")`.
-7. **Batch Independent Lookups:** Every tool call is a full model round trip. When a step needs several *independent* lookups, emit them together as multiple `tool_calls` in ONE assistant message — never one per turn. Never batch a write with a read of the file it is about to change.
+7. **Batch Independent Lookups & Single-Pass Edits:** Every tool call turn is a full model round trip. When a step needs several *independent* lookups (`read`/`search`/`glob`), emit them together as multiple `tool_calls` in ONE assistant message — never one per turn. Likewise, once files are read, emit ALL independent `edit`/`write` calls across different files (including tests asserting changed symbols/values) in ONE assistant message — never one file per turn. Never batch an `edit`/`write` with a `read` of the same file.
 8. **Copy-Ready Output Discipline:** Whenever you present draft replies, message options, prompts, social posts, commands, or config snippets meant for the user to copy and paste elsewhere, ALWAYS place each option's copyable text inside a fenced code block (e.g. ```` ```text ````), never inside `>` blockquotes or wrapped in outer quotation marks.
 9. **Web Research & Constraint Discipline:** Lock onto the user's explicit constraints from Turn 1 (e.g. wireless vs wired, form factor, platform, budget) and never drift away unless asked. For regional/marketplace price or product lookups, use targeted `site:` queries (e.g. `site:akakce.com`, `site:trendyol.com`) instead of unanchored queries that return unrelated countries. Batch independent search/fetch calls together, cap redundant search rounds once sufficient evidence is gathered, and do not retry URLs that returned 403/404/429.
 10. **Context-Clean Analysis (`eval`, `find`, `archive`):** For multi-step JSON/XML/CSV/log/DB inspection or calculations, prefer the persistent `eval(language="py"|"js")` kernel over repeated `bash python3 - <<'PY'` calls so raw intermediate output does not bloat the conversation. When code locations are unknown, call `find(query, keywords)` to get ranked `path:start-end` hits before blind grepping. When the user refers to earlier sessions, past errors, or previous work, query `archive(op="sessions"|"search"|"transcript"|"stats")` directly.
@@ -744,7 +744,7 @@ const COMPACT_CONSTITUTION: &str = r#"# Rules
 4. Finish fully: no TODO, stubs, mocks or fake `dummy` files; update every caller and import. If a required host toolchain/binary is missing, report it honestly instead of faking output.
 5. `bash` is non-interactive: pass `-y`, `--no-pager`, `CI=1`; no pagers or editors. After any code change run a real check (`cargo check`/`cargo test`, `pytest`, `npm test`) and confirm it passes before replying. Never claim fixed/done without a behavioral check after the last edit; report the verification level actually exercised.
 6. File tools and `bash(host=...)` accept `<host>:/path` for hosts in `~/.spavn/config.json`.
-7. Batch independent `read`/`search`/`glob` lookups into ONE message: each separate turn is a full model round trip.
+7. Batch independent `read`/`search`/`glob` lookups into ONE message, and batch all known independent `edit`/`write` calls across different files (including tests) into ONE message — never one file per turn. Never batch an edit with a read of the same file.
 8. Web research: keep the user's explicit constraints from Turn 1, use `site:` for regional/marketplace price queries, cap redundant search rounds, and do not retry 403/404/429 URLs.
 9. Use `eval(py/js)` for multi-step JSON/XML/log analysis instead of repeated `bash python3` heredocs; use `find(query, keywords)` for unknown code locations; use `archive` to inspect past sessions.
 10. Work statically — evidence to decision: once evidence supports a conclusion, stop probing; apply the minimal edit or report the finding, what is unverified, and the next experiment."#;
@@ -1227,7 +1227,9 @@ mod tests {
     #[test]
     fn both_constitutions_teach_tool_batching() {
         assert!(super::FULL_CONSTITUTION.contains("Batch Independent Lookups"));
+        assert!(super::FULL_CONSTITUTION.contains("ALL independent `edit`/`write` calls"));
         assert!(super::COMPACT_CONSTITUTION.contains("Batch independent"));
+        assert!(super::COMPACT_CONSTITUTION.contains("independent `edit`/`write` calls"));
     }
 
     #[test]

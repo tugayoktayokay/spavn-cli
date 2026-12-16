@@ -21,7 +21,7 @@ pub mod worktree;
 /// Local-model context guard: max read-only file reads executed per agent turn. Beyond this
 /// budget the turn stops dispatching reads and asks the model to analyze what it already
 /// gathered, avoiding local KV-cache prefill stalls on huge parallel reads.
-pub const LOCAL_READ_BUDGET: usize = 5;
+pub const LOCAL_READ_BUDGET: usize = 8;
 
 /// Repeat tool-call signatures before the loop escalates the current step to the cloud model.
 /// A single repeat is noise; two identical steps mean the local model is stuck in a loop.
@@ -2159,7 +2159,7 @@ fn is_suite_wide_run(tokens: &[String], dir: Option<&std::path::Path>) -> bool {
         // `cargo test -p crate` is that crate's whole suite; a positional name filters it.
         return targets.len() % 2 == 0 && targets.chunks(2).all(|pair| pair[0] == "-p");
     }
-    !targets.is_empty()
+    if !targets.is_empty()
         && targets.iter().all(|t| {
             !t.starts_with('-')
                 && (*t == "."
@@ -2167,6 +2167,104 @@ fn is_suite_wide_run(tokens: &[String], dir: Option<&std::path::Path>) -> bool {
                     || t.ends_with("/...")
                     || dir.is_some_and(|d| d.join(t).is_dir()))
         })
+    {
+        return true;
+    }
+    if eco == TestEcosystem::Python {
+        if let Some(d) = dir {
+            if targets_cover_all_python_tests(targets, d) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when `targets` (ignoring harmless verbosity/output flags, rejecting filter flags and
+/// `::` node-id filters) cover every Python test file discovered in `dir` (up to depth 3).
+fn targets_cover_all_python_tests(targets: &[&str], dir: &std::path::Path) -> bool {
+    let mut file_targets: Vec<&str> = Vec::new();
+    for &t in targets {
+        if t.contains("::") {
+            return false;
+        }
+        if t.starts_with('-') {
+            let harmless = matches!(
+                t,
+                "-v" | "-vv"
+                    | "-vvv"
+                    | "-q"
+                    | "-s"
+                    | "-x"
+                    | "-b"
+                    | "-f"
+                    | "-c"
+                    | "--verbose"
+                    | "--quiet"
+                    | "--no-header"
+                    | "--failfast"
+                    | "--buffer"
+                    | "--catch"
+            ) || t.starts_with("--tb=")
+                || t.starts_with("-r");
+            if !harmless {
+                return false;
+            }
+            continue;
+        }
+        file_targets.push(t);
+    }
+    if file_targets.is_empty() {
+        return false;
+    }
+    let mut covered = std::collections::HashSet::new();
+    for t in file_targets {
+        let candidate = if t.ends_with(".py") {
+            dir.join(t)
+        } else {
+            dir.join(format!("{}.py", t.replace('.', "/")))
+        };
+        if let Ok(p) = std::fs::canonicalize(candidate) {
+            covered.insert(p);
+        } else {
+            return false;
+        }
+    }
+    let mut discovered: Vec<std::path::PathBuf> = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 3 || discovered.len() > 64 {
+            return false;
+        }
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if path.is_dir() {
+                if !matches!(
+                    name_s.as_ref(),
+                    ".git"
+                        | "target"
+                        | "node_modules"
+                        | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                        | ".pytest_cache"
+                ) && !name_s.starts_with('.')
+                {
+                    stack.push((path, depth + 1));
+                }
+            } else if is_test_like_path(&path.to_string_lossy()) {
+                if let Ok(c) = std::fs::canonicalize(&path) {
+                    discovered.push(c);
+                }
+            }
+        }
+    }
+    !discovered.is_empty() && discovered.iter().all(|f| covered.contains(f))
 }
 
 fn looks_like_test_file_arg(token: &str) -> bool {
@@ -5848,5 +5946,29 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         for p in ["fix the failing test in calc.py", "refactor the parser"] {
             assert!(!user_forbids_running(p), "{p}");
         }
+    }
+
+    #[test]
+    fn single_python_test_file_counts_as_suite_wide_only_when_it_is_the_entire_suite() {
+        let dir = std::env::temp_dir().join(format!("spavn-py-suite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test_config.py"), "def test_ok(): pass\n").unwrap();
+
+        let run_unittest: Vec<String> = ["python3", "-m", "unittest", "-v", "test_config.py"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let run_node_filter: Vec<String> = ["pytest", "test_config.py::test_ok"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(is_suite_wide_run(&run_unittest, Some(&dir)));
+        assert!(!is_suite_wide_run(&run_node_filter, Some(&dir)));
+
+        // Adding a second test file makes running only test_config.py NOT suite-wide.
+        std::fs::write(dir.join("test_other.py"), "def test_other(): pass\n").unwrap();
+        assert!(!is_suite_wide_run(&run_unittest, Some(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -37,10 +37,7 @@ pub(crate) const MAGENTA: &str = "\x1b[35m";
 pub(crate) const RED: &str = "\x1b[31m";
 pub(crate) const RESET: &str = "\x1b[0m";
 
-/// Local model context guard: max read-only file reads executed per agent turn.
-/// Beyond this budget the turn stops dispatching reads and asks the model to analyze
-/// what it already gathered, avoiding local KV-cache prefill stalls on huge parallel reads.
-pub(crate) const LOCAL_READ_BUDGET: usize = 5;
+pub(crate) use spavn::harness::LOCAL_READ_BUDGET;
 
 /// Investigation budgets keep diagnosis turns timeboxed like OMP: after the soft budget the
 /// model is reminded on every interval to either edit or report verified findings; at the

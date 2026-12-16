@@ -565,11 +565,16 @@ fn is_degenerate_repetition(tail: &[u8]) -> bool {
     })
 }
 
+/// Max parallel tool calls accepted in a single assistant turn from a local endpoint.
+/// Matches `LOCAL_READ_BUDGET` (8) so multi-file refactors can read or edit up to 8 files
+/// in one turn without splitting into extra round trips, while still cutting runaway spam.
+const MAX_LOCAL_PARALLEL_TOOL_CALLS: usize = 8;
+
 /// Merges one SSE `delta.tool_calls` array into `tool_calls_map`. Returns true when the stream
-/// should stop: for local endpoints a 5th parallel call, or one call's arguments either looping
-/// (see `is_degenerate_repetition`) or passing `MAX_LOCAL_TOOL_ARGS_BYTES`; the cut call is kept
-/// so the tool layer rejects it as malformed. For any endpoint, a later call byte-identical to
-/// an earlier one is dropped and stops the stream.
+/// should stop: for local endpoints a 9th parallel call (`idx >= MAX_LOCAL_PARALLEL_TOOL_CALLS`),
+/// or one call's arguments either looping (see `is_degenerate_repetition`) or passing
+/// `MAX_LOCAL_TOOL_ARGS_BYTES`; the cut call is kept so the tool layer rejects it as malformed.
+/// For any endpoint, a later call byte-identical to an earlier one is dropped and stops the stream.
 fn accumulate_tool_call_deltas(
     tool_calls_map: &mut BTreeMap<usize, ToolCall>,
     tcs: &[Value],
@@ -577,7 +582,7 @@ fn accumulate_tool_call_deltas(
 ) -> bool {
     for tc in tcs {
         let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        if is_local && idx >= 4 {
+        if is_local && idx >= MAX_LOCAL_PARALLEL_TOOL_CALLS {
             return true;
         }
         let entry = tool_calls_map.entry(idx).or_insert_with(|| ToolCall {
@@ -1271,6 +1276,32 @@ mod tool_call_delta_tests {
         assert!(stopped);
         let len = map[&0].function.arguments.len();
         assert!(len > MAX_LOCAL_TOOL_ARGS_BYTES && len < 600 * 1024, "{len}");
+    }
+
+    #[test]
+    fn local_parallel_tool_calls_allow_up_to_eight_and_cut_ninth() {
+        let mut map = BTreeMap::new();
+        for idx in 0..MAX_LOCAL_PARALLEL_TOOL_CALLS {
+            let delta = [json!({
+                "index": idx,
+                "id": format!("c{idx}"),
+                "function": {"name": "read", "arguments": format!("{{\"path\":\"f{idx}.py\"}}")}
+            })];
+            assert!(
+                !accumulate_tool_call_deltas(&mut map, &delta, true),
+                "local call #{idx} should be accepted"
+            );
+        }
+        assert_eq!(map.len(), MAX_LOCAL_PARALLEL_TOOL_CALLS);
+        let ninth = [json!({
+            "index": MAX_LOCAL_PARALLEL_TOOL_CALLS,
+            "id": "c8",
+            "function": {"name": "read", "arguments": "{\"path\":\"f8.py\"}"}
+        })];
+        assert!(
+            accumulate_tool_call_deltas(&mut map, &ninth, true),
+            "9th parallel local call must stop the stream"
+        );
     }
 }
 

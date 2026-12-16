@@ -978,7 +978,76 @@ pub fn prompt_targets_tests(prompt: &str) -> bool {
     if clauses.iter().any(|c| clause_negates_tests(c)) {
         return false;
     }
-    clauses.iter().any(|c| clause_targets_tests(c))
+    clauses.iter().any(|c| clause_targets_tests(c)) || sentence_lists_test_file_for_edit(&text)
+}
+
+/// True when a sentence explicitly lists a test file path as an edit target alongside other files
+/// (e.g. "Update store/service.py, store/cli.py, tests/test_repo.py, and tests/test_service.py").
+fn sentence_lists_test_file_for_edit(lower_text: &str) -> bool {
+    const EDIT_VERBS: &[&str] = &[
+        "update",
+        "edit",
+        "modify",
+        "change",
+        "refactor",
+        "migrate",
+        "rewrite",
+        "rename",
+        "replace",
+        "move",
+        "sync",
+        "align",
+        "adjust",
+        "adapt",
+        "güncelle",
+        "değiştir",
+        "düzenle",
+        "adlandır",
+        "taşı",
+    ];
+    const BREAKERS: &[&str] = &[
+        "so", "until", "without", "instead", "except", "passes", "pass", "passing", "fails",
+        "failing",
+    ];
+    // Split on sentence boundaries without breaking file extensions like `service.py`.
+    let mut sentences: Vec<&str> = Vec::new();
+    let bytes = lower_text.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let is_sep = matches!(b, b';' | b'!' | b'?' | b'\n')
+            || (b == b'.' && bytes.get(i + 1).map_or(true, |n| n.is_ascii_whitespace()));
+        if is_sep {
+            sentences.push(&lower_text[start..i]);
+            start = i + 1;
+        }
+    }
+    if start < lower_text.len() {
+        sentences.push(&lower_text[start..]);
+    }
+    for sent in sentences {
+        let mut saw_verb = false;
+        for raw in sent.split_whitespace() {
+            let tok =
+                raw.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | '(' | ')' | '"' | '\''));
+            if tok.is_empty() {
+                continue;
+            }
+            if EDIT_VERBS.contains(&tok) {
+                saw_verb = true;
+                continue;
+            }
+            if saw_verb {
+                if BREAKERS.contains(&tok) {
+                    saw_verb = false;
+                    continue;
+                }
+                if (tok.contains('/') || tok.contains('.')) && is_test_like_path(tok) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1408,5 +1477,22 @@ mod tests {
         ] {
             assert!(!prompt_targets_tests(prompt), "{prompt}");
         }
+    }
+
+    #[test]
+    fn prompt_comma_separated_file_list_targets_tests() {
+        assert!(prompt_targets_tests(
+            "3) Update store/service.py, store/cli.py, tests/test_repo.py, and tests/test_service.py to use find_account_by_email."
+        ));
+        assert!(prompt_targets_tests(
+            "Rename old_fn_1..old_fn_6 to new_fn_1..new_fn_6 across app/mod1.py, app/aggregate.py, and tests/test_agg.py so all tests pass."
+        ));
+        assert!(!prompt_targets_tests(
+            "Rename old_fn in app/mod1.py so tests/test_agg.py passes."
+        ));
+        assert!(!prompt_targets_tests("Fix calc.py so test_calc.py passes."));
+        assert!(!prompt_targets_tests(
+            "Update store/service.py, do not edit tests/test_repo.py."
+        ));
     }
 }
