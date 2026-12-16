@@ -1171,7 +1171,10 @@ fn score_artifact_match_parts(
         .iter()
         .filter(|t| summary_tokens.iter().any(|st| st == *t))
         .count();
-    if file_hits >= 1 || summary_hits >= 3 {
+    // Require at least one concrete file/symbol token match (`file_hits >= 1`) so
+    // conversational follow-ups like "sıradan devam edelim" never pull unrelated past
+    // artifacts just because an old summary happened to contain the same phrasing.
+    if file_hits >= 1 {
         Some((file_hits * 2 + summary_hits, file_hits))
     } else {
         None
@@ -1654,6 +1657,16 @@ mod engine_tests {
             "/Users/u/apps/saylonconverter",
             &stale
         ));
+
+        // Even an identical conversational summary must NOT match without a concrete file hit.
+        let chat_art = KnowledgeArtifact {
+            ts: "2026-11-30 21:15:08".to_string(),
+            project: "telya".to_string(),
+            files: vec!["/Users/u/apps/telya/cmd/telya/wa_slm_shadow.go".to_string()],
+            summary: "sıradan devam edelim".to_string(),
+        };
+        let chat_q = extract_artifact_query_terms("sıradan devam edelim");
+        assert_eq!(score_artifact_match(&chat_q, &chat_art), None);
     }
 
     #[test]

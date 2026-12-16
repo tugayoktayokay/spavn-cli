@@ -160,10 +160,11 @@ pub fn hard_compact_threshold(max_ctx_tokens: usize, token_cap: usize) -> usize 
     ((max_ctx_tokens * HARD_COMPACT_RATIO_PCT) / 100).min(token_cap)
 }
 
-/// Whether a full compaction should run at the current turn position. At turn start
-/// (`total_turn_steps == 0`) either the token threshold or the soft message-count limit can
-/// trigger it; mid-turn only the token threshold applies, so we never destroy context merely
-/// because `messages.len()` grew during an active edit pass.
+/// Whether a full compaction should run at the current turn position (OMP-style: purely
+/// token-budget driven, never triggered by message count alone). At turn start we still
+/// require `message_count > MESSAGE_COUNT_HARD_LIMIT` so tiny sessions aren't summarized;
+/// mid-turn even a small message list compacts immediately if a single huge tool result
+/// overflows the token threshold.
 pub fn should_full_compact(
     total_turn_steps: usize,
     effective_tok: usize,
@@ -171,12 +172,8 @@ pub fn should_full_compact(
     compact_threshold: usize,
 ) -> bool {
     if total_turn_steps == 0 {
-        (effective_tok >= compact_threshold || message_count > MESSAGE_COUNT_SOFT_LIMIT)
-            && message_count > MESSAGE_COUNT_HARD_LIMIT
+        effective_tok >= compact_threshold && message_count > MESSAGE_COUNT_HARD_LIMIT
     } else {
-        // Mid-turn the message-count gate must not gate the token threshold: a single tool result
-        // can blow the window while `messages.len()` is still small (an 18 MB remote `search`
-        // pushed a 1M-token session to 4.5M with six messages in play).
         effective_tok >= compact_threshold
     }
 }
@@ -3614,11 +3611,31 @@ mod tests {
         let thr = 80_000;
         // Turn start: token threshold triggers.
         assert!(should_full_compact(0, 90_000, 10, thr));
-        // Turn start: soft message-count limit triggers even below the token threshold.
-        assert!(should_full_compact(
+        // Turn start: message count alone NEVER triggers compaction while tokens are below threshold
+        // (even 161+ small tool messages at 39.9k / 1M or 45k / 100k).
+        assert!(!should_full_compact(
             0,
             10_000,
             MESSAGE_COUNT_SOFT_LIMIT + 1,
+            thr
+        ));
+        assert!(!should_full_compact(
+            0,
+            39_900,
+            MESSAGE_COUNT_SOFT_LIMIT + 1,
+            HIGH_CONTEXT_TOKEN_CAP
+        ));
+        assert!(!should_full_compact(
+            0,
+            thr - 1,
+            MESSAGE_COUNT_SOFT_LIMIT + 100,
+            thr
+        ));
+        // Turn start: hitting token threshold DOES compact.
+        assert!(should_full_compact(
+            0,
+            thr,
+            MESSAGE_COUNT_HARD_LIMIT + 1,
             thr
         ));
         // Turn start: both limits low → no compaction.

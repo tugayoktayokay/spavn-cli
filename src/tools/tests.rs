@@ -1428,6 +1428,41 @@ mod harness_intelligence_tests {
     }
 
     #[test]
+    fn bash_applies_non_interactive_env_and_silent_timeout_hint() {
+        let tmp = std::env::temp_dir().join(format!(
+            "spavn-nonint-env-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let mut c = ToolContext::new(
+            AccessMode::Auto,
+            "local".to_string(),
+            tmp.clone(),
+            AgentPhase::Code,
+        );
+        let out = exec_bash(
+            &mut c,
+            &serde_json::json!({
+                "command": "printf '%s|%s|%s|%s|%s' \"$PAGER\" \"$GIT_TERMINAL_PROMPT\" \"$PYTHONUNBUFFERED\" \"$TERM\" \"$NO_COLOR\""
+            }),
+        );
+        assert!(
+            out.contains("cat|0|1|dumb|1"),
+            "expected NON_INTERACTIVE_ENV in child shell, got: {}",
+            out
+        );
+
+        let silent = format_timeout_notice(300, true);
+        assert!(silent.contains("[SPAVN Timeout Hint: 0 bytes"));
+        let non_silent = format_timeout_notice(300, false);
+        assert!(!non_silent.contains("[SPAVN Timeout Hint:"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn read_edit_search_resolve_relative_paths_against_last_cwd_and_sqlite_query_stays_intact() {
         let root_a = std::env::temp_dir().join(format!("spavn-cwd-a-{}", std::process::id()));
         let root_b = std::env::temp_dir().join(format!("spavn-cwd-b-{}", std::process::id()));

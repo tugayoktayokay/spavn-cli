@@ -847,6 +847,7 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
         } else if ctx.policy.cwd.is_dir() {
             c.current_dir(&ctx.policy.cwd);
         }
+        apply_non_interactive_env(&mut c);
         if ctx.sandbox {
             apply_sandbox_env(&mut c);
         }
@@ -925,6 +926,7 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
         } else if ctx.policy.cwd.is_dir() {
             c.current_dir(&ctx.policy.cwd);
         }
+        apply_non_interactive_env(&mut c);
         if ctx.sandbox {
             apply_sandbox_env(&mut c);
         }
@@ -1054,14 +1056,12 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
                 }
                 combined.push_str("[Command aborted]");
             } else if timed_out {
+                let output_is_empty = combined.trim().is_empty();
                 if !combined.is_empty() && !combined.ends_with('\n') {
                     combined.push('\n');
                 }
                 let sec_label = hard_timeout_sec.unwrap_or(300);
-                combined.push_str(&format!(
-                    "[SPAVN Timeout: Command exceeded {}s limit, terminated automatically]",
-                    sec_label
-                ));
+                combined.push_str(&format_timeout_notice(sec_label, output_is_empty));
             }
             let error_snippets = if !timed_out
                 && !aborted
@@ -1337,23 +1337,29 @@ fn register_and_monitor_bg_child(
                 let _ = h.join();
             }
             if timed_out {
+                let empty = fs::metadata(&log_path)
+                    .map(|m| m.len() == 0)
+                    .unwrap_or(false);
                 if let Ok(mut guard) = tap.lock() {
                     if let Some(ref mut f) = guard.log_file {
                         let _ = writeln!(
                             f,
-                            "\n[Command timed out after {} seconds]",
-                            hard_timeout_sec.unwrap_or(300)
+                            "\n{}",
+                            format_timeout_notice(hard_timeout_sec.unwrap_or(300), empty)
                         );
                         let _ = f.flush();
                     }
                 }
             }
         } else if timed_out {
+            let empty = fs::metadata(&log_path)
+                .map(|m| m.len() == 0)
+                .unwrap_or(false);
             if let Ok(mut f) = fs::OpenOptions::new().append(true).open(&log_path) {
                 let _ = writeln!(
                     f,
-                    "\n[Command timed out after {} seconds]",
-                    hard_timeout_sec.unwrap_or(300)
+                    "\n{}",
+                    format_timeout_notice(hard_timeout_sec.unwrap_or(300), empty)
                 );
             }
         }
@@ -1625,6 +1631,77 @@ pub(crate) const SANDBOX_SCRUBBED_ENV_KEYS: &[&str] = &[
     "GITHUB_TOKEN",
     "GH_TOKEN",
 ];
+
+/// Non-interactive environment defaults ported from OMP (`non-interactive-env.ts`).
+/// Prevents pagers, credential prompts, interactive editors, and stdio buffering
+/// from silently hanging unattended agent commands until timeout.
+const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("MANPAGER", "cat"),
+    ("SYSTEMD_PAGER", "cat"),
+    ("BAT_PAGER", "cat"),
+    ("DELTA_PAGER", "cat"),
+    ("GH_PAGER", "cat"),
+    ("GLAB_PAGER", "cat"),
+    ("PSQL_PAGER", "cat"),
+    ("MYSQL_PAGER", "cat"),
+    ("AWS_PAGER", ""),
+    ("HOMEBREW_PAGER", "cat"),
+    ("LESS", "FRX"),
+    ("TERM", "dumb"),
+    ("NO_COLOR", "1"),
+    ("PYTHONUNBUFFERED", "1"),
+    ("GIT_EDITOR", "true"),
+    ("VISUAL", "true"),
+    ("EDITOR", "true"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_SEQUENCE_EDITOR", "true"),
+    ("GCM_INTERACTIVE", "never"),
+    ("SSH_ASKPASS", "false"),
+    ("AGENT", "1"),
+    ("npm_config_yes", "true"),
+    ("npm_config_update_notifier", "false"),
+    ("npm_config_fund", "false"),
+    ("npm_config_audit", "false"),
+    ("npm_config_progress", "false"),
+    ("PNPM_DISABLE_SELF_UPDATE_CHECK", "true"),
+    ("PNPM_UPDATE_NOTIFIER", "false"),
+    ("YARN_ENABLE_TELEMETRY", "0"),
+    ("YARN_ENABLE_PROGRESS_BARS", "0"),
+    ("CARGO_TERM_PROGRESS_WHEN", "never"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+    ("PIP_NO_INPUT", "1"),
+    ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+    ("TF_INPUT", "0"),
+    ("TF_IN_AUTOMATION", "1"),
+    ("GH_PROMPT_DISABLED", "1"),
+    ("COMPOSER_NO_INTERACTION", "1"),
+    ("CLOUDSDK_CORE_DISABLE_PROMPTS", "1"),
+];
+
+pub(crate) fn apply_non_interactive_env(cmd: &mut Command) {
+    for (key, val) in NON_INTERACTIVE_ENV {
+        cmd.env(key, val);
+    }
+    if std::env::var("SPAVN_BASH_NO_CI").ok().as_deref() != Some("1") {
+        cmd.env("CI", "true");
+    }
+}
+
+pub(crate) fn format_timeout_notice(sec_label: u64, output_is_empty: bool) -> String {
+    if output_is_empty {
+        format!(
+            "[SPAVN Timeout: Command exceeded {}s limit, terminated automatically]\n[SPAVN Timeout Hint: 0 bytes of output were captured before timeout — likely stdout buffering, waiting on stdin/lock, or an unbounded batch. Narrow scope (single item / --limit) and enable unbuffered/live logging before retrying.]",
+            sec_label
+        )
+    } else {
+        format!(
+            "[SPAVN Timeout: Command exceeded {}s limit, terminated automatically]",
+            sec_label
+        )
+    }
+}
 
 pub(crate) fn apply_sandbox_env(cmd: &mut Command) {
     for key in SANDBOX_SCRUBBED_ENV_KEYS {
