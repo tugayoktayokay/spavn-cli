@@ -463,6 +463,7 @@ mod win {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(clippy::upper_case_acronyms)]
     struct MOUSEINPUT {
         dx: i32,
         dy: i32,
@@ -473,6 +474,7 @@ mod win {
     }
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(clippy::upper_case_acronyms)]
     struct KEYBDINPUT {
         vk: u16,
         scan: u16,
@@ -486,6 +488,7 @@ mod win {
         ki: KEYBDINPUT,
     }
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct INPUT {
         kind: u32,
         data: INPUT_UNION,

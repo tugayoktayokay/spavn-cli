@@ -358,6 +358,7 @@ fn shell_tokens(command: &str) -> Vec<String> {
 mod shell_tests {
     use super::*;
 
+    #[cfg(unix)]
     fn root_with_link() -> (PathBuf, PathBuf) {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)

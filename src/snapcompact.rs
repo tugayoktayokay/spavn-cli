@@ -443,6 +443,7 @@ fn write_png_gray(path: &Path, pixels: &[u8], width: u32, height: u32) -> std::i
     file.write_all(&png)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn write_png_rgb(
     path: &Path,
     rgb: &[u8],
