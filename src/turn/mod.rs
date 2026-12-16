@@ -1,10 +1,12 @@
 #[cfg(unix)]
 mod bridge;
 mod context;
+mod tool_call_loop_guard;
 
 #[cfg(unix)]
 pub(crate) use bridge::*;
 pub(crate) use context::*;
+use tool_call_loop_guard::{render_tool_call_loop_redirect, LoopGuardCall, ToolCallLoopGuard};
 
 use spavn::config::{load_user_config, tr_en};
 use spavn::harness::*;
@@ -328,6 +330,7 @@ pub(crate) fn run_agent_turn(
     let mut consecutive_investigation_steps = 0usize;
     let mut total_turn_steps = 0usize;
     let mut inv_blocked_rounds = 0usize;
+    let mut tool_call_loop_guard = ToolCallLoopGuard::omp_default();
     let mut file_read_spans: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     let mut last_read_cap_anchor = 0usize;
@@ -852,9 +855,20 @@ pub(crate) fn run_agent_turn(
             0.0
         };
 
+        let assistant_text_for_loop_guard = assistant_msg.content.clone().unwrap_or_default();
         if let Some(tool_calls) = assistant_msg.tool_calls {
             consecutive_investigation_steps += 1;
             let tool_msg_start = messages.len();
+            let loop_guard_specs: Vec<(String, String, String)> = tool_calls
+                .iter()
+                .map(|tc| {
+                    (
+                        tc.id.clone(),
+                        tc.function.name.trim().to_string(),
+                        tc.function.arguments.clone(),
+                    )
+                })
+                .collect();
             let inv_locked_now =
                 investigation_hard_locked(consecutive_investigation_steps, endpoint.is_local());
             let inv_any_allowed_call = tool_calls
@@ -1524,6 +1538,35 @@ pub(crate) fn run_agent_turn(
             }
             if loop_guard_stopped {
                 break;
+            }
+            let mut result_by_call_id: std::collections::HashMap<&str, &str> =
+                std::collections::HashMap::new();
+            for msg in messages.iter().skip(tool_msg_start) {
+                if msg.role == "tool" {
+                    if let Some(id) = msg.tool_call_id.as_deref() {
+                        result_by_call_id.insert(id, msg.content.as_deref().unwrap_or_default());
+                    }
+                }
+            }
+            let loop_guard_calls: Vec<LoopGuardCall> = loop_guard_specs
+                .iter()
+                .map(|(id, name, args)| {
+                    let result = result_by_call_id.get(id.as_str()).copied().unwrap_or("");
+                    LoopGuardCall::new(name.clone(), args.clone(), result)
+                })
+                .collect();
+            if let Some(detection) =
+                tool_call_loop_guard.record_turn(&assistant_text_for_loop_guard, &loop_guard_calls)
+            {
+                if !quiet {
+                    println!(
+                        "\n{}⚡ [SPAVN Tool-Call Loop Redirect: `{}` repeated across {} turns]{}",
+                        YELLOW, detection.tool_name, detection.count, RESET
+                    );
+                }
+                let redirect = ChatMessage::user(render_tool_call_loop_redirect(&detection));
+                append_message(session_file, &redirect);
+                messages.push(redirect);
             }
             if investigation_nudge_due(consecutive_investigation_steps, step_endpoint.is_local()) {
                 if let Some(last_tool_msg) = messages.last_mut() {
