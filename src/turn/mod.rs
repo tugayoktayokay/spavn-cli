@@ -2083,11 +2083,16 @@ pub(crate) fn run_agent_turn(
                     }
                 }
             }
-            if verification_gate_needed(
-                highest_verification_level,
-                failed_tests.is_open(),
-                suite_unproven,
-            ) {
+            let skip_verification_for_non_code =
+                spavn::harness::all_non_code_edits(&modified_files_in_turn)
+                    && !failed_tests.is_open();
+            if !skip_verification_for_non_code
+                && verification_gate_needed(
+                    highest_verification_level,
+                    failed_tests.is_open(),
+                    suite_unproven,
+                )
+            {
                 let strong = failed_tests.is_open() || suite_unproven;
                 // "Do not run anything" binds the gate too: it neither nudges for a suite nor
                 // runs one, and the answer carries the unproven-suite footer instead.

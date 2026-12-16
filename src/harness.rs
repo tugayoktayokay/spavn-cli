@@ -3222,7 +3222,7 @@ fn has_dir_tests(dir: &std::path::Path, names: &[&str]) -> bool {
 }
 
 /// Files whose edits never need the test suite (docs, plain text, licences).
-fn is_non_code_path(path: &str) -> bool {
+pub fn is_non_code_path(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     [
         ".md",
@@ -3239,6 +3239,12 @@ fn is_non_code_path(path: &str) -> bool {
     ]
     .iter()
     .any(|e| p.ends_with(e))
+}
+
+/// True when the turn edited at least one file and every edited file is a non-code asset
+/// (markdown, plain text, images, lockfiles). Such edits do not need a behavior-test footer.
+pub fn all_non_code_edits(modified_files: &[String]) -> bool {
+    !modified_files.is_empty() && modified_files.iter().all(|f| is_non_code_path(f))
 }
 
 /// The test suites of the project(s) the edited files belong to; empty when no runnable suite
