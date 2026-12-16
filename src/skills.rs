@@ -106,6 +106,41 @@ pub fn save_custom_skill(name: &str, instructions: &str) -> Result<PathBuf, Stri
     Ok(path)
 }
 
+/// Writes a managed skill with OMP-style YAML frontmatter (`name`, `description`) and a
+/// Markdown body. Existing custom skills saved by `/skill` stay compatible: this only changes
+/// the file header, and `load_skill_content` returns the whole file.
+pub fn save_skill_with_description(
+    name: &str,
+    description: &str,
+    body: &str,
+) -> Result<PathBuf, String> {
+    let clean_name: String = name
+        .trim()
+        .trim_start_matches('@')
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean_name.is_empty() {
+        return Err("Invalid skill name.".to_string());
+    }
+    let desc = description.replace(['\r', '\n'], " ");
+    let desc = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+    if desc.is_empty() {
+        return Err("Skill description cannot be empty.".to_string());
+    }
+    let body = body.trim();
+    if body.is_empty() {
+        return Err("Skill body cannot be empty.".to_string());
+    }
+    let path = spavn_skills_dir().join(format!("{}.md", clean_name));
+    let content = format!(
+        "---\nname: {}\ndescription: {}\n---\n\n{}\n",
+        clean_name, desc, body
+    );
+    fs::write(&path, content).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
 pub fn remove_custom_skill(name: &str) -> Result<(), String> {
     let clean_name = name.trim().trim_start_matches('@');
     let path = spavn_skills_dir().join(format!("{}.md", clean_name));

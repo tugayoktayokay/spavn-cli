@@ -42,6 +42,25 @@ impl Drop for PersistentToolShutdownGuard {
     }
 }
 
+/// Consumes a `new_context` tool request after the current turn: archives the old session,
+/// compacts it to a fresh handoff summary, rewrites the session file, and invalidates the
+/// system-prompt cache. Mirrors OMP's turn-local NewContextTool signal.
+fn apply_new_context_if_requested(
+    ctx: &mut ToolContext,
+    endpoint: &spavn::router::ModelEndpoint,
+    messages: &mut Vec<ChatMessage>,
+    session_file: &PathBuf,
+) {
+    if !ctx.new_context_requested {
+        return;
+    }
+    ctx.new_context_requested = false;
+    let _ = spavn::session::archive_session_before_compact(session_file);
+    spavn::session::perform_manual_compact(endpoint, messages, None);
+    rewrite_session(session_file, messages);
+    spavn::memory::invalidate_system_prompt_cache();
+}
+
 /// Append one panic to `~/.spavn/logs/panic.log` before the process dies.
 ///
 /// The default hook only prints to the terminal that owns stderr, so a session that aborts in a
@@ -523,6 +542,7 @@ fn main() {
         }
     }
     save_session_model(&session_file, &endpoint.key);
+    ctx.session_path = Some(session_file.clone());
 
     if let Some(first) = messages.first_mut().filter(|m| m.role == "system") {
         *first = ChatMessage::system(cached_system_prompt(&cwd, endpoint.wants_compact_prompt()));
@@ -725,6 +745,7 @@ fn main() {
             }
             std::process::exit(1);
         }
+        apply_new_context_if_requested(&mut ctx, &endpoint, &mut messages, &session_file);
         if ctx.undo_stack.len() > undo_before {
             let touched: Vec<String> = ctx.undo_stack[undo_before..]
                 .iter()
@@ -855,6 +876,7 @@ fn main() {
             let loaded = load_session(&chosen_path);
             if !loaded.is_empty() {
                 session_file = chosen_path;
+                ctx.session_path = Some(session_file.clone());
                 session_name = session_file
                     .file_name()
                     .unwrap_or_default()
@@ -1113,6 +1135,7 @@ fn main() {
         let user_msg = ChatMessage::user(expanded_input);
         append_message(&session_file, &user_msg);
         messages.push(user_msg);
+        ctx.session_path = Some(session_file.clone());
         if let Err(err) = run_agent_turn(
             &endpoint,
             &mut ctx,
@@ -1124,6 +1147,7 @@ fn main() {
         ) {
             eprintln!("\n{}✗ Hata: {}{}", RED, err, RESET);
         }
+        apply_new_context_if_requested(&mut ctx, &endpoint, &mut messages, &session_file);
         hud::print_copy_hint();
 
         if ctx.undo_stack.len() > undo_before {

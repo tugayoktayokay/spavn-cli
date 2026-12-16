@@ -7,13 +7,16 @@ pub mod digest;
 pub mod edit;
 pub mod eval;
 pub mod find;
+pub mod forge;
 pub mod lsp;
 pub mod mcp_subagent;
 pub mod media;
+pub mod parity;
 pub mod read;
 pub mod registry;
 pub mod schema;
 pub mod search;
+pub mod security;
 pub mod shell;
 pub mod subagent;
 #[cfg(test)]
@@ -36,14 +39,17 @@ pub use edit::{
 };
 pub(crate) use eval::*;
 pub(crate) use find::*;
+pub(crate) use forge::*;
 pub(crate) use mcp_subagent::*;
 pub(crate) use media::*;
+pub(crate) use parity::*;
 pub(crate) use read::*;
 pub use schema::{
     tool_definitions, tool_definitions_for_phase, tool_definitions_for_turn,
     tool_definitions_for_turn_with_session, tool_definitions_for_turn_with_session_in,
 };
 pub(crate) use search::*;
+pub(crate) use security::*;
 pub(crate) use shell::*;
 pub use shell::{
     handle_bg_job_slash, list_bg_jobs, pop_completed_bg_notifications, BgJobCompletionNotice,
@@ -155,6 +161,11 @@ pub struct ToolContext {
     /// Shell actions the human explicitly declined in this session. Shared across cloned
     /// contexts so a denied target cannot be rerouted through another command form.
     pub denied_shell_actions: Arc<std::sync::Mutex<Vec<crate::guard::DeniedShellAction>>>,
+    /// Active session JSONL path; session-scoped tools (context_notes, new_context, goal)
+    /// store their sidecars next to it.
+    pub session_path: Option<PathBuf>,
+    /// Set by `new_context` and consumed by the REPL after the current turn finishes.
+    pub new_context_requested: bool,
 }
 
 pub(crate) fn fnv1a_hash64(bytes: &[u8]) -> u64 {
@@ -193,6 +204,8 @@ impl ToolContext {
             sandbox: false,
             unlocked_local_tools: std::collections::BTreeSet::new(),
             denied_shell_actions: Arc::new(std::sync::Mutex::new(Vec::new())),
+            session_path: None,
+            new_context_requested: false,
         }
     }
 
@@ -754,6 +767,11 @@ pub fn tool_timeout_policy(tool: &str) -> ToolTimeoutPolicy {
             min_sec: 5,
             max_sec: 600,
         },
+        "wait" => ToolTimeoutPolicy {
+            default_sec: 300,
+            min_sec: 1,
+            max_sec: 3600,
+        },
         "search" | "glob" => ToolTimeoutPolicy {
             default_sec: 15,
             min_sec: 1,
@@ -986,6 +1004,21 @@ pub(crate) fn execute_tool_pipeline(
             exec_lsp_and_mcp(ctx, &args)
         }
         "ast_grep" | "ast_edit" | "sg" => exec_ast_grep(ctx, &args),
+        "context_notes" => exec_context_notes(ctx, &args),
+        "new_context" => exec_new_context(ctx, &args),
+        "wait" => exec_wait(ctx, &args),
+        "manage_skill" => exec_manage_skill(ctx, &args),
+        "retain" => exec_retain(ctx, &args),
+        "recall" => exec_recall(ctx, &args),
+        "reflect" => exec_reflect(ctx, &args),
+        "memory_edit" => exec_memory_edit(ctx, &args),
+        "learn" => exec_learn(ctx, &args),
+        "think" => exec_think(ctx, &args),
+        "goal" => exec_goal(ctx, &args),
+        "github" => exec_github(ctx, &args),
+        "gitlab" => exec_gitlab(ctx, &args),
+        "security_scan" => exec_security_scan(ctx, &args),
+        "video_read" => exec_video_read(ctx, &args),
         "debug" | "dap" => exec_dap(ctx, &args),
         "eval" | "repl" | "python" | "notebook" => exec_eval(ctx, &args),
         "browser" | "browse" | "screenshot" => exec_browser(ctx, &args),
@@ -1198,6 +1231,9 @@ pub fn parallel_safe_tool(name: &str) -> bool {
             | "find"
             | "find_code"
             | "locate"
+            | "recall"
+            | "reflect"
+            | "think"
     )
 }
 
@@ -1374,6 +1410,10 @@ pub fn phase_locked_tool(name: &str) -> bool {
             | "generate_image"
             | "image_gen"
             | "image"
+            | "manage_skill"
+            | "retain"
+            | "learn"
+            | "memory_edit"
     )
 }
 

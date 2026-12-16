@@ -44,6 +44,55 @@ pub fn sessions_dir() -> PathBuf {
     dir
 }
 
+/// Sidecar path next to the active session (`session-X.<suffix>`), used for session-local
+/// state that must not be mixed into the JSONL transcript (context notes, goal state).
+pub fn session_sidecar_path(session: &Path, suffix: &str) -> PathBuf {
+    let stem = session
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session");
+    session
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{stem}.{suffix}"))
+}
+
+/// Persistent experimental context notebook for the active session. OMP keeps this in the
+/// session journal; spavn stores it as a small sidecar file next to the session JSONL.
+pub fn session_context_notes_path(session: &Path) -> PathBuf {
+    session_sidecar_path(session, "context-notes.md")
+}
+
+pub fn load_session_context_notes(session: &Path) -> Option<String> {
+    let raw = fs::read_to_string(session_context_notes_path(session)).ok()?;
+    let trimmed = raw.trim_end();
+    if trimmed.trim().is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn save_session_context_notes(session: &Path, text: &str) -> Result<usize, String> {
+    let bytes = text.len();
+    if bytes > 16_384 {
+        return Err(format!(
+            "Context notes are {bytes} bytes; the limit is 16384 UTF-8 bytes."
+        ));
+    }
+    let path = session_context_notes_path(session);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("context notes dir: {e}"))?;
+    }
+    fs::write(&path, text).map_err(|e| format!("context notes write: {e}"))?;
+    secure_file(&path);
+    Ok(bytes)
+}
+
+pub fn session_goal_path(session: &Path) -> PathBuf {
+    session_sidecar_path(session, "goal.json")
+}
+
 pub fn new_session_path() -> PathBuf {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)

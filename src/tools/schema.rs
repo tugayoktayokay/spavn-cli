@@ -535,6 +535,293 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "context_notes",
+                "description": "Read or replace the current session's persistent context notes. Notes survive compaction and are injected into the system prompt; omit `text` to read, or pass `text` to replace (empty string clears).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "Replacement notes (max 16384 UTF-8 bytes); omit to read current notes" }
+                    }
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "new_context",
+                "description": "Request a fresh context window after the current turn. SPAVN archives, compacts and continues with a clean handoff.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "wait",
+                "description": "Wait for a background bash job started in this session. Omit `job_id` to wait for the newest running job.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string", "description": "Background job id (`bg_N`) or PID" },
+                        "timeout_sec": { "type": "integer", "description": "Maximum seconds to wait (default 300, max 3600)" }
+                    }
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "manage_skill",
+                "description": "Create, update or delete a managed skill under ~/.spavn/skills with OMP-style frontmatter.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["create", "update", "delete"] },
+                        "name": { "type": "string", "description": "kebab-case skill name" },
+                        "description": { "type": "string", "description": "One-line description (required for create/update)" },
+                        "body": { "type": "string", "description": "SKILL.md body in markdown, no frontmatter (required for create/update)" }
+                    },
+                    "required": ["action", "name"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "retain",
+                "description": "Store important facts in long-term project memory (SPAVN pins). Each item is injected into future system prompts.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "content": { "type": "string" },
+                                    "context": { "type": "string" },
+                                    "scope": { "type": "string", "enum": ["project", "global"] }
+                                },
+                                "required": ["content"]
+                            }
+                        },
+                        "content": { "type": "string", "description": "Single-memory shorthand" }
+                    }
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "recall",
+                "description": "Search long-term project memory (pins and knowledge artifacts) for relevant prior context.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Natural language search query" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "reflect",
+                "description": "Synthesize an answer from long-term project memory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Question to answer" },
+                        "context": { "type": "string", "description": "Optional context" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "memory_edit",
+                "description": "Update, forget or invalidate a stored memory (project pin id from recall).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["update", "forget", "invalidate"] },
+                        "id": { "type": "string", "description": "Memory/pin id from recall output" },
+                        "content": { "type": "string", "description": "Replacement content for update" },
+                        "importance": { "type": "number", "description": "Optional importance (reserved)" }
+                    },
+                    "required": ["op", "id"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "learn",
+                "description": "Capture a reusable lesson in long-term memory and optionally create/update a managed skill.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "memory": { "type": "string", "description": "Durable, self-contained lesson" },
+                        "context": { "type": "string" },
+                        "scope": { "type": "string", "enum": ["project", "global"] },
+                        "skill": {
+                            "type": "object",
+                            "properties": {
+                                "action": { "type": "string", "enum": ["create", "update"] },
+                                "name": { "type": "string" },
+                                "description": { "type": "string" },
+                                "body": { "type": "string" }
+                            }
+                        }
+                    },
+                    "required": ["memory"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "think",
+                "description": "Record private scratchpad thoughts (not shown to the user).",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "thoughts": { "type": "string" } },
+                    "required": ["thoughts"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "goal",
+                "description": "Create, inspect or update the current session goal.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["create", "get", "complete", "pause", "resume", "drop"] },
+                        "objective": { "type": "string" },
+                        "token_budget": { "type": "integer" }
+                    },
+                    "required": ["op"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "ast_edit",
+                "description": "Structural AST codemod rewrite powered by `sg` (ast-grep). Same engine as `ast_grep`; requires `rewrite` and applies by default.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "AST pattern with metavariables, e.g. `foo($A, $B)`" },
+                        "rewrite": { "type": "string", "description": "Replacement template, e.g. `bar($B, $A)`" },
+                        "lang": { "type": "string", "description": "Optional language (rust, ts, tsx, js, python, go, cpp)" },
+                        "path": { "type": "string", "description": "Target file or directory (default `.`)" },
+                        "apply": { "type": "boolean", "description": "Apply rewrite in place (default true; false = dry-run preview)" }
+                    },
+                    "required": ["pattern", "rewrite"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "security_scan",
+                "description": "Run SPAVN's local security scanner (offline secret/credential patterns plus optional external scanners) and write a JSON report under ~/.spavn/security/.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["preflight", "start", "status", "cancel", "validate"] },
+                        "plan_id": { "type": "string" },
+                        "operation_id": { "type": "string" },
+                        "target_kind": { "type": "string", "enum": ["repository", "scoped_path", "ref_diff", "working_tree"] },
+                        "include_paths": { "type": "array", "items": { "type": "string" } },
+                        "exclude_paths": { "type": "array", "items": { "type": "string" } },
+                        "base_revision": { "type": "string" },
+                        "head_revision": { "type": "string" },
+                        "output_root": { "type": "string" },
+                        "finding_id": { "type": "string" },
+                        "validation_status": { "type": "string", "enum": ["unvalidated", "validated", "rejected", "partial", "error"] },
+                        "validation_summary": { "type": "string" }
+                    }
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "video_read",
+                "description": "Inspect a local video: `action=metadata` probes duration/fps/audio via ffprobe; `action=read` extracts frame images (and optional audio) via ffmpeg into ~/.spavn/videos/ for multimodal reading.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["metadata", "read"] },
+                        "path": { "type": "string", "description": "Local video file path" },
+                        "video_id": { "type": "string", "description": "Alias for path when a video was attached by path" },
+                        "start_seconds": { "type": "number" },
+                        "end_seconds": { "type": "number" },
+                        "modalities": { "type": "array", "items": { "type": "string", "enum": ["frames", "audio"] } },
+                        "frames": {
+                            "type": "object",
+                            "properties": {
+                                "fps": { "type": "number" },
+                                "size": { "type": "object", "properties": { "width": { "type": "integer" }, "height": { "type": "integer" } } }
+                            }
+                        },
+                        "compression": { "type": ["number", "null"] }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "github",
+                "description": "Query and act on GitHub repositories, issues, PRs, code search and Actions runs via the `gh` CLI.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["repo_view", "file_read", "pr_create", "pr_update", "pr_checkout", "pr_push", "search_issues", "search_prs", "search_code", "search_commits", "search_repos", "run_watch"] },
+                        "repo": { "type": "string" }, "branch": { "type": "string" }, "path": { "type": "string" },
+                        "pr": { "type": "string" }, "force": { "type": "boolean" }, "forceWithLease": { "type": "boolean" },
+                        "title": { "type": "string" }, "body": { "type": "string" }, "base": { "type": "string" }, "head": { "type": "string" },
+                        "draft": { "type": "boolean" }, "fill": { "type": "boolean" }, "state": { "type": "string", "enum": ["open", "closed"] },
+                        "query": { "type": "string" }, "since": { "type": "string" }, "until": { "type": "string" },
+                        "dateField": { "type": "string", "enum": ["created", "updated"] }, "limit": { "type": "integer" },
+                        "run": { "type": "string" }, "tail": { "type": "integer" }
+                    },
+                    "required": ["op"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "gitlab",
+                "description": "Query and act on GitLab projects, issues, merge requests, code search and CI pipelines via the `glab` CLI.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["repo_view", "file_read", "issue_view", "mr_create", "mr_update", "mr_checkout", "mr_push", "mr_discussions", "mr_note", "search_mrs", "search_issues", "search_code", "search_commits", "search_projects", "pipeline_list", "pipeline_view", "job_log"] },
+                        "repo": { "type": "string" }, "ref": { "type": "string" }, "path": { "type": "string" }, "mr": { "type": "string" }, "issue": { "type": "string" },
+                        "title": { "type": "string" }, "body": { "type": "string" }, "sourceBranch": { "type": "string" }, "targetBranch": { "type": "string" },
+                        "draft": { "type": "boolean" }, "fill": { "type": "boolean" }, "query": { "type": "string" }, "limit": { "type": "integer" },
+                        "pipeline": { "type": "string" }, "job": { "type": "string" }, "tail": { "type": "integer" }
+                    },
+                    "required": ["op"]
+                }
+            }
+        }));
         for mcp in discover_configured_mcp_tools() {
             arr.push(json!({
                 "type": "function",
@@ -670,6 +957,7 @@ pub fn tool_definitions_for_turn_with_session_in(
         || lower.contains("ast_grep")
     {
         unlocked_local_tools.insert("ast_grep".to_string());
+        unlocked_local_tools.insert("ast_edit".to_string());
     }
     if lower.contains("eval")
         || lower.contains("python")
@@ -707,6 +995,66 @@ pub fn tool_definitions_for_turn_with_session_in(
     {
         unlocked_local_tools.insert("debug".to_string());
     }
+    if lower.contains("wait")
+        || lower.contains("bekle")
+        || lower.contains("background")
+        || lower.contains("arka plan")
+    {
+        unlocked_local_tools.insert("wait".to_string());
+    }
+    if lower.contains("context notes")
+        || lower.contains("bağlam not")
+        || lower.contains("notlar")
+        || lower.contains("new context")
+        || lower.contains("yeni bağlam")
+    {
+        unlocked_local_tools.insert("context_notes".to_string());
+        unlocked_local_tools.insert("new_context".to_string());
+    }
+    if lower.contains("memory")
+        || lower.contains("hafıza")
+        || lower.contains("hatırla")
+        || lower.contains("recall")
+        || lower.contains("remember")
+        || lower.contains("öğren")
+        || lower.contains("learn")
+    {
+        for name in ["retain", "recall", "reflect", "memory_edit", "learn"] {
+            unlocked_local_tools.insert(name.to_string());
+        }
+    }
+    if lower.contains("skill") || lower.contains("yetenek") {
+        unlocked_local_tools.insert("manage_skill".to_string());
+    }
+    if lower.contains("security")
+        || lower.contains("güvenlik")
+        || lower.contains("secret")
+        || lower.contains("sır")
+        || lower.contains("scan")
+    {
+        unlocked_local_tools.insert("security_scan".to_string());
+    }
+    if lower.contains("video") || lower.contains("film") || lower.contains("klip") {
+        unlocked_local_tools.insert("video_read".to_string());
+    }
+    if lower.contains("github")
+        || lower.contains("pull request")
+        || lower.contains(" pr ")
+        || lower.contains("issue")
+        || lower.contains("gh ")
+    {
+        unlocked_local_tools.insert("github".to_string());
+    }
+    if lower.contains("gitlab")
+        || lower.contains("merge request")
+        || lower.contains(" mr ")
+        || lower.contains("glab")
+    {
+        unlocked_local_tools.insert("gitlab".to_string());
+    }
+    if lower.contains("goal") || lower.contains("hedef") {
+        unlocked_local_tools.insert("goal".to_string());
+    }
 
     if let Value::Array(items) = base {
         let filtered: Vec<Value> = items
@@ -720,9 +1068,29 @@ pub fn tool_definitions_for_turn_with_session_in(
                 let keep = match name {
                     "read" | "edit" | "write" | "bash" | "search" | "glob" | "find" | "lsp"
                     | "web" | "memory" => true,
-                    "skill" | "subagent" | "ast_grep" | "eval" | "browser" | "archive" | "debug" => {
-                        unlocked_local_tools.contains(name)
-                    }
+                    "skill"
+                    | "subagent"
+                    | "ast_grep"
+                    | "ast_edit"
+                    | "eval"
+                    | "browser"
+                    | "archive"
+                    | "debug"
+                    | "context_notes"
+                    | "new_context"
+                    | "wait"
+                    | "manage_skill"
+                    | "retain"
+                    | "recall"
+                    | "reflect"
+                    | "memory_edit"
+                    | "learn"
+                    | "think"
+                    | "goal"
+                    | "security_scan"
+                    | "video_read"
+                    | "github"
+                    | "gitlab" => unlocked_local_tools.contains(name),
                     "ask" => false,
                     other if other.starts_with("mcp__") => unlocked_local_tools.contains("mcp__"),
                     _ => true,

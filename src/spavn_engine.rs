@@ -851,6 +851,21 @@ pub fn add_pin(cwd: &str, text: &str) -> ContextPin {
     pin
 }
 
+/// Updates the text of an existing project pin. Returns false when the id does not exist.
+pub fn update_pin(cwd: &str, id: usize, text: &str) -> bool {
+    let mut pins = load_pins(cwd);
+    let Some(pin) = pins.iter_mut().find(|p| p.id == id) else {
+        return false;
+    };
+    pin.content = text.trim().to_string();
+    if let Ok(s) = serde_json::to_string_pretty(&pins) {
+        let _ = fs::write(pins_file(cwd), s);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn remove_pin(cwd: &str, id: usize) -> bool {
     let mut pins = load_pins(cwd);
     let before = pins.len();

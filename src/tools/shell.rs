@@ -97,6 +97,29 @@ fn read_log_tail_lines(path: &Path, max_lines: usize) -> String {
     lines[start..].join("\n")
 }
 
+/// OMP `wait` tool: block until a background job finishes, defaulting to the newest running job.
+pub(crate) fn exec_wait(_ctx: &mut ToolContext, args: &Value) -> String {
+    let key = get_str_alias(args, &["job_id", "job", "id", "pid"]).trim();
+    let timeout_sec = args
+        .get("timeout_sec")
+        .or_else(|| args.get("timeout"))
+        .and_then(Value::as_u64);
+    let jobs = list_bg_jobs();
+    if jobs.is_empty() {
+        return "No background jobs in this session.".to_string();
+    }
+    let target = if !key.is_empty() {
+        key.to_string()
+    } else {
+        jobs.iter()
+            .rev()
+            .find(|j| j.exit_code.is_none())
+            .map(|j| j.id.clone())
+            .unwrap_or_else(|| jobs.last().map(|j| j.id.clone()).unwrap_or_default())
+    };
+    handle_bg_job_op("wait", &target, timeout_sec)
+}
+
 fn handle_bg_job_op(op: &str, job_id_raw: &str, wait_timeout_sec: Option<u64>) -> String {
     let key = job_id_raw.trim();
     match op {

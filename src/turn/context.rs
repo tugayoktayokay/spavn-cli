@@ -426,8 +426,62 @@ pub(super) fn prepare_context_window(
     }
 
     inject_runtime_access_context(&mut view_messages, ctx.access, ctx.phase, &ctx.default_host);
+    inject_context_notes(&mut view_messages, ctx.session_path.as_deref());
     let view_tok = hud::estimate_messages_tokens(&view_messages);
     (view_messages, view_tok)
+}
+
+/// Appends the session's persistent context notebook (if any) to the ephemeral system prompt.
+/// The note is stored next to the session JSONL and is never rewritten into message history, so
+/// editing it cannot mutate past turns or break session replay.
+fn inject_context_notes(view_messages: &mut [ChatMessage], session_path: Option<&std::path::Path>) {
+    let Some(session) = session_path else {
+        return;
+    };
+    let Some(notes) = spavn::session::load_session_context_notes(session) else {
+        return;
+    };
+    const MARKER: &str = "\n\n## Session Context Notes\n";
+    if let Some(sys) = view_messages.iter_mut().find(|m| m.role == "system") {
+        let mut content = sys.content.clone().unwrap_or_default();
+        if let Some(pos) = content.find(MARKER) {
+            content.truncate(pos);
+        }
+        content.push_str(MARKER);
+        content.push_str(&notes);
+        sys.content = Some(content);
+    }
+}
+
+#[cfg(test)]
+mod context_notes_tests {
+    use super::*;
+
+    #[test]
+    fn session_context_notes_are_injected_without_mutating_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "spavn-notes-view-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = dir.join("session-test.jsonl");
+        spavn::session::save_session_context_notes(&session, "remember the parity plan").unwrap();
+        let mut msgs = vec![
+            ChatMessage::system("base prompt"),
+            ChatMessage::user("hello"),
+        ];
+        inject_context_notes(&mut msgs, Some(&session));
+        let sys = msgs[0].content.clone().unwrap_or_default();
+        assert!(sys.contains("## Session Context Notes"), "{sys}");
+        assert!(sys.contains("remember the parity plan"), "{sys}");
+        assert_eq!(msgs.len(), 2, "injection must not append history entries");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
