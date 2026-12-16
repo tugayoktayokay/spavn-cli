@@ -1366,6 +1366,11 @@ mod harness_intelligence_tests {
                 .is_some()
         );
         assert!(intercept_shell_anti_pattern("cat src/main.rs").is_some());
+        assert!(intercept_shell_anti_pattern("less src/main.rs").is_some());
+        assert!(intercept_shell_anti_pattern("LC_ALL=C grep -rn \"foo\" src/").is_some());
+        assert!(intercept_shell_anti_pattern("fd main src/").is_some());
+        assert!(intercept_shell_anti_pattern("ag \"foo\" src/").is_some());
+        assert!(intercept_shell_anti_pattern("perl -i -pe 's/a/b/g' foo.txt").is_some());
         assert!(intercept_shell_anti_pattern("sed -n '10,40p' src/main.rs").is_some());
         // Legitimate shell commands and pipelines pass untouched
         assert!(intercept_shell_anti_pattern("git status -s && git log -n 5").is_none());

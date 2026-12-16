@@ -127,9 +127,40 @@ function requestUi(kind, payload) {
     realOut.write(JSON.stringify({ __spavn_ui_request: { id, kind, ...(payload || {}) } }) + "\n");
   });
 }
+const eventListeners = new Map();
+const widgets = new Map();
+let uiStatusText = "";
+const eventsBus = {
+  on(channel, fn) {
+    if (typeof fn !== "function") return () => {};
+    const list = eventListeners.get(channel) || [];
+    list.push(fn);
+    eventListeners.set(channel, list);
+    return () => eventsBus.off(channel, fn);
+  },
+  off(channel, fn) {
+    const list = eventListeners.get(channel);
+    if (!list) return;
+    eventListeners.set(channel, list.filter((f) => f !== fn));
+  },
+  async emit(channel, data) {
+    const list = eventListeners.get(channel) || [];
+    for (const fn of [...list]) {
+      await fn(data);
+    }
+  },
+};
 const ui = {
   notify(message, type) { extLog(type || "notify", [message]); },
-  setStatus(message) { extLog("status", [message]); },
+  setStatus(keyOrMsg, text) {
+    uiStatusText = text !== undefined ? `${keyOrMsg}: ${text}` : String(keyOrMsg || "");
+    extLog("status", [uiStatusText]);
+  },
+  setWidget(id, lines) {
+    if (lines == null) widgets.delete(String(id));
+    else widgets.set(String(id), Array.isArray(lines) ? lines.map(String) : [String(lines)]);
+  },
+  setTitle(title) { extLog("title", [title]); },
   confirm: async (message) => !!(await requestUi("confirm", { message: String(message || "") })),
   select: async (message, options) => await requestUi("select", {
     message: String(message || ""),
@@ -142,6 +173,7 @@ const ui = {
 };
 const pi = {
   on(event, fn) { if (typeof fn === "function") handlers.push([event, fn]); },
+  events: eventsBus,
   logger: {
     info(...args) { extLog("info", args); },
     warn(...args) { extLog("warn", args); },
@@ -149,7 +181,7 @@ const pi = {
     debug(...args) { extLog("debug", args); },
   },
   getActiveTools() { return tools.filter((t) => !activeTools || activeTools.has(t.name)).map((t) => t.name); },
-  getAllTools() { return tools; },
+  getAllTools() { return tools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })); },
   setActiveTools(names) { activeTools = Array.isArray(names) ? new Set(names.map(String)) : null; },
   registerTool(def) {
     if (def && typeof def.name === "string" && typeof def.execute === "function") {

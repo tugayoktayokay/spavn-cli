@@ -552,7 +552,17 @@ pub(crate) fn intercept_shell_anti_pattern(cmd: &str) -> Option<String> {
             .trim()
             .to_string()
     };
-    let tokens: Vec<&str> = first_seg.split_whitespace().collect();
+    let mut tokens: Vec<&str> = first_seg.split_whitespace().collect();
+    // Strip leading VAR=VALUE environment assignments (e.g. `LC_ALL=C grep -rn ...`).
+    while let Some(first_tok) = tokens.first() {
+        if let Some((k, _)) = first_tok.split_once('=') {
+            if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                tokens.remove(0);
+                continue;
+            }
+        }
+        break;
+    }
     let &bin = tokens.first()?;
     let only_pager_pipe = segments.len() == 1
         || (segments.len() == 2
@@ -561,8 +571,8 @@ pub(crate) fn intercept_shell_anti_pattern(cmd: &str) -> Option<String> {
                 .next()
                 .is_some_and(|b| matches!(b, "head" | "tail" | "wc")));
     match bin {
-        "grep" | "egrep" | "fgrep" | "rg" => {
-            let is_recursive = bin == "rg"
+        "grep" | "egrep" | "fgrep" | "rg" | "ripgrep" | "ag" | "ack" => {
+            let is_recursive = matches!(bin, "rg" | "ripgrep" | "ag" | "ack")
                 || tokens
                     .iter()
                     .skip(1)
@@ -574,18 +584,18 @@ pub(crate) fn intercept_shell_anti_pattern(cmd: &str) -> Option<String> {
                 );
             }
         }
-        "find" => {
+        "find" | "fd" | "locate" => {
             let has_action = tokens
                 .iter()
-                .any(|&t| matches!(t, "-exec" | "-delete" | "-ok" | "-print0"));
+                .any(|&t| matches!(t, "-exec" | "-delete" | "-ok" | "-print0" | "-x" | "-X"));
             if !has_action && only_pager_pipe {
                 return Some(
-                    "[SPAVN Bash Interceptor]: Blocked standalone `find` in `bash`. Use the built-in `glob` tool (`glob({\"pattern\": \"**/*...\", \"path\": \"...\"})`) which automatically skips `node_modules`, `target`, and `.git`."
+                    "[SPAVN Bash Interceptor]: Blocked standalone `find`/`fd` in `bash`. Use the built-in `glob` tool (`glob({\"pattern\": \"**/*...\", \"path\": \"...\"})`) which automatically skips `node_modules`, `target`, and `.git`."
                         .to_string(),
                 );
             }
         }
-        "cat" | "head" | "tail" | "sed" => {
+        "cat" | "head" | "tail" | "less" | "more" | "bat" | "sed" => {
             let has_complex_ops = first_seg.contains('>')
                 || first_seg.contains('<')
                 || first_seg.contains("&&")
@@ -599,6 +609,26 @@ pub(crate) fn intercept_shell_anti_pattern(cmd: &str) -> Option<String> {
                     "[SPAVN Bash Interceptor]: Blocked standalone `{}` in `bash`. Use the built-in `read` tool with line ranges (`read({{\"path\": \"file:start-end\"}})`) instead of shelling out.",
                     bin
                 ));
+            }
+        }
+        "perl" => {
+            let is_in_place = tokens.iter().skip(1).any(|t| {
+                t.starts_with("-i") || t.contains("i") && t.starts_with('-') && !t.starts_with("--")
+            });
+            if is_in_place && only_pager_pipe {
+                return Some(
+                    "[SPAVN Bash Interceptor]: Blocked `perl -i` in-place edit in `bash`. Use the built-in `edit` tool (supports multi-hunk atomic edits and `[path#TAG]` verification)."
+                        .to_string(),
+                );
+            }
+        }
+        "awk" => {
+            let is_in_place = first_seg.contains("-i inplace") || first_seg.contains("-i\tinplace");
+            if is_in_place && only_pager_pipe {
+                return Some(
+                    "[SPAVN Bash Interceptor]: Blocked `awk -i inplace` edit in `bash`. Use the built-in `edit` tool."
+                        .to_string(),
+                );
             }
         }
         _ => {}

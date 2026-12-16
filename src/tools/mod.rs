@@ -24,6 +24,7 @@ mod tests;
 pub mod todo;
 pub mod web;
 pub mod web_search;
+pub mod yield_tool;
 
 pub(crate) use archive::*;
 pub(crate) use browser::*;
@@ -990,8 +991,10 @@ pub(crate) fn execute_tool_pipeline(
         Err(blocked) => return ToolOutcome::blocked(blocked, source),
     };
     let mut tool_output = match normalized.as_str() {
-        "read" | "read_file" | "cat" | "view" => exec_read(ctx, &args),
-        "edit" | "edit_file" | "replace" | "patch" => exec_edit_guarded(ctx, &args),
+        "read" | "read_file" | "cat" | "view" | "notebookread" => exec_read(ctx, &args),
+        "edit" | "edit_file" | "replace" | "patch" | "multiedit" | "notebookedit" => {
+            exec_edit_guarded(ctx, &args)
+        }
         "write" | "write_file" | "create_file" | "save" => exec_write_guarded(ctx, &args),
         "bash" | "run_command" | "shell" | "exec" | "terminal" => exec_bash(ctx, &args),
         "search" | "grep" | "rg" | "find_in_files" => exec_search(ctx, &args),
@@ -999,7 +1002,7 @@ pub(crate) fn execute_tool_pipeline(
         "memory" | "recall_memory" | "remember" => exec_memory(ctx, &args),
         "skill" | "load_skill" | "use_skill" => exec_skill(&args),
         "web" | "web_search" | "websearch" | "webfetch" | "web_fetch" => exec_web(ctx, &args),
-        "subagent" | "spawn_submodels" | "task" | "delegate" => exec_subagent(ctx, &args),
+        "subagent" | "spawn_submodels" | "task" | "delegate" | "agent" => exec_subagent(ctx, &args),
         "lsp" | "mcp" | "goto_definition" | "find_references" | "document_symbols" => {
             exec_lsp_and_mcp(ctx, &args)
         }
@@ -1028,7 +1031,7 @@ pub(crate) fn execute_tool_pipeline(
         "tts" | "speak" => exec_tts(ctx, &args),
         "generate_image" | "image_gen" | "image" => exec_generate_image(ctx, &args),
         "archive" | "history" | "session_history" => exec_archive(&args),
-        "todo" | "todos" | "todowrite" => exec_todo(ctx, &args),
+        "todo" | "todos" | "todowrite" | "todoread" => exec_todo(ctx, &args),
         "find" | "find_code" | "locate" => exec_find(ctx, &args),
         other if other.starts_with("mcp__") => exec_mcp_direct(ctx, other, &args),
         "ask" | "ask_user" | "clarify" => exec_ask(ctx, &args),
@@ -1209,6 +1212,7 @@ pub fn parallel_safe_tool(name: &str) -> bool {
             | "read_file"
             | "cat"
             | "view"
+            | "notebookread"
             | "search"
             | "grep"
             | "rg"
@@ -1280,7 +1284,10 @@ pub fn batch_call_safe(ctx: &ToolContext, name: &str, args_json: &str) -> bool {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let default_target = if matches!(norm.as_str(), "read" | "read_file" | "cat" | "view") {
+    let default_target = if matches!(
+        norm.as_str(),
+        "read" | "read_file" | "cat" | "view" | "notebookread"
+    ) {
         match raw_path {
             Some(p) => p,
             None => return true, // missing-path error returns immediately without prompting
@@ -1392,6 +1399,8 @@ pub fn phase_locked_tool(name: &str) -> bool {
             | "edit_file"
             | "replace"
             | "patch"
+            | "multiedit"
+            | "notebookedit"
             | "bash"
             | "run_command"
             | "shell"

@@ -220,6 +220,7 @@ pub fn tool_definitions() -> Value {
                         "kind": { "type": "string", "enum": ["scout", "worker"], "description": "Agent kind: 'scout' (read-only, default) or 'worker' (full tools in isolated git worktree)" },
                         "max_steps": { "type": "integer", "description": "Step budget (default 24 scout / 40 worker, max 80)" },
                         "model": { "type": "string", "description": "Model override, e.g. local | flash" },
+                        "output_schema": { "type": "object", "description": "Optional JSON Schema that sub-agent(s) must satisfy via the `yield` tool" },
                         "tasks": {
                             "type": "array",
                             "description": "Up to 8 sub-tasks run concurrently",
@@ -231,7 +232,8 @@ pub fn tool_definitions() -> Value {
                                     "expected_output": { "type": "string" },
                                     "kind": { "type": "string", "enum": ["scout", "worker"] },
                                     "max_steps": { "type": "integer" },
-                                    "model": { "type": "string" }
+                                    "model": { "type": "string" },
+                                    "output_schema": { "type": "object", "description": "Optional JSON Schema that this sub-agent must satisfy via `yield`" }
                                 },
                                 "required": ["task"]
                             }
@@ -361,7 +363,7 @@ pub fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "eval",
-                "description": "Run code in a persistent stateful Python (`py`) or JavaScript (`js`) kernel. Variables, imports, and functions persist across calls until `reset: true`. Ideal for data analysis, multi-step calculations, JSON/CSV transforms, and quick prototyping.",
+                "description": "Run code in a persistent stateful Python (`py`) or JavaScript (`js`) kernel with built-in workspace preludes (`read`, `write`, `edit`, `sh`, `search`, `glob`, `find`, `memory`, `browser`, `computer`, `tool.<name>(args)` — `await` in JS). Variables, imports, and functions persist across calls until `reset: true`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -378,19 +380,24 @@ pub fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "browser",
-                "description": "Persistent headless Chrome/Chromium browser session (keeps cookies, login state, DOM, and localStorage across turns until `op='close'` or `reset: true`). Subsequent calls (`text`, `screenshot`, `click`, `fill`, `eval_js`) may omit `url` to act on the currently open tab.",
+                "description": "Persistent headless Chrome/Chromium browser session (keeps cookies, login state, DOM, console/network buffers, and tabs across turns until `op='close'` or `reset: true`). Supports `open`/`text`, `screenshot`, `eval_js`, `a11y`/`snapshot`, `console`, `network`, `hover`, `type`, `press_key`, `select`, `wait_for`, `tabs`/`new_tab`/`switch_tab`/`close_tab`, and `close`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "op": { "type": "string", "enum": ["open", "text", "screenshot", "eval_js", "close"], "description": "Action: `open`/`text` (rendered text), `screenshot` (PNG attached to vision), `eval_js` (run JS in page), `close` (shut down persistent session)" },
+                        "op": { "type": "string", "enum": ["open", "text", "screenshot", "eval_js", "a11y", "snapshot", "console", "network", "hover", "type", "press_key", "select", "wait_for", "tabs", "new_tab", "switch_tab", "close_tab", "close"], "description": "Browser action" },
                         "url": { "type": "string", "description": "Target `http(s)://` URL (public or localhost dev server; optional once a tab is already open)" },
-                        "selector": { "type": "string", "description": "Optional CSS selector to extract text from" },
+                        "selector": { "type": "string", "description": "Optional CSS selector (text extract, hover, type, select, wait_for)" },
                         "click": { "type": "string", "description": "Optional CSS selector to click before reading/screenshotting" },
                         "fill": { "type": "object", "properties": { "selector": { "type": "string" }, "value": { "type": "string" } }, "description": "Optional input field to fill before clicking/reading" },
+                        "text": { "type": "string", "description": "Text for `type`, option for `select`, or substring for `wait_for`" },
+                        "key": { "type": "string", "description": "Key name for `press_key` (Enter, Tab, Escape, Backspace, ArrowDown, ...)" },
+                        "target_id": { "type": "string", "description": "Tab id/index/URL substring for `switch_tab` / `close_tab`" },
+                        "clear": { "type": "boolean", "description": "Clear captured buffer on `console` / `network`" },
+                        "failed_only": { "type": "boolean", "description": "Only failed or HTTP >=400 requests for `network`" },
                         "script": { "type": "string", "description": "JavaScript expression to evaluate when `op='eval_js'`" },
                         "width": { "type": "integer", "description": "Viewport width (default 1280)" },
                         "height": { "type": "integer", "description": "Viewport height (default 900)" },
-                        "wait_ms": { "type": "integer", "description": "Wait time after navigation in ms (default 2000)" },
+                        "wait_ms": { "type": "integer", "description": "Wait time after navigation or wait_for timeout in ms (default 2000)" },
                         "reset": { "type": "boolean", "description": "Restart the persistent browser profile cleanly before running" }
                     }
                 }
@@ -822,7 +829,9 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }));
-        for mcp in discover_configured_mcp_tools() {
+        let mut mcp_tools = discover_configured_mcp_tools();
+        mcp_tools.sort_by(|a, b| a.qualified_name.cmp(&b.qualified_name));
+        for mcp in mcp_tools {
             arr.push(json!({
                 "type": "function",
                 "function": {
@@ -912,7 +921,12 @@ pub fn tool_definitions_for_turn_with_session_in(
     cwd: &std::path::Path,
 ) -> Value {
     let mut base = tool_definitions_for_phase(phase);
-    let ext_tools = crate::hooks::extension_tool_definitions(cwd);
+    let mut ext_tools = crate::hooks::extension_tool_definitions(cwd);
+    ext_tools.sort_by(|a, b| {
+        let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+        an.cmp(bn)
+    });
     if !ext_tools.is_empty() {
         if let Value::Array(items) = &mut base {
             for tool in ext_tools {

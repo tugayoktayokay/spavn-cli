@@ -92,6 +92,7 @@ pub struct SubagentTask {
     pub max_steps: usize,
     pub model: Option<String>,
     pub timeout_secs: u64,
+    pub output_schema: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +105,8 @@ pub struct SubagentResult {
     pub final_text: String,
     pub applied_files: Vec<String>,
     pub patch_conflict_path: Option<PathBuf>,
+    pub yielded_data: Option<Value>,
+    pub schema_overridden: bool,
 }
 
 impl SubagentResult {
@@ -127,6 +130,15 @@ impl SubagentResult {
                 "\n- Patch conflict: saved to {} (not half-applied)",
                 patch_path.display()
             ));
+        }
+        if self.schema_overridden {
+            header.push_str(
+                "\n- Schema note: output_schema retry budget exhausted; accepted override",
+            );
+        }
+        if let Some(data) = &self.yielded_data {
+            let pretty = serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());
+            return format!("{}\n\n```json\n{}\n```", header, pretty);
         }
         format!("{}\n\n{}", header, self.final_text)
     }
@@ -511,6 +523,13 @@ pub fn parse_subagent_tasks(
                 .and_then(|v| v.as_u64())
                 .or_else(|| args.get("timeout_secs").and_then(|v| v.as_u64()))
                 .unwrap_or(DEFAULT_TIMEOUT_SECS);
+            let output_schema = item
+                .get("output_schema")
+                .or_else(|| item.get("schema"))
+                .or_else(|| args.get("output_schema"))
+                .or_else(|| args.get("schema"))
+                .filter(|v| v.is_object())
+                .cloned();
 
             tasks.push(SubagentTask {
                 task: t.to_string(),
@@ -520,6 +539,7 @@ pub fn parse_subagent_tasks(
                 max_steps,
                 model,
                 timeout_secs,
+                output_schema,
             });
         }
         return Ok(tasks);
@@ -546,6 +566,11 @@ pub fn parse_subagent_tasks(
         .get("timeout_secs")
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_TIMEOUT_SECS);
+    let output_schema = args
+        .get("output_schema")
+        .or_else(|| args.get("schema"))
+        .filter(|v| v.is_object())
+        .cloned();
 
     Ok(vec![SubagentTask {
         task: task.to_string(),
@@ -555,6 +580,7 @@ pub fn parse_subagent_tasks(
         max_steps,
         model: shared_model_opt,
         timeout_secs,
+        output_schema,
     }])
 }
 
@@ -666,8 +692,8 @@ pub fn run_single_subagent(
     sub_ctx.sandbox = parent_ctx.sandbox;
     sub_ctx.can_prompt = false;
     sub_ctx.current_model = resolved_model.clone();
-    // Filter tools for this agent kind
-    let sub_tools = match task_spec.kind {
+    // Filter tools for this agent kind and expose `yield` for structured submission.
+    let mut sub_tools = match task_spec.kind {
         AgentKind::Scout => {
             let mut tools = tool_definitions_for_phase(crate::spavn_engine::AgentPhase::Plan);
             if let Value::Array(items) = &mut tools {
@@ -679,7 +705,15 @@ pub fn run_single_subagent(
                         .unwrap_or("");
                     matches!(
                         name,
-                        "read" | "search" | "glob" | "lsp" | "memory" | "web" | "skill"
+                        "read"
+                            | "search"
+                            | "find"
+                            | "glob"
+                            | "lsp"
+                            | "memory"
+                            | "archive"
+                            | "web"
+                            | "skill"
                     )
                 });
             }
@@ -700,18 +734,23 @@ pub fn run_single_subagent(
             tools
         }
     };
+    if let Value::Array(items) = &mut sub_tools {
+        items.push(crate::tools::yield_tool::yield_tool_definition());
+    }
 
     let system_prompt = match task_spec.kind {
         AgentKind::Scout => {
-            "You are a focused, read-only SPAVN Sub-Agent. Use `read`, `search`, `glob`, `lsp`, \
-             `memory`, `web`, and `skill` to investigate the codebase and return a concise, \
-             high-signal summary with exact file:line references. Do not speculate."
+            "You are a focused, read-only SPAVN Sub-Agent. Use `read`, `search`, `find`, `glob`, \
+             `lsp`, `memory`, `archive`, `web`, and `skill` to investigate the codebase and return \
+             a concise, high-signal summary with exact file:line references. Do not speculate. \
+             When `output_schema` is provided (or to submit structured findings), call `yield`."
         }
         AgentKind::Worker => {
             "You are a SPAVN Sub-Agent Worker responsible for implementing code changes.\n\
              - Own the change end-to-end.\n\
              - No stubs, placeholders, or partial implementations; finish all reachable work.\n\
              - Run a verification check (build, test, lint, or syntax check via `bash` or inspection) before finishing.\n\
+             - When `output_schema` is provided, call `yield` with matching `data` (or `error`).\n\
              - In your final response, explicitly report:\n  \
                1. Changed files (paths).\n  \
                2. Verification exercised (exact command run and output status).\n  \
@@ -729,6 +768,14 @@ pub fn run_single_subagent(
             task_spec.expected_output.trim()
         ));
     }
+    if let Some(schema) = &task_spec.output_schema {
+        let pretty_schema =
+            serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
+        user_prompt.push_str(&format!(
+            "\n\n## Output Schema (REQUIRED: submit via `yield` tool)\n```json\n{}\n```",
+            pretty_schema
+        ));
+    }
 
     let mut msgs = vec![
         crate::router::ChatMessage::system(system_prompt),
@@ -742,6 +789,9 @@ pub fn run_single_subagent(
     let mut loop_halted: Option<String> = None;
     let mut last_error: Option<String> = None;
     let mut status = SubagentStatus::Completed;
+    let mut yield_state =
+        crate::tools::yield_tool::YieldState::new(task_spec.output_schema.clone());
+    let mut schema_nudge_left: usize = usize::from(task_spec.output_schema.is_some());
     // Parent-visible progress: agent start line (non-quiet mode)
     if crate::hud::stdin_is_tty() {
         crate::hud::spinner_print(&format!(
@@ -767,6 +817,8 @@ pub fn run_single_subagent(
                 final_text: "[Subagent cancelled via Esc/Ctrl+C]".to_string(),
                 applied_files: Vec::new(),
                 patch_conflict_path: None,
+                yielded_data: None,
+                schema_overridden: false,
             };
             if crate::hud::stdin_is_tty() {
                 crate::hud::spinner_print(&format!(
@@ -796,6 +848,8 @@ pub fn run_single_subagent(
                 ),
                 applied_files: Vec::new(),
                 patch_conflict_path: None,
+                yielded_data: None,
+                schema_overridden: false,
             };
             if crate::hud::stdin_is_tty() {
                 crate::hud::spinner_print(&format!(
@@ -872,6 +926,21 @@ pub fn run_single_subagent(
                         break;
                     }
 
+                    if matches!(tname.as_str(), "yield" | "submit_result") {
+                        let out = crate::tools::yield_tool::handle_yield_call(
+                            &mut yield_state,
+                            &tc.function.arguments,
+                        );
+                        msgs.push(crate::router::ChatMessage::tool_result(
+                            tc.id,
+                            tname.clone(),
+                            out,
+                        ));
+                        if yield_state.is_finished() {
+                            break;
+                        }
+                        continue;
+                    }
                     let out = match task_spec.kind {
                         AgentKind::Scout => {
                             if matches!(
@@ -889,7 +958,7 @@ pub fn run_single_subagent(
                                 execute_tool(&mut sub_ctx, &tname, &tc.function.arguments)
                             } else {
                                 format!(
-                                    "Subagent error: only read-only tools (read, search, glob, memory, web, lsp, skill) are allowed for scout agents; cannot run '{}'.",
+                                    "Subagent error: only read-only tools (read, search, find, glob, memory, archive, web, lsp, skill, yield) are allowed for scout agents; cannot run '{}'.",
                                     tname
                                 )
                             }
@@ -913,6 +982,60 @@ pub fn run_single_subagent(
                     msgs.push(crate::router::ChatMessage::tool_result(tc.id, tname, out));
                 }
 
+                if let Some(outcome) = yield_state.final_yield.take() {
+                    let (y_status, y_text, y_data, y_over) = match outcome {
+                        crate::tools::yield_tool::YieldOutcome::Success {
+                            data,
+                            schema_overridden,
+                        } => {
+                            let pretty = serde_json::to_string_pretty(&data)
+                                .unwrap_or_else(|_| data.to_string());
+                            (
+                                SubagentStatus::Completed,
+                                pretty,
+                                Some(data),
+                                schema_overridden,
+                            )
+                        }
+                        crate::tools::yield_tool::YieldOutcome::Failed { error } => (
+                            SubagentStatus::failed(error.clone()),
+                            format!("[Subagent yielded failure: {}]", error),
+                            None,
+                            false,
+                        ),
+                    };
+                    let res = SubagentResult {
+                        task_index: task_idx,
+                        task_label: task_label.clone(),
+                        kind: task_spec.kind,
+                        status: y_status.clone(),
+                        steps_used,
+                        final_text: y_text,
+                        applied_files: Vec::new(),
+                        patch_conflict_path: None,
+                        yielded_data: y_data,
+                        schema_overridden: y_over,
+                    };
+                    if crate::hud::stdin_is_tty() {
+                        let (mark, color) = if y_status == SubagentStatus::Completed {
+                            ("✓", GREEN)
+                        } else {
+                            ("✗", YELLOW)
+                        };
+                        crate::hud::spinner_print(&format!(
+                            "{}{} Sub-agent #{} [{}] yielded: {} ({} steps){}\n",
+                            color,
+                            mark,
+                            task_idx + 1,
+                            task_spec.kind.as_str(),
+                            y_status.as_str(),
+                            steps_used,
+                            RESET
+                        ));
+                    }
+                    return res;
+                }
+
                 if let Some(note) = loop_halted {
                     let fail_reason = format!("loop detected: {}", note);
                     status = SubagentStatus::failed(fail_reason);
@@ -926,6 +1049,8 @@ pub fn run_single_subagent(
                         final_text: format!("{}\n\nPartial transcript:\n{}", note, partial),
                         applied_files: Vec::new(),
                         patch_conflict_path: None,
+                        yielded_data: None,
+                        schema_overridden: false,
                     };
                     if crate::hud::stdin_is_tty() {
                         crate::hud::spinner_print(&format!(
@@ -950,6 +1075,18 @@ pub fn run_single_subagent(
             .trim()
             .to_string();
         if !ans.is_empty() {
+            if task_spec.output_schema.is_some()
+                && schema_nudge_left > 0
+                && step + 1 < task_spec.max_steps
+            {
+                schema_nudge_left -= 1;
+                msgs.push(crate::router::ChatMessage::user(
+                    "[SPAVN Yield Required]: This task specifies `output_schema`. Call the `yield` tool with `{\"data\": ...}` matching the schema (or `{\"error\": \"...\"}`).",
+                ));
+                continue;
+            }
+            let assembled_sections = (!yield_state.sections.is_empty())
+                .then(|| Value::Object(yield_state.sections.clone()));
             let res = SubagentResult {
                 task_index: task_idx,
                 task_label: task_label.clone(),
@@ -959,6 +1096,8 @@ pub fn run_single_subagent(
                 final_text: ans,
                 applied_files: Vec::new(),
                 patch_conflict_path: None,
+                yielded_data: assembled_sections,
+                schema_overridden: false,
             };
             if crate::hud::stdin_is_tty() {
                 crate::hud::spinner_print(&format!(
@@ -1039,6 +1178,8 @@ pub fn run_single_subagent(
             })
     };
 
+    let assembled_sections =
+        (!yield_state.sections.is_empty()).then(|| Value::Object(yield_state.sections.clone()));
     let res = SubagentResult {
         task_index: task_idx,
         task_label: task_label.clone(),
@@ -1048,6 +1189,8 @@ pub fn run_single_subagent(
         final_text: final_ans,
         applied_files: Vec::new(),
         patch_conflict_path: None,
+        yielded_data: assembled_sections,
+        schema_overridden: false,
     };
 
     if crate::hud::stdin_is_tty() {
@@ -1188,6 +1331,8 @@ pub fn exec_subagent(ctx: &mut ToolContext, args: &Value) -> String {
                     final_text: "[Subagent panicked; its result is missing. Re-run it alone with `subagent`.]".to_string(),
                     applied_files: Vec::new(),
                     patch_conflict_path: None,
+                    yielded_data: None,
+                    schema_overridden: false,
                 },
             })
             .collect()
@@ -1374,6 +1519,8 @@ mod tests {
             final_text: "Schema verified.".to_string(),
             applied_files: Vec::new(),
             patch_conflict_path: None,
+            yielded_data: None,
+            schema_overridden: false,
         };
         let r2 = SubagentResult {
             task_index: 1,
@@ -1384,6 +1531,8 @@ mod tests {
             final_text: "Ran out of steps.".to_string(),
             applied_files: vec!["src/foo.rs".to_string()],
             patch_conflict_path: None,
+            yielded_data: None,
+            schema_overridden: false,
         };
         let r3 = SubagentResult {
             task_index: 2,
@@ -1394,6 +1543,8 @@ mod tests {
             final_text: "Encountered fatal error.".to_string(),
             applied_files: Vec::new(),
             patch_conflict_path: None,
+            yielded_data: None,
+            schema_overridden: false,
         };
 
         let formatted = format_results(&[r1, r2, r3]);
@@ -1456,6 +1607,8 @@ mod tests {
                     .to_string(),
             applied_files: Vec::new(),
             patch_conflict_path: None,
+            yielded_data: None,
+            schema_overridden: false,
         };
         let report = res.format_report();
         assert!(report.contains(
