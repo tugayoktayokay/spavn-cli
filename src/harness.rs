@@ -11,6 +11,7 @@
 //! loop, since callers reference these constants by name.
 
 use crate::spavn_engine::AgentPhase;
+pub mod path_guard;
 pub mod removal_guard;
 pub mod tamper;
 pub mod version_guard;

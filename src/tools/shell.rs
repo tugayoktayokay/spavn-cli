@@ -609,6 +609,20 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
         return blocked;
     }
     let cwd = args.get("cwd").and_then(|v| v.as_str());
+    let guard_root = match cwd {
+        Some(c) => {
+            let path = crate::config::expand_user_path(c);
+            if path.is_absolute() {
+                path
+            } else {
+                ctx.effective_workspace_cwd().join(path)
+            }
+        }
+        None => ctx.effective_workspace_cwd(),
+    };
+    if let Err(blocked) = crate::harness::path_guard::guard_shell_command(&guard_root, command) {
+        return blocked;
+    }
     let user_cfg = crate::config::load_user_config();
     let (hard_timeout_sec, clamp_notice) = crate::tools::clamp_tool_timeout(
         "bash",

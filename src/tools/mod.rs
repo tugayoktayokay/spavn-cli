@@ -1060,6 +1060,9 @@ fn exec_edit_guarded(ctx: &mut ToolContext, args: &Value) -> String {
         ],
     );
     let cwd = ctx.effective_workspace_cwd();
+    if let Err(block) = crate::harness::path_guard::guard_write_target(&cwd, raw_path) {
+        return block;
+    }
     let mut warnings: Vec<String> = Vec::new();
     match crate::rules::check_edit_content(&cwd, "edit", path, new_text) {
         Err(block) => return block,
@@ -1082,6 +1085,9 @@ fn exec_write_guarded(ctx: &mut ToolContext, args: &Value) -> String {
     let path = rule_target_path(raw_path);
     let content = get_str_alias(args, &["content", "text", "body", "code"]);
     let cwd = ctx.effective_workspace_cwd();
+    if let Err(block) = crate::harness::path_guard::guard_write_target(&cwd, raw_path) {
+        return block;
+    }
     let mut warnings: Vec<String> = Vec::new();
     match crate::rules::check_edit_content(&cwd, "write", path, content) {
         Err(block) => return block,
