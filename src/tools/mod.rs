@@ -152,6 +152,9 @@ pub struct ToolContext {
     /// Monotonic set of optional tool names unlocked for local models during this session.
     /// Keeping unlocked tools sticky prevents KV-prefix cache invalidation between turns.
     pub unlocked_local_tools: std::collections::BTreeSet<String>,
+    /// Shell actions the human explicitly declined in this session. Shared across cloned
+    /// contexts so a denied target cannot be rerouted through another command form.
+    pub denied_shell_actions: Arc<std::sync::Mutex<Vec<crate::guard::DeniedShellAction>>>,
 }
 
 pub(crate) fn fnv1a_hash64(bytes: &[u8]) -> u64 {

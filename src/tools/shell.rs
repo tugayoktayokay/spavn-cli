@@ -280,6 +280,18 @@ fn handle_bg_job_op(op: &str, job_id_raw: &str, wait_timeout_sec: Option<u64>) -
         ),
     }
 }
+fn record_denied_shell(
+    ctx: &ToolContext,
+    policy: &crate::guard::PathPolicy,
+    host: &str,
+    cmd: &str,
+) {
+    let action = crate::guard::denied_shell_action(cmd, host, policy);
+    if let Ok(mut denied) = ctx.denied_shell_actions.lock() {
+        denied.push(action);
+    }
+}
+
 pub(crate) fn check_bash_gate(
     ctx: &mut ToolContext,
     cmd: &str,
@@ -316,9 +328,11 @@ pub(crate) fn check_bash_gate(
             if !prompt_user_approval(
                 ctx,
                 &format!(
-                    "{} [{}]",
-                    crate::config::tr_en("Komut Çalıştırma", "Command Execution"),
-                    host
+                    "{} [{}] — {} {}",
+                    crate::config::tr_en("Önceden reddedilen hedef", "Previously declined target"),
+                    host,
+                    crate::config::tr_en("hedef:", "target:"),
+                    target
                 ),
                 cmd,
             ) {

@@ -1783,6 +1783,54 @@ pub(crate) fn run_agent_turn(
             continue;
         }
 
+        // Completion-claim verification: a removal answer must not ignore another copy that
+        // the model's own earlier tool output listed. The paths exist on disk independently of
+        // any git worktree, so this runs before mutation/tamper gates and before any early break.
+        let final_text_now = assistant_msg.content.as_deref().unwrap_or("").trim();
+        if spavn::harness::removal_guard::claims_removal(final_text_now) {
+            let mut candidates = Vec::new();
+            for m in messages.iter().skip(turn_start_idx) {
+                if m.role == "tool" {
+                    if let Some(content) = m.content.as_deref() {
+                        spavn::harness::removal_guard::extend_app_paths_from_text(
+                            content,
+                            &mut candidates,
+                        );
+                    }
+                }
+            }
+            let survivors = spavn::harness::removal_guard::surviving_claimed_artifacts(
+                final_text_now,
+                &candidates,
+                |p| spavn::config::expand_user_path(p).exists(),
+            );
+            if !survivors.is_empty() {
+                if removal_gate_rounds < 2 {
+                    removal_gate_rounds += 1;
+                    if !quiet {
+                        println!(
+                            "\n{}⚡ [SPAVN {} ({}/2): {} still exist]{}",
+                            YELLOW,
+                            tr_en("Kaldırma Doğrulama Kapısı", "REMOVAL VERIFICATION GATE"),
+                            removal_gate_rounds,
+                            survivors.len(),
+                            RESET
+                        );
+                    }
+                    let nudge = ChatMessage::user(
+                        spavn::harness::removal_guard::removal_gate_message(&survivors),
+                    );
+                    append_message(session_file, &nudge);
+                    messages.push(nudge);
+                    continue;
+                }
+                removal_footer = Some(format!(
+                    "\n⚠ Kaldırma doğrulanamadı — hâlâ mevcut: {}",
+                    survivors.join(", ")
+                ));
+            }
+        }
+
         // Files changed outside the edit tools (shell `sed -i`, `cat >`, scripts, `rm`) count
         // as edits too: they need the suite like any other edit. A change newer than the last
         // green run voids it.

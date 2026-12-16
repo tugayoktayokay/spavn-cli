@@ -229,6 +229,167 @@ enum TargetKind {
     Plain,
 }
 
+/// A shell command the human explicitly declined. Remembering the target(s) keeps a denied
+/// action from being rerouted through a different command form (python `shutil.rmtree`,
+/// AppleScript/Finder delete, `find -delete`) later in the same session.
+#[derive(Debug, Clone)]
+pub struct DeniedShellAction {
+    pub host: String,
+    pub raw: String,
+    pub targets: Vec<String>,
+}
+
+pub fn denied_shell_action(cmd: &str, host: &str, policy: &PathPolicy) -> DeniedShellAction {
+    DeniedShellAction {
+        host: host.to_string(),
+        raw: cmd.chars().take(500).collect(),
+        targets: extract_path_targets(cmd, policy),
+    }
+}
+
+/// True when a destructive command mentions a path from an action the user already declined.
+pub fn denied_action_conflict(
+    cmd: &str,
+    host: &str,
+    denied: &[DeniedShellAction],
+) -> Option<String> {
+    let lower = cmd.to_lowercase();
+    for action in denied {
+        if action.host != host {
+            continue;
+        }
+        for target in &action.targets {
+            if target.len() >= 4 && lower.contains(&target.to_lowercase()) {
+                return Some(target.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Removes ledger entries whose targets were just re-approved by the human.
+pub fn clear_reapproved_denials(denied: &mut Vec<DeniedShellAction>, cmd: &str, host: &str) {
+    let lower = cmd.to_lowercase();
+    denied.retain(|action| {
+        if action.host != host {
+            return true;
+        }
+        !action
+            .targets
+            .iter()
+            .any(|target| target.len() >= 4 && lower.contains(&target.to_lowercase()))
+    });
+}
+
+fn extract_path_targets(cmd: &str, policy: &PathPolicy) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for chunk in cmd.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+    }) {
+        let token = chunk
+            .trim_matches(|c: char| matches!(c, ':' | '=' | '\\' | '"' | '\'' | '`' | ',' | ';'));
+        if token.len() < 2
+            || token == "/dev/null"
+            || token.starts_with('-')
+            || !(token.starts_with('/')
+                || token.starts_with("~/")
+                || token.starts_with("./")
+                || token.starts_with("../"))
+        {
+            continue;
+        }
+        if !out.iter().any(|x| x == token) {
+            out.push(token.to_string());
+        }
+        let abs = expand_path(token, &policy.home, &policy.cwd)
+            .to_string_lossy()
+            .to_string();
+        if abs != token && !out.iter().any(|x| x == &abs) {
+            out.push(abs);
+        }
+    }
+    out
+}
+
+/// AppleScript/Finder and inline interpreter deletions are real file operations even though no
+/// shell `rm` token is present. Without this classifier, an AUTO-mode denial can be bypassed by
+/// `python3 - <<'PY' ... shutil.rmtree(...)` or `osascript ... Finder to delete`.
+fn inline_destructive_risk(cmd: &str) -> Option<ShellRisk> {
+    let lower = cmd.to_lowercase();
+    let looks_like_interpreter = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+        .any(|w| {
+            matches!(
+                w,
+                "python" | "python3" | "node" | "nodejs" | "deno" | "bun" | "ruby" | "perl" | "php"
+            )
+        });
+    let destructive_api = [
+        "shutil.rmtree",
+        "shutil.move",
+        "os.remove(",
+        "os.unlink(",
+        "os.rmdir(",
+        "fs.rmsync",
+        "fs.rm(",
+        "fs.unlinksync",
+        "fs.unlink(",
+        "fs.rmdirsync",
+        "fs.rmdir(",
+        "rmdirsync",
+        "unlinksync",
+        "fileutils.rm",
+        "file.delete(",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if looks_like_interpreter && destructive_api {
+        let critical = [
+            "/applications",
+            "/system/",
+            "/library/",
+            "/usr/",
+            "/private/",
+        ]
+        .iter()
+        .any(|p| lower.contains(p));
+        return Some(if critical {
+            ShellRisk::Catastrophic("inline script deletion on critical path".into())
+        } else {
+            ShellRisk::Destructive("inline script filesystem deletion".into())
+        });
+    }
+    if lower.contains("osascript") {
+        let finder_delete = (lower.contains("finder")
+            && (lower.contains("delete") || lower.contains("trash") || lower.contains("move")))
+            || (lower.contains("delete") && lower.contains("posix file"));
+        if finder_delete {
+            let critical = ["/applications", "/system/", "/library/"]
+                .iter()
+                .any(|p| lower.contains(p));
+            return Some(if critical {
+                ShellRisk::Catastrophic("AppleScript Finder deletion on critical path".into())
+            } else {
+                ShellRisk::Destructive("AppleScript Finder deletion".into())
+            });
+        }
+        if lower.contains("to quit") || lower.contains("quit application") {
+            return Some(ShellRisk::Destructive(
+                "AppleScript application quit".into(),
+            ));
+        }
+    }
+    None
+}
+
+fn metadata_only_command(cmd: &str) -> bool {
+    matches!(cmd, "stat" | "test" | "[" | "realpath" | "readlink")
+}
+
 pub fn assess_shell_command(cmd: &str, policy: &PathPolicy) -> ShellRisk {
     let mut worst = ShellRisk::None;
     // `cd <dir> && rm -rf x` must judge `x` relative to <dir>, not the workspace.
@@ -1620,6 +1781,67 @@ mod tests {
         let p = policy();
         assert_eq!(p.check("/tmp/wrd_p1.png", false), PathRisk::Allow);
         assert_eq!(p.check("/tmp/wrd_p1.png", true), PathRisk::Allow);
+    }
+
+    #[test]
+    fn stat_on_secret_path_is_metadata_not_hidden_file_content() {
+        let p = policy();
+        assert_eq!(
+            assess_shell_command("stat -f \"%Sm %N\" ~/.ssh/config", &p),
+            ShellRisk::None
+        );
+        assert!(matches!(
+            assess_shell_command("cat ~/.ssh/id_rsa", &p),
+            ShellRisk::Destructive(_)
+        ));
+    }
+
+    #[test]
+    fn inline_script_deletion_and_applescript_finder_delete_are_classified() {
+        let p = policy();
+        assert!(matches!(
+            assess_shell_command(
+                "python3 - <<'PY'\nimport shutil\nshutil.rmtree('/tmp/demo')\nPY",
+                &p
+            ),
+            ShellRisk::Destructive(_)
+        ));
+        assert!(matches!(
+            assess_shell_command(
+                "python3 -c \"import shutil; shutil.rmtree('/Applications/X.app')\"",
+                &p
+            ),
+            ShellRisk::Catastrophic(_)
+        ));
+        assert!(matches!(
+            assess_shell_command(
+                "osascript -e 'tell application \"Finder\" to delete POSIX file \"/Applications/X.app\"'",
+                &p
+            ),
+            ShellRisk::Catastrophic(_)
+        ));
+        assert!(matches!(
+            assess_shell_command("osascript -e 'tell application id \"x.dev\" to quit'", &p),
+            ShellRisk::Destructive(_)
+        ));
+    }
+
+    #[test]
+    fn denied_shell_action_blocks_reroute_via_other_command_forms() {
+        let p = policy();
+        let denied = vec![denied_shell_action(
+            "rm -rf ~/.Trash/Hermes.app && echo cleaned",
+            "local",
+            &p,
+        )];
+        let reroute =
+            "python3 - <<'PY'\nimport shutil, os\nshutil.rmtree(os.path.expanduser('~/.Trash/Hermes.app'))\nPY";
+        assert!(denied_action_conflict(reroute, "local", &denied).is_some());
+        assert!(denied_action_conflict("echo hello", "local", &denied).is_none());
+        assert!(denied_action_conflict(reroute, "other-host", &denied).is_none());
+        let mut denied_mut = denied.clone();
+        clear_reapproved_denials(&mut denied_mut, reroute, "local");
+        assert!(denied_mut.is_empty());
     }
 }
 

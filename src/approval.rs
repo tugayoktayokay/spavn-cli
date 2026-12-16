@@ -157,6 +157,50 @@ mod tests {
     }
 
     #[test]
+    fn denied_shell_target_cannot_be_rerouted_without_explicit_reapproval() {
+        let mut ctx = crate::tools::ToolContext::new(
+            AccessMode::Auto,
+            "local".to_string(),
+            std::path::PathBuf::from("/tmp"),
+            crate::spavn_engine::AgentPhase::Code,
+        );
+        ctx.approver = Arc::new(Stub(ApprovalAnswer::Deny));
+        let first = crate::tools::shell::check_bash_gate(
+            &mut ctx,
+            "rm -rf ~/.Trash/spavn-denied-test.app",
+            "local",
+            None,
+        );
+        assert!(first.is_err(), "first denial must be recorded: {first:?}");
+        assert_eq!(
+            ctx.denied_shell_actions
+                .lock()
+                .map(|d| d.len())
+                .unwrap_or(0),
+            1
+        );
+        let reroute = "python3 - <<'PY'\nimport shutil, os\nshutil.rmtree(os.path.expanduser('~/.Trash/spavn-denied-test.app'))\nPY";
+        let second = crate::tools::shell::check_bash_gate(&mut ctx, reroute, "local", None);
+        assert!(
+            second.is_err(),
+            "the denied target must not be deleted through python after the denial"
+        );
+        ctx.approver = Arc::new(Stub(ApprovalAnswer::Approve));
+        let third = crate::tools::shell::check_bash_gate(&mut ctx, reroute, "local", None);
+        assert!(
+            third.is_ok(),
+            "explicit reapproval must allow it: {third:?}"
+        );
+        assert_eq!(
+            ctx.denied_shell_actions
+                .lock()
+                .map(|d| d.len())
+                .unwrap_or(1),
+            0
+        );
+    }
+
+    #[test]
     fn sovereign_approves_and_widens_the_mode() {
         let mut ctx = crate::tools::ToolContext::new(
             AccessMode::Safe,
