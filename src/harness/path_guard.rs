@@ -423,5 +423,6 @@ mod shell_tests {
         assert!(guard_shell_command(&root, "grep -n foo src/main.rs").is_ok());
     }
 
+    #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
 }

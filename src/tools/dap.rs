@@ -29,6 +29,7 @@ struct AdapterConfig {
     connect_mode: String,
     host: Option<String>,
     port: Option<u16>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     socket: Option<String>,
 }
 
@@ -1148,6 +1149,7 @@ while True:
 
     #[test]
     fn unix_socket_adapter_roundtrip() {
+        let _guard = TEST_DAP_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "spavn-dap-unix-{}-{}",
             std::process::id(),
