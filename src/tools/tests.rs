@@ -285,6 +285,54 @@ mod phase_tests {
     }
 
     #[test]
+    fn ast_grep_structural_fallback_rewrites_and_supports_undo() {
+        let dir = std::env::temp_dir().join(format!("spavn-astfb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.rs");
+        fs::write(&file, "fn run() { old_call(alpha, beta); }\n").unwrap();
+        let mut c = ToolContext::new(
+            AccessMode::Sovereign,
+            "local".into(),
+            dir.clone(),
+            AgentPhase::Code,
+        );
+        let preview = super::search::exec_ast_grep_structural_fallback(
+            &mut c,
+            &dir,
+            "old_call($A, $B)",
+            Some("new_call($B, $A)"),
+            false,
+            "rust",
+        );
+        assert!(preview.contains("dry run"), "{preview}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "fn run() { old_call(alpha, beta); }\n"
+        );
+
+        let applied = super::search::exec_ast_grep_structural_fallback(
+            &mut c,
+            &dir,
+            "old_call($A, $B)",
+            Some("new_call($B, $A)"),
+            true,
+            "rust",
+        );
+        assert!(applied.starts_with("Successfully"), "{applied}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "fn run() { new_call(beta, alpha); }\n"
+        );
+        assert!(c.pop_undo().is_some());
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "fn run() { old_call(alpha, beta); }\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mcp_tool_list_keeps_real_names_and_flags_mutators() {
         let raw = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search_issues/v2","description":"Search issues","inputSchema":{"type":"object","properties":{"q":{"type":"string"}}}},{"name":"create_issue"}]}}"#;
         let tools = super::parse_mcp_tool_list_json("git hub", false, raw);

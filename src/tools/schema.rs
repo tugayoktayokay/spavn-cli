@@ -724,6 +724,22 @@ pub fn tool_definitions() -> Value {
         arr.push(json!({
             "type": "function",
             "function": {
+                "name": "commit",
+                "description": "Selective git commit in a shared worktree using an isolated GIT_INDEX_FILE. Commits ONLY agent-touched files (or an explicit `paths` subset), leaving other staged/unstaged work untouched. Use `op: \"draft\"` to preview or `op: \"commit\"` with `subject`.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["draft", "commit"] },
+                        "subject": { "type": "string", "description": "Commit subject line (required for op=commit)" },
+                        "body": { "type": "string", "description": "Optional commit body" },
+                        "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of paths to commit (defaults to files edited in this session)" }
+                    }
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
                 "name": "ast_edit",
                 "description": "Structural AST codemod rewrite powered by `sg` (ast-grep). Same engine as `ast_grep`; requires `rewrite` and applies by default.",
                 "parameters": {
@@ -1069,6 +1085,9 @@ pub fn tool_definitions_for_turn_with_session_in(
     if lower.contains("goal") || lower.contains("hedef") {
         unlocked_local_tools.insert("goal".to_string());
     }
+    if lower.contains("commit") {
+        unlocked_local_tools.insert("commit".to_string());
+    }
 
     if let Value::Array(items) = base {
         let filtered: Vec<Value> = items
@@ -1101,6 +1120,7 @@ pub fn tool_definitions_for_turn_with_session_in(
                     | "learn"
                     | "think"
                     | "goal"
+                    | "commit"
                     | "security_scan"
                     | "video_read"
                     | "github"

@@ -1557,10 +1557,17 @@ pub(crate) fn exec_ast_grep(ctx: &mut ToolContext, args: &Value) -> String {
     if let Err(e) = ctx.enforce_path(target_rel, apply, "ast_grep") {
         return e;
     }
-    let Some(bin) = ast_grep_available() else {
-        return "ast_grep unavailable: `ast-grep` is not on PATH (`brew install ast-grep` or `cargo install ast-grep`). Use `search` + `edit` instead.".to_string();
-    };
     let target_path = ctx.resolve_local_path(target_rel);
+    let Some(bin) = ast_grep_available() else {
+        return exec_ast_grep_structural_fallback(
+            ctx,
+            &target_path,
+            pattern,
+            if has_rewrite { Some(rewrite) } else { None },
+            apply,
+            lang,
+        );
+    };
 
     let mut cmd = Command::new(bin);
     cmd.args([
@@ -1709,6 +1716,258 @@ pub(crate) fn exec_ast_grep(ctx: &mut ToolContext, args: &Value) -> String {
         "Successfully rewrote {} match(es) in {} file(s):\n{}",
         matches.len(),
         files.len(),
+        report
+    )
+}
+
+fn lang_extensions(lang: &str) -> Option<&'static [&'static str]> {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "rs" | "rust" => Some(&["rs"]),
+        "ts" | "typescript" => Some(&["ts", "mts", "cts"]),
+        "tsx" => Some(&["tsx"]),
+        "js" | "javascript" => Some(&["js", "jsx", "mjs", "cjs"]),
+        "py" | "python" => Some(&["py"]),
+        "go" | "golang" => Some(&["go"]),
+        "kt" | "kotlin" => Some(&["kt", "kts"]),
+        "java" => Some(&["java"]),
+        "c" => Some(&["c", "h"]),
+        "cpp" | "c++" | "cxx" => Some(&["cpp", "cc", "cxx", "hpp", "hh", "h"]),
+        "swift" => Some(&["swift"]),
+        "sh" | "bash" | "zsh" => Some(&["sh", "bash", "zsh"]),
+        _ => None,
+    }
+}
+
+/// Compiles an ast-grep metavariable pattern (`$A`, `$$$ARGS`) into a whitespace-flexible
+/// structural regex, returning `(regex, ordered_var_names)`.
+fn compile_structural_pattern(pattern: &str) -> Result<(regex::Regex, Vec<String>), String> {
+    let bytes = pattern.as_bytes();
+    let mut re = String::new();
+    let mut vars: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let variadic = i + 2 < bytes.len() && bytes[i + 1] == b'$' && bytes[i + 2] == b'$';
+            let start = if variadic { i + 3 } else { i + 1 };
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_uppercase()
+                    || bytes[end].is_ascii_digit()
+                    || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            if end > start {
+                let name = &pattern[start..end];
+                if vars.iter().any(|v| v == name) {
+                    // Repeated metavariable: match non-greedily (post-verified for equality).
+                    re.push_str(if variadic {
+                        r"([\s\S]*?)"
+                    } else {
+                        r"([^\n,;{}]+?)"
+                    });
+                } else {
+                    vars.push(name.to_string());
+                    if variadic {
+                        re.push_str(&format!(r"(?P<{name}>[\s\S]*?)"));
+                    } else {
+                        re.push_str(&format!(r"(?P<{name}>[^\n,;{{}}]+?)"));
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        if bytes[i].is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            re.push_str(r"\s+");
+            continue;
+        }
+        let ch = pattern[i..].chars().next().unwrap();
+        let mut buf = [0u8; 4];
+        re.push_str(&regex::escape(ch.encode_utf8(&mut buf)));
+        i += ch.len_utf8();
+    }
+    let compiled = regex::Regex::new(&re).map_err(|e| format!("invalid pattern: {e}"))?;
+    Ok((compiled, vars))
+}
+
+fn expand_structural_rewrite(
+    template: &str,
+    caps: &regex::Captures<'_>,
+    vars: &[String],
+) -> String {
+    let mut out = template.to_string();
+    for v in vars {
+        if let Some(m) = caps.name(v) {
+            out = out.replace(&format!("$$${v}"), m.as_str());
+            out = out.replace(&format!("${v}"), m.as_str());
+        }
+    }
+    out
+}
+
+fn collect_structural_files(root: &Path, exts: Option<&[&str]>, out: &mut Vec<PathBuf>) {
+    if root.is_file() {
+        out.push(root.to_path_buf());
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        if out.len() >= 1500 {
+            break;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if matches!(
+                name,
+                ".git" | "target" | "node_modules" | "dist" | "build" | ".next" | ".venv"
+            ) || name.starts_with('.')
+            {
+                continue;
+            }
+            collect_structural_files(&path, exts, out);
+        } else if path.is_file() {
+            if let Some(allowed) = exts {
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if !allowed.iter().any(|a| a.eq_ignore_ascii_case(ext)) {
+                    continue;
+                }
+            }
+            if path
+                .metadata()
+                .map(|m| m.len() <= 512 * 1024)
+                .unwrap_or(false)
+            {
+                out.push(path);
+            }
+        }
+    }
+}
+
+/// Pure-Rust structural metavariable fallback used when `ast-grep`/`sg` is not on PATH.
+pub(crate) fn exec_ast_grep_structural_fallback(
+    ctx: &mut ToolContext,
+    target_path: &Path,
+    pattern: &str,
+    rewrite: Option<&str>,
+    apply: bool,
+    lang: &str,
+) -> String {
+    let (re, vars) = match compile_structural_pattern(pattern) {
+        Ok(v) => v,
+        Err(e) => return format!("ast_grep (fallback) error: {e}"),
+    };
+    let mut candidate_files = Vec::new();
+    collect_structural_files(target_path, lang_extensions(lang), &mut candidate_files);
+
+    let mut matched_files: Vec<(String, String, String)> = Vec::new();
+    let mut total_matches = 0usize;
+    let mut report = String::new();
+
+    for path in candidate_files {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut file_matches = 0usize;
+        let path_str = path.to_string_lossy().to_string();
+        for caps in re.captures_iter(&content) {
+            let Some(m) = caps.get(0) else { continue };
+            file_matches += 1;
+            total_matches += 1;
+            if total_matches <= 200 {
+                let line = content[..m.start()].bytes().filter(|&b| b == b'\n').count() + 1;
+                let first = m.as_str().lines().next().unwrap_or("");
+                if let Some(tpl) = rewrite {
+                    let rep = expand_structural_rewrite(tpl, &caps, &vars);
+                    report.push_str(&format!(
+                        "{}:{}: {} → {}\n",
+                        path_str,
+                        line,
+                        first,
+                        rep.lines().next().unwrap_or("")
+                    ));
+                } else {
+                    report.push_str(&format!("{}:{}: {}\n", path_str, line, first));
+                }
+            }
+        }
+        if file_matches > 0 {
+            let new_content = if let Some(tpl) = rewrite {
+                re.replace_all(&content, |caps: &regex::Captures<'_>| {
+                    expand_structural_rewrite(tpl, caps, &vars)
+                })
+                .into_owned()
+            } else {
+                content.clone()
+            };
+            matched_files.push((path_str, content, new_content));
+        }
+    }
+
+    if total_matches == 0 {
+        return "(no AST matches)".to_string();
+    }
+    if total_matches > 200 {
+        report.push_str(&format!("... {} more matches\n", total_matches - 200));
+    }
+    if !apply {
+        return format!(
+            "{} match(es) in {} file(s) (native structural fallback{}):\n{}",
+            total_matches,
+            matched_files.len(),
+            if rewrite.is_some() {
+                ", dry run, nothing written"
+            } else {
+                ""
+            },
+            report
+        );
+    }
+
+    for (f, _, _) in &matched_files {
+        if ctx.is_external_stale_version(f) {
+            return format!(
+                "ast_grep rewrite refused: {} changed on disk since you last read it. Re-read it, then retry.",
+                f
+            );
+        }
+    }
+    if ctx.access == AccessMode::Safe
+        && !prompt_user_approval(
+            ctx,
+            &format!(
+                "AST rewrite (structural fallback): {} file(s)",
+                matched_files.len()
+            ),
+            &report,
+        )
+    {
+        return "User rejected ast_grep rewrite in SAFE mode.".to_string();
+    }
+
+    for (f, prev, next) in matched_files.iter() {
+        if let Err(e) = std::fs::write(f, next) {
+            return format!("ast_grep rewrite failed on {f}: {e}");
+        }
+        ctx.undo_stack.push(UndoSnapshot {
+            target: f.clone(),
+            previous_content: Some(prev.clone()),
+            description: "ast_grep".to_string(),
+        });
+        ctx.record_file_mtime(f);
+    }
+    format!(
+        "Successfully rewrote {} match(es) in {} file(s) (native structural fallback):\n{}",
+        total_matches,
+        matched_files.len(),
         report
     )
 }

@@ -13,6 +13,7 @@
 use crate::spavn_engine::AgentPhase;
 pub mod path_guard;
 pub mod removal_guard;
+pub mod selective_commit;
 pub mod tamper;
 pub mod version_guard;
 pub mod worktree;

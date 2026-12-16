@@ -600,6 +600,19 @@ fn exec_read_url(
 pub(crate) fn exec_read(ctx: &mut ToolContext, args: &Value) -> String {
     let raw_arg = get_str_alias(args, &["path", "file_path", "file", "filepath"]);
     let raw_trimmed = raw_arg.trim();
+    if crate::internal_urls::is_internal_url(raw_trimmed) {
+        let s = args
+            .get("start_line")
+            .or_else(|| args.get("offset"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let e = args
+            .get("end_line")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let cwd = ctx.effective_workspace_cwd();
+        return crate::internal_urls::read_internal_url(&cwd, raw_trimmed, s, e);
+    }
     if raw_trimmed.starts_with("http://") || raw_trimmed.starts_with("https://") {
         let s = args
             .get("start_line")

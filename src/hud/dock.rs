@@ -525,6 +525,13 @@ pub fn compute_input_suggestions(input_buf: &str) -> Vec<(String, String)> {
                 ),
             ),
             (
+                "/secrets",
+                tr_en(
+                    "/secrets ($$SEC<N>$$ Gizli Kasa: Sızdırmaz Enjeksiyon)",
+                    "/secrets ($$SEC<N>$$ Secret Vault: Zero-Leak Injection)",
+                ),
+            ),
+            (
                 "/rules",
                 tr_en("/rules (Keşfedilen Kurallar)", "/rules (Discovered Rules)"),
             ),

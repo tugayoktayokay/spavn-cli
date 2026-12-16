@@ -236,7 +236,14 @@ fn project_profile_and_registry_commands_dispatch() {
     let mut phase = AgentPhase::Code;
     let mut role = AgentRoleKey::Auto;
     let mut thinking = true;
-    for cmd in ["/profile", "/tools", "/rules", "/checks", "/extensions"] {
+    for cmd in [
+        "/profile",
+        "/secrets",
+        "/tools",
+        "/rules",
+        "/checks",
+        "/extensions",
+    ] {
         assert!(
             matches!(
                 run_cmd(cmd, &mut ctx, &mut phase, &mut role, &mut thinking),

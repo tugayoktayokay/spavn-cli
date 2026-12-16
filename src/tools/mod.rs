@@ -990,6 +990,10 @@ pub(crate) fn execute_tool_pipeline(
         Ok(contexts) => contexts,
         Err(blocked) => return ToolOutcome::blocked(blocked, source),
     };
+    let secrets_active = crate::secrets::has_secrets();
+    if secrets_active {
+        let _ = crate::secrets::substitute_json_value(&mut args);
+    }
     let mut tool_output = match normalized.as_str() {
         "read" | "read_file" | "cat" | "view" | "notebookread" => exec_read(ctx, &args),
         "edit" | "edit_file" | "replace" | "patch" | "multiedit" | "notebookedit" => {
@@ -1028,6 +1032,7 @@ pub(crate) fn execute_tool_pipeline(
         "computer" | "desktop" => exec_computer(ctx, &args),
         "checkpoint" => exec_checkpoint(ctx, &args),
         "rewind" => exec_rewind(ctx, &args),
+        "commit" | "selective_commit" => exec_selective_commit_tool(ctx, &args),
         "tts" | "speak" => exec_tts(ctx, &args),
         "generate_image" | "image_gen" | "image" => exec_generate_image(ctx, &args),
         "archive" | "history" | "session_history" => exec_archive(&args),
@@ -1050,10 +1055,16 @@ pub(crate) fn execute_tool_pipeline(
             }
         }
     };
+    if secrets_active {
+        tool_output = crate::secrets::redact_text(&tool_output);
+    }
     tool_output = crate::hooks::run_post_tool(&hook_cwd, &normalized, &args, &tool_output);
     if !pre_contexts.is_empty() {
         tool_output.push_str("\n\n");
         tool_output.push_str(&pre_contexts.join("\n\n"));
+    }
+    if secrets_active {
+        tool_output = crate::secrets::redact_text(&tool_output);
     }
     ToolOutcome::ok(tool_output).with_source(source)
 }
@@ -1118,8 +1129,14 @@ fn exec_edit_guarded(ctx: &mut ToolContext, args: &Value) -> String {
 
 fn exec_write_guarded(ctx: &mut ToolContext, args: &Value) -> String {
     let raw_path = get_str_alias(args, &["path", "file_path", "file", "filepath"]);
-    let path = rule_target_path(raw_path);
     let content = get_str_alias(args, &["content", "text", "body", "code"]);
+    if crate::internal_urls::is_internal_url(raw_path) {
+        return match crate::internal_urls::write_internal_url(raw_path, content) {
+            Ok(msg) => msg,
+            Err(e) => format!("write error: {e}"),
+        };
+    }
+    let path = rule_target_path(raw_path);
     let cwd = ctx.effective_workspace_cwd();
     if let Err(block) = crate::harness::path_guard::guard_write_target(&cwd, raw_path) {
         return block;
@@ -1136,6 +1153,106 @@ fn exec_write_guarded(ctx: &mut ToolContext, args: &Value) -> String {
         append_rule_warnings(&mut out, &warnings);
     }
     out
+}
+
+/// Selective commit tool: commits only agent-touched paths (or an explicit subset) using an
+/// isolated temporary `GIT_INDEX_FILE`, leaving other staged/unstaged work untouched.
+fn exec_selective_commit_tool(ctx: &mut ToolContext, args: &Value) -> String {
+    let op = get_str_alias(args, &["op", "action"]).trim().to_lowercase();
+    let op = if op.is_empty() { "commit" } else { op.as_str() };
+    let cwd = ctx.effective_workspace_cwd();
+    let touched: Vec<String> = ctx.undo_stack.iter().map(|s| s.target.clone()).collect();
+    let explicit: Option<Vec<String>> = args
+        .get("paths")
+        .or_else(|| args.get("files"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+
+    match op {
+        "draft" | "preview" | "status" => {
+            match crate::harness::selective_commit::draft_selective_commit(
+                &cwd,
+                &touched,
+                explicit.as_deref(),
+            ) {
+                Ok(d) => {
+                    let mut out = format!(
+                        "Selective commit draft ({}):\n  selected ({}): {}\n",
+                        d.repo_root.display(),
+                        d.selected_paths.len(),
+                        d.selected_paths.join(", ")
+                    );
+                    if !d.untouched_dirty_paths.is_empty() {
+                        out.push_str(&format!(
+                            "  untouched dirty ({}): {}\n",
+                            d.untouched_dirty_paths.len(),
+                            d.untouched_dirty_paths.join(", ")
+                        ));
+                    }
+                    if !d.diff_stat.trim().is_empty() {
+                        out.push_str("\nDiff stat:\n");
+                        out.push_str(&d.diff_stat);
+                    }
+                    out
+                }
+                Err(e) => format!("commit draft error: {e}"),
+            }
+        }
+        "commit" | "create" => {
+            let subject = get_str_alias(args, &["subject", "message", "title"]).trim();
+            if subject.is_empty() {
+                return "commit error: missing required `subject`.".to_string();
+            }
+            let body = get_str_alias(args, &["body", "details"]).trim();
+            let body_opt = if body.is_empty() { None } else { Some(body) };
+            if ctx.access == AccessMode::Safe
+                && !prompt_user_approval(
+                    ctx,
+                    &format!("Selective git commit: {subject}"),
+                    &format!(
+                        "paths: {}",
+                        explicit.as_deref().unwrap_or(&touched).join(", ")
+                    ),
+                )
+            {
+                return "User rejected selective commit in SAFE mode.".to_string();
+            }
+            match crate::harness::selective_commit::execute_selective_commit(
+                &cwd,
+                &touched,
+                explicit.as_deref(),
+                subject,
+                body_opt,
+            ) {
+                Ok(r) => {
+                    let short = &r.commit_sha[..r.commit_sha.len().min(10)];
+                    let mut out = format!(
+                        "Committed {} ({}) — {} file(s): {}",
+                        short,
+                        r.subject,
+                        r.committed_paths.len(),
+                        r.committed_paths.join(", ")
+                    );
+                    if !r.untouched_dirty_paths.is_empty() {
+                        out.push_str(&format!(
+                            "\nUntouched dirty files preserved: {}",
+                            r.untouched_dirty_paths.join(", ")
+                        ));
+                    }
+                    out
+                }
+                Err(e) => format!("commit error: {e}"),
+            }
+        }
+        other => format!("commit error: unknown op `{other}` (expected `draft` or `commit`)."),
+    }
 }
 
 /// Asks the human a clarifying question. Without someone to answer (sub-agent, headless run,
@@ -1414,6 +1531,8 @@ pub fn phase_locked_tool(name: &str) -> bool {
             | "desktop"
             | "checkpoint"
             | "rewind"
+            | "commit"
+            | "selective_commit"
             | "tts"
             | "speak"
             | "generate_image"

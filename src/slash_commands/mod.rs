@@ -198,6 +198,7 @@ static SLASH_HANDLERS: &[SlashHandler] = &[
     cmd_exit,
     cmd_reload,
     cmd_profile,
+    cmd_secrets,
     cmd_tools,
     cmd_rules,
     cmd_checks,
@@ -320,6 +321,73 @@ fn cmd_profile(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
         return Some(SlashOutcome::Handled);
     }
     None
+}
+
+fn cmd_secrets(_c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
+    let trimmed = input.trim();
+    let rest = trimmed
+        .strip_prefix("/secrets")
+        .or_else(|| trimmed.strip_prefix("/sırlar"))
+        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))?;
+    let rest = rest.trim();
+    if rest.is_empty() || rest == "list" {
+        let items = crate::secrets::list_secrets();
+        if items.is_empty() {
+            println!(
+                "\n{}Secrets vault is empty.{} Use `/secrets env <VAR>` or `/secrets set <NAME> <VALUE>`.\n",
+                DIM, RESET
+            );
+        } else {
+            println!("\n{}Registered secrets (values hidden):{}", BOLD, RESET);
+            for (id, name, len) in items {
+                let label = name.unwrap_or_else(|| "(unnamed)".to_string());
+                println!(
+                    "  {}• $$SEC{}$${}  {} ({} chars)",
+                    CYAN, id, RESET, label, len
+                );
+            }
+            println!();
+        }
+        return Some(SlashOutcome::Handled);
+    }
+    if let Some(var) = rest.strip_prefix("env ").map(str::trim) {
+        match crate::secrets::register_from_env(var) {
+            Ok(ph) => println!("\n{}✓ Registered `{}` as {}{}\n", GREEN, var, ph, RESET),
+            Err(e) => println!("\n{}✗ {}{}\n", RED, e, RESET),
+        }
+        return Some(SlashOutcome::Handled);
+    }
+    if let Some(set_rest) = rest.strip_prefix("set ").map(str::trim) {
+        let mut parts = set_rest.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("").trim();
+        let value = parts.next().unwrap_or("").trim();
+        if name.is_empty() || value.is_empty() {
+            println!("\n{}Usage: /secrets set <NAME> <VALUE>{}\n", YELLOW, RESET);
+        } else {
+            match crate::secrets::register_secret(Some(name), value) {
+                Ok(ph) => println!("\n{}✓ Registered `{}` as {}{}\n", GREEN, name, ph, RESET),
+                Err(e) => println!("\n{}✗ {}{}\n", RED, e, RESET),
+            }
+        }
+        return Some(SlashOutcome::Handled);
+    }
+    if let Some(key) = rest
+        .strip_prefix("rm ")
+        .or_else(|| rest.strip_prefix("del "))
+        .map(str::trim)
+    {
+        if crate::secrets::remove_secret(key) {
+            println!("\n{}✓ Removed secret `{}`{}\n", GREEN, key, RESET);
+        } else {
+            println!("\n{}Secret `{}` not found.{}\n", YELLOW, key, RESET);
+        }
+        return Some(SlashOutcome::Handled);
+    }
+    println!(
+        "\n{}Usage: /secrets [list | env <VAR> | set <NAME> <VALUE> | rm <ID|NAME>]{}\n",
+        YELLOW, RESET
+    );
+    Some(SlashOutcome::Handled)
 }
 
 fn cmd_exit(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
