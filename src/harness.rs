@@ -3236,6 +3236,13 @@ pub fn is_non_code_path(path: &str) -> bool {
         ".gif",
         ".lock",
         ".gitignore",
+        ".tmp",
+        ".bak",
+        ".log",
+        ".old",
+        ".orig",
+        ".cache",
+        ".swp",
     ]
     .iter()
     .any(|e| p.ends_with(e))

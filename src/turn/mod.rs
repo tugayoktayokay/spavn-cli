@@ -2018,6 +2018,11 @@ pub(crate) fn run_agent_turn(
             // Weakened tests (skip added, assertions or tests removed, test config changed)
             // turn any green run into a false proof. The model is told once to restore them;
             // if they stay weakened the answer says so, whatever the suite reported.
+            let tamper_findings = tamper::filter_legitimate_test_updates(
+                tamper_findings,
+                &ctx.current_prompt,
+                &modified_files_in_turn,
+            );
             let tampered = !tamper_findings.is_empty();
             if tampered && !tamper_nudged {
                 tamper_nudged = true;

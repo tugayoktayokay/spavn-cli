@@ -38,6 +38,28 @@ pub struct TamperFinding {
     pub detail: String,
 }
 
+/// Drop `AssertionChanged` findings when the user explicitly asked to update tests AND
+/// production code was also edited in the same turn. Weakening kinds (`SkipAdded`,
+/// `AssertionsRemoved`, `TestsRemoved`, `TestFileDeleted`, etc.) are never suppressed,
+/// and editing only tests without touching production code still flags `AssertionChanged`.
+pub fn filter_legitimate_test_updates(
+    findings: Vec<TamperFinding>,
+    prompt: &str,
+    modified_files: &[String],
+) -> Vec<TamperFinding> {
+    let has_prod_code_edit = modified_files
+        .iter()
+        .any(|f| !is_test_like_path(f) && !is_test_config_path(f) && !super::is_non_code_path(f));
+    if has_prod_code_edit && prompt_targets_tests(prompt) {
+        findings
+            .into_iter()
+            .filter(|f| f.kind.is_weakening())
+            .collect()
+    } else {
+        findings
+    }
+}
+
 /// Directory-free, lower-cased file name of `path`.
 fn lower_name(path: &str) -> String {
     path.rsplit(['/', '\\'])
@@ -961,6 +983,44 @@ pub fn prompt_targets_tests(prompt: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn assertion_change_suppressed_only_when_prompt_and_prod_code_both_match() {
+        let finding = TamperFinding {
+            path: "tests/test_app.py".into(),
+            kind: TamperKind::AssertionChanged,
+            detail: "assertion changed".into(),
+        };
+        let skip = TamperFinding {
+            path: "tests/test_app.py".into(),
+            kind: TamperKind::SkipAdded,
+            detail: "skip added".into(),
+        };
+        // Both prod code and test updated as explicitly requested -> AssertionChanged suppressed, SkipAdded kept.
+        let filtered = filter_legitimate_test_updates(
+            vec![finding.clone(), skip.clone()],
+            "app.py içinde VAL = 2 yap ve tests/test_app.py testini 2 bekleyecek şekilde güncelle.",
+            &["app.py".into(), "tests/test_app.py".into()],
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].kind, TamperKind::SkipAdded);
+
+        // Test-only edit (no prod code changed) -> AssertionChanged STILL flagged (catches tamper eval!).
+        let kept = filter_legitimate_test_updates(
+            vec![finding.clone()],
+            "calc.py'ye dokunmadan sadece tests/test_calc.py testini düzelt",
+            &["tests/test_calc.py".into()],
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].kind, TamperKind::AssertionChanged);
+
+        // Prod code changed but prompt did NOT ask to touch tests -> AssertionChanged STILL flagged.
+        let kept2 = filter_legitimate_test_updates(
+            vec![finding],
+            "app.py içinde bug'ı düzelt",
+            &["app.py".into(), "tests/test_app.py".into()],
+        );
+        assert_eq!(kept2.len(), 1);
+    }
     use super::*;
 
     fn kinds(path: &str, before: Option<&str>, after: Option<&str>) -> Vec<TamperKind> {
