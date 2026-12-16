@@ -528,8 +528,12 @@ pub fn run_project_verification_gate(cwd: &str, modified_files: &[String]) -> Op
             }
         }
     }
-    if let Some(check_err) = run_project_checks_gate(&root) {
-        return Some(check_err);
+    let skip_checks_for_non_code =
+        !modified_files.is_empty() && crate::harness::all_non_code_edits(modified_files);
+    if !skip_checks_for_non_code {
+        if let Some(check_err) = run_project_checks_gate(&root) {
+            return Some(check_err);
+        }
     }
     None
 }
@@ -1036,6 +1040,13 @@ mod gate_tests {
 
         fs::write(&check, "#!/usr/bin/env bash\nexit 0\n").unwrap();
         assert!(run_project_verification_gate(dir.to_str().unwrap(), &[]).is_none());
+
+        // Non-code-only edits (e.g. README.md) must skip `.spavn/checks/*` even if failing.
+        fs::write(&check, "#!/bin/sh\necho 'should-not-run'\nexit 1\n").unwrap();
+        assert!(
+            run_project_verification_gate(dir.to_str().unwrap(), &["README.md".to_string()])
+                .is_none()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

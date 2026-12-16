@@ -639,6 +639,20 @@ pub fn format_results(results: &[SubagentResult]) -> String {
 /// Also handles "local" keyword by resolving through local discovery.
 pub fn resolve_subagent_model(model_override: Option<&str>, current_model: &str) -> String {
     let cfg = crate::config::load_user_config();
+    resolve_subagent_model_with_default(
+        model_override,
+        current_model,
+        &cfg.default_model,
+        cfg.local_discovery_url.as_deref(),
+    )
+}
+
+fn resolve_subagent_model_with_default(
+    model_override: Option<&str>,
+    current_model: &str,
+    default_model: &str,
+    local_discovery_url: Option<&str>,
+) -> String {
     let raw = match model_override {
         Some(m) if !m.trim().is_empty() && !m.trim().eq_ignore_ascii_case("default") => m.trim(),
         _ if !current_model.trim().is_empty()
@@ -646,16 +660,15 @@ pub fn resolve_subagent_model(model_override: Option<&str>, current_model: &str)
         {
             current_model.trim()
         }
-        _ => cfg.default_model.trim(),
+        _ => default_model.trim(),
     };
 
     if raw.is_empty() || raw.eq_ignore_ascii_case("default") {
-        cfg.default_model
+        default_model.to_string()
     } else if raw.eq_ignore_ascii_case("local") {
-        cfg.local_discovery_url
-            .as_deref()
+        local_discovery_url
             .and_then(crate::router::detect_active_local_model)
-            .unwrap_or(cfg.default_model)
+            .unwrap_or_else(|| default_model.to_string())
     } else {
         raw.to_string()
     }
@@ -1564,26 +1577,27 @@ mod tests {
 
     #[test]
     fn test_resolve_subagent_model_fallback_when_default_or_empty() {
-        let default_cfg = crate::config::load_user_config().default_model;
+        let default_cfg = "sonnet";
 
-        // None + "default" -> cfg.default_model
-        let m1 = resolve_subagent_model(None, "default");
+        // None + "default" -> default_model
+        let m1 = resolve_subagent_model_with_default(None, "default", default_cfg, None);
         assert_eq!(m1, default_cfg);
 
-        // None + "" -> cfg.default_model
-        let m2 = resolve_subagent_model(None, "");
+        // None + "" -> default_model
+        let m2 = resolve_subagent_model_with_default(None, "", default_cfg, None);
         assert_eq!(m2, default_cfg);
 
-        // Some("default") + "default" -> cfg.default_model
-        let m3 = resolve_subagent_model(Some("default"), "default");
+        // Some("default") + "default" -> default_model
+        let m3 = resolve_subagent_model_with_default(Some("default"), "default", default_cfg, None);
         assert_eq!(m3, default_cfg);
 
         // Some("custom") + "default" -> "custom"
-        let m4 = resolve_subagent_model(Some("custom-model"), "default");
+        let m4 =
+            resolve_subagent_model_with_default(Some("custom-model"), "default", default_cfg, None);
         assert_eq!(m4, "custom-model");
 
         // None + "parent-model" -> "parent-model"
-        let m5 = resolve_subagent_model(None, "parent-model");
+        let m5 = resolve_subagent_model_with_default(None, "parent-model", default_cfg, None);
         assert_eq!(m5, "parent-model");
 
         // Endpoint resolved from default_model must not have key or model named "default"

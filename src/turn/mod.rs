@@ -321,6 +321,8 @@ pub(crate) fn run_agent_turn(
     let mut modified_files_in_turn: Vec<String> = Vec::new();
     let mut unverified_edits_per_file: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
+    let mut mutation_epoch = 0usize;
+    let mut last_gate_passed_epoch: Option<usize> = None;
     let mut auto_verify_rounds = 0usize;
     // Last diagnostic handed to the model by the zero-stop gate; a repeat means the previous
     // round changed nothing relevant and re-sending it only costs an API turn.
@@ -1291,6 +1293,7 @@ pub(crate) fn run_agent_turn(
                         if !modified_files_in_turn.contains(&snap.target) {
                             modified_files_in_turn.push(snap.target.clone());
                         }
+                        mutation_epoch += 1;
                     }
                 }
 
@@ -1336,6 +1339,7 @@ pub(crate) fn run_agent_turn(
                                     if !modified_files_in_turn.contains(&resolved_p) {
                                         modified_files_in_turn.push(resolved_p.clone());
                                     }
+                                    mutation_epoch += 1;
                                     let streak = unverified_edits_per_file
                                         .entry(resolved_p.clone())
                                         .or_insert(0);
@@ -1897,13 +1901,19 @@ pub(crate) fn run_agent_turn(
             }
             if let Some(t) = newest_change {
                 failed_tests.note_mutation_at(t);
+                mutation_epoch += 1;
             }
         }
 
         // 4. Autonomous Zero-Stop Verification Gate after file edits (up to 4 auto-fix rounds).
         // An identical diagnostic means the previous round changed nothing relevant; re-sending
         // it just burns a whole API turn, so the gate stops nudging instead of looping.
-        if !modified_files_in_turn.is_empty() && auto_verify_rounds < 4 {
+        // Skip re-running once the gate already passed for the current `mutation_epoch` (e.g.
+        // after a subsequent read-only test run with zero new file edits).
+        if !modified_files_in_turn.is_empty()
+            && auto_verify_rounds < 4
+            && last_gate_passed_epoch != Some(mutation_epoch)
+        {
             let eff_cwd_buf = ctx.effective_workspace_cwd();
             let eff_cwd = eff_cwd_buf.as_path();
             let cwd_str = eff_cwd.to_string_lossy();
@@ -1928,40 +1938,43 @@ pub(crate) fn run_agent_turn(
                     messages.push(gate_msg);
                     continue;
                 }
-            } else if highest_verification_level < VerificationLevel::Compile {
-                let applicable = tools::find_manifest_dir_for_gate(
-                    eff_cwd,
-                    &modified_files_in_turn,
-                    "Cargo.toml",
-                )
-                .is_some()
-                    || tools::find_manifest_dir_for_gate(
+            } else {
+                last_gate_passed_epoch = Some(mutation_epoch);
+                if highest_verification_level < VerificationLevel::Compile {
+                    let applicable = tools::find_manifest_dir_for_gate(
                         eff_cwd,
                         &modified_files_in_turn,
-                        "tsconfig.json",
+                        "Cargo.toml",
                     )
                     .is_some()
-                    || tools::find_manifest_dir_for_gate(
-                        eff_cwd,
-                        &modified_files_in_turn,
-                        "go.work",
-                    )
-                    .is_some()
-                    || tools::find_manifest_dir_for_gate(
-                        eff_cwd,
-                        &modified_files_in_turn,
-                        "go.mod",
-                    )
-                    .is_some()
-                    || modified_files_in_turn.iter().any(|f| {
-                        std::path::Path::new(f)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("py"))
-                            .unwrap_or(false)
-                    });
-                if applicable {
-                    highest_verification_level = VerificationLevel::Compile;
+                        || tools::find_manifest_dir_for_gate(
+                            eff_cwd,
+                            &modified_files_in_turn,
+                            "tsconfig.json",
+                        )
+                        .is_some()
+                        || tools::find_manifest_dir_for_gate(
+                            eff_cwd,
+                            &modified_files_in_turn,
+                            "go.work",
+                        )
+                        .is_some()
+                        || tools::find_manifest_dir_for_gate(
+                            eff_cwd,
+                            &modified_files_in_turn,
+                            "go.mod",
+                        )
+                        .is_some()
+                        || modified_files_in_turn.iter().any(|f| {
+                            std::path::Path::new(f)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("py"))
+                                .unwrap_or(false)
+                        });
+                    if applicable {
+                        highest_verification_level = VerificationLevel::Compile;
+                    }
                 }
             }
         }

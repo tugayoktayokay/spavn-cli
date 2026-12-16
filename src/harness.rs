@@ -82,8 +82,7 @@ pub fn compact_prune_budget(max_ctx_tokens: usize) -> usize {
     }
 }
 
-/// Message-count limits feeding the full-compaction gate.
-pub const MESSAGE_COUNT_SOFT_LIMIT: usize = 160;
+/// Minimum message count required at turn start before full compaction summarizes a session.
 pub const MESSAGE_COUNT_HARD_LIMIT: usize = 6;
 
 /// Turn-recovery retry ceilings for each auto-continuation gate.
@@ -3613,24 +3612,9 @@ mod tests {
         assert!(should_full_compact(0, 90_000, 10, thr));
         // Turn start: message count alone NEVER triggers compaction while tokens are below threshold
         // (even 161+ small tool messages at 39.9k / 1M or 45k / 100k).
-        assert!(!should_full_compact(
-            0,
-            10_000,
-            MESSAGE_COUNT_SOFT_LIMIT + 1,
-            thr
-        ));
-        assert!(!should_full_compact(
-            0,
-            39_900,
-            MESSAGE_COUNT_SOFT_LIMIT + 1,
-            HIGH_CONTEXT_TOKEN_CAP
-        ));
-        assert!(!should_full_compact(
-            0,
-            thr - 1,
-            MESSAGE_COUNT_SOFT_LIMIT + 100,
-            thr
-        ));
+        assert!(!should_full_compact(0, 10_000, 161, thr));
+        assert!(!should_full_compact(0, 39_900, 161, HIGH_CONTEXT_TOKEN_CAP));
+        assert!(!should_full_compact(0, thr - 1, 260, thr));
         // Turn start: hitting token threshold DOES compact.
         assert!(should_full_compact(
             0,
@@ -3640,19 +3624,9 @@ mod tests {
         ));
         // Turn start: both limits low → no compaction.
         assert!(!should_full_compact(0, 10_000, 10, thr));
-        // Mid-turn: only the token threshold can trigger (soft count limit ignored).
-        assert!(should_full_compact(
-            5,
-            90_000,
-            MESSAGE_COUNT_SOFT_LIMIT + 1,
-            thr
-        ));
-        assert!(!should_full_compact(
-            5,
-            10_000,
-            MESSAGE_COUNT_SOFT_LIMIT + 1,
-            thr
-        ));
+        // Mid-turn: only the token threshold can trigger.
+        assert!(should_full_compact(5, 90_000, 161, thr));
+        assert!(!should_full_compact(5, 10_000, 161, thr));
     }
 
     #[test]
