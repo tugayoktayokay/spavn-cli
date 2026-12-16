@@ -40,6 +40,52 @@ pub(crate) const RESET: &str = "\x1b[0m";
 /// what it already gathered, avoiding local KV-cache prefill stalls on huge parallel reads.
 pub(crate) const LOCAL_READ_BUDGET: usize = 5;
 
+/// Investigation budgets keep diagnosis turns timeboxed like OMP: after the soft budget the
+/// model is reminded on every interval to either edit or report verified findings; at the
+/// hard budget non-mutation tools are locked and only edit/write (or a final answer) remain.
+pub(crate) const LOCAL_INVESTIGATION_SOFT: usize = 8;
+pub(crate) const CLOUD_INVESTIGATION_SOFT: usize = 10;
+pub(crate) const LOCAL_INVESTIGATION_HARD: usize = 12;
+pub(crate) const CLOUD_INVESTIGATION_HARD: usize = 16;
+pub(crate) const INVESTIGATION_NUDGE_INTERVAL: usize = 4;
+
+pub(crate) fn investigation_soft_budget(local: bool) -> usize {
+    if local {
+        LOCAL_INVESTIGATION_SOFT
+    } else {
+        CLOUD_INVESTIGATION_SOFT
+    }
+}
+
+pub(crate) fn investigation_hard_budget(local: bool) -> usize {
+    if local {
+        LOCAL_INVESTIGATION_HARD
+    } else {
+        CLOUD_INVESTIGATION_HARD
+    }
+}
+
+pub(crate) fn investigation_hard_locked(
+    consecutive_investigation_steps: usize,
+    local: bool,
+) -> bool {
+    consecutive_investigation_steps >= investigation_hard_budget(local)
+}
+
+/// Tools that may still run after the hard investigation budget is exhausted: mutations
+/// (which reset the investigation streak) and task-list bookkeeping.
+pub(crate) fn investigation_tool_allowed_when_locked(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_lowercase();
+    is_mutation_tool_name(&lower) || lower == "todo"
+}
+
+pub(crate) fn investigation_nudge_due(consecutive: usize, local: bool) -> bool {
+    let soft = investigation_soft_budget(local);
+    consecutive >= soft
+        && consecutive < investigation_hard_budget(local)
+        && (consecutive - soft) % INVESTIGATION_NUDGE_INTERVAL == 0
+}
+
 pub(crate) fn is_read_tool_name(name: &str) -> bool {
     matches!(
         name.trim().to_lowercase().as_str(),
@@ -281,7 +327,7 @@ pub(crate) fn run_agent_turn(
     let mut last_observed_total_tokens = 0usize;
     let mut consecutive_investigation_steps = 0usize;
     let mut total_turn_steps = 0usize;
-    let mut focus_gate_nudged = false;
+    let mut inv_blocked_rounds = 0usize;
     let mut file_read_spans: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     let mut last_read_cap_anchor = 0usize;
@@ -809,6 +855,14 @@ pub(crate) fn run_agent_turn(
         if let Some(tool_calls) = assistant_msg.tool_calls {
             consecutive_investigation_steps += 1;
             let tool_msg_start = messages.len();
+            let inv_locked_now =
+                investigation_hard_locked(consecutive_investigation_steps, endpoint.is_local());
+            let inv_any_allowed_call = tool_calls
+                .iter()
+                .any(|tc| investigation_tool_allowed_when_locked(&tc.function.name));
+            if inv_locked_now && !inv_any_allowed_call {
+                inv_blocked_rounds += 1;
+            }
             let mut local_read_count = 0usize;
             let mut batch_sigs: Vec<String> = tool_calls
                 .iter()
@@ -846,12 +900,15 @@ pub(crate) fn run_agent_turn(
             let mut budget_used = 0usize;
             let mut batch_idx = 0usize;
             while batch_idx < batch_calls.len() {
-                if !is_batchable(&batch_calls[batch_idx].0, &batch_calls[batch_idx].1, ctx) {
+                if inv_locked_now
+                    || !is_batchable(&batch_calls[batch_idx].0, &batch_calls[batch_idx].1, ctx)
+                {
                     batch_idx += 1;
                     continue;
                 }
                 let start = batch_idx;
                 while batch_idx < batch_calls.len()
+                    && !inv_locked_now
                     && is_batchable(&batch_calls[batch_idx].0, &batch_calls[batch_idx].1, ctx)
                 {
                     if endpoint.is_local()
@@ -908,6 +965,25 @@ pub(crate) fn run_agent_turn(
                     .unwrap_or(0);
                 let effective_count = call_count.max(prior_failure_count).max(prior_err_sig_count);
                 let guard_decision = evaluate_loop_guard(effective_count);
+
+                if inv_locked_now && !investigation_tool_allowed_when_locked(&tool_name) {
+                    prefetched.remove(&idx);
+                    let blocked_output = format!(
+                        "[SPAVN INVESTIGATION BUDGET EXHAUSTED ({} consecutive investigation steps without an edit; hard limit {})]: Investigation tools are locked for this turn. Do NOT read, search, grep, or run more device/repo diagnostics. Based on the evidence already gathered, either make the minimal edit now (edit/write) or stop calling tools and answer the user with: root cause, evidence, what remains unverified, and the next concrete step.",
+                        consecutive_investigation_steps,
+                        investigation_hard_budget(step_endpoint.is_local())
+                    );
+                    if !quiet {
+                        println!(
+                            "\n{}⚡ [SPAVN Investigation Budget: `{}` blocked (hard limit)]{}",
+                            YELLOW, tool_name, RESET
+                        );
+                    }
+                    let tool_msg = ChatMessage::tool_result(tc.id, tool_name, blocked_output);
+                    append_message(session_file, &tool_msg);
+                    messages.push(tool_msg);
+                    continue;
+                }
 
                 if guard_decision == LoopGuardDecision::StopTurn {
                     prefetched.remove(&idx);
@@ -1204,7 +1280,7 @@ pub(crate) fn run_agent_turn(
                 ) {
                     if tool_output.starts_with("Successfully ") {
                         consecutive_investigation_steps = 0;
-                        focus_gate_nudged = false;
+                        inv_blocked_rounds = 0;
                         turn_had_mutations = true;
                         highest_verification_level = VerificationLevel::None;
                         failed_tests.note_mutation();
@@ -1449,20 +1525,31 @@ pub(crate) fn run_agent_turn(
             if loop_guard_stopped {
                 break;
             }
-            let inv_budget = if step_endpoint.is_local() { 10 } else { 14 };
-            if consecutive_investigation_steps >= inv_budget && !focus_gate_nudged {
-                focus_gate_nudged = true;
+            if investigation_nudge_due(consecutive_investigation_steps, step_endpoint.is_local()) {
                 if let Some(last_tool_msg) = messages.last_mut() {
                     if last_tool_msg.role == "tool" {
                         let nudge_note = format!(
-                            "\n\n[SPAVN FOCUS GATE ({} consecutive read/search steps without an edit)]: Avoid redundant exploration (do NOT read `node_modules`, compiled bundles, or unrelated repositories). If you have enough evidence, apply the surgical edit or present your verified findings to the user.",
-                            consecutive_investigation_steps
+                            "\n\n[SPAVN FOCUS GATE ({} consecutive investigation steps without an edit; soft budget {}, hard limit {})]: You are spending too long diagnosing. Stop decompiling/grepping system/framework internals or repeating similar probes. Either apply the minimal surgical edit now or give the user a concise verified finding, the evidence for it, what remains unverified, and the next concrete experiment. At {} steps all read/search/shell tools are locked for this turn — only edit/write or a final answer remain.",
+                            consecutive_investigation_steps,
+                            investigation_soft_budget(step_endpoint.is_local()),
+                            investigation_hard_budget(step_endpoint.is_local()),
+                            investigation_hard_budget(step_endpoint.is_local())
                         );
                         if let Some(c) = &mut last_tool_msg.content {
                             c.push_str(&nudge_note);
                         }
                     }
                 }
+            }
+            if inv_locked_now && !inv_any_allowed_call && inv_blocked_rounds > 3 {
+                let stop_note = "[SPAVN INVESTIGATION BUDGET STOP]: The model kept requesting investigation tools after the hard limit. Turn stopped so the user can intervene or redirect.";
+                if !quiet {
+                    println!("\n{}⚡ [{}]{}", YELLOW, stop_note, RESET);
+                }
+                let stop_msg = ChatMessage::user(stop_note.to_string());
+                append_message(session_file, &stop_msg);
+                messages.push(stop_msg);
+                break;
             }
             if !ttsr_fresh.is_empty() {
                 if let Some(tool_msg) = messages

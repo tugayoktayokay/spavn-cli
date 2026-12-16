@@ -529,6 +529,51 @@ fn quiet_progress_line_is_single_line_and_bounded() {
 }
 
 #[test]
+fn investigation_budget_locks_diagnosis_and_allows_only_mutations() {
+    // Cloud: soft 10, hard 16; local: soft 8, hard 12.
+    assert!(!super::investigation_nudge_due(9, false));
+    assert!(super::investigation_nudge_due(10, false));
+    assert!(!super::investigation_nudge_due(11, false));
+    assert!(super::investigation_nudge_due(14, false));
+    assert!(!super::investigation_nudge_due(16, false));
+    assert!(!super::investigation_hard_locked(15, false));
+    assert!(super::investigation_hard_locked(16, false));
+
+    assert!(super::investigation_nudge_due(8, true));
+    assert!(!super::investigation_nudge_due(12, true));
+    assert!(!super::investigation_hard_locked(11, true));
+    assert!(super::investigation_hard_locked(12, true));
+
+    for allowed in [
+        "edit",
+        "write",
+        "replace",
+        "edit_file",
+        "write_file",
+        "todo",
+    ] {
+        assert!(
+            super::investigation_tool_allowed_when_locked(allowed),
+            "{allowed} should stay allowed"
+        );
+    }
+    for blocked in [
+        "read",
+        "grep",
+        "glob",
+        "bash",
+        "ast_grep",
+        "lsp",
+        "web_search",
+    ] {
+        assert!(
+            !super::investigation_tool_allowed_when_locked(blocked),
+            "{blocked} should be locked at the hard limit"
+        );
+    }
+}
+
+#[test]
 fn empty_stop_nudge_guides_large_file_splitting_after_long_reasoning() {
     let empty = super::build_empty_stop_nudge(0);
     assert!(empty.contains("empty response"));
