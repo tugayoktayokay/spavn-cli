@@ -287,6 +287,9 @@ pub fn assess_shell_command(cmd: &str, policy: &PathPolicy) -> ShellRisk {
             }
         }
     }
+    if let Some(risk) = inline_destructive_risk(cmd) {
+        escalate(&mut worst, risk);
+    }
     worst
 }
 
@@ -333,13 +336,15 @@ fn analyze_segment(tokens: &[Tok], policy: &PathPolicy) -> Option<ShellRisk> {
                 push(&mut out, risk);
             }
         }
-        if let Some(arg) = args.iter().find(|a| {
-            !a.text.starts_with('-') && is_secret_only_path(policy, &policy.resolve(&a.text))
-        }) {
-            push(
-                &mut out,
-                ShellRisk::Destructive(format!("hidden file access: {}", arg.text)),
-            );
+        if !metadata_only_command(&cmd) {
+            if let Some(arg) = args.iter().find(|a| {
+                !a.text.starts_with('-') && is_secret_only_path(policy, &policy.resolve(&a.text))
+            }) {
+                push(
+                    &mut out,
+                    ShellRisk::Destructive(format!("hidden file access: {}", arg.text)),
+                );
+            }
         }
     }
     if saw_sudo {

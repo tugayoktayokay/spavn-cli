@@ -302,10 +302,17 @@ pub(crate) fn check_bash_gate(
         ));
     }
 
-    let auto_sensitive =
-        matches!(risk, ShellRisk::Destructive(_)) || crate::config::host_is_sensitive(host);
-    match ctx.access {
-        AccessMode::Safe => {
+    let denied_conflict = if matches!(risk, ShellRisk::Destructive(_)) {
+        ctx.denied_shell_actions
+            .lock()
+            .ok()
+            .and_then(|denied| crate::guard::denied_action_conflict(cmd, host, &denied))
+    } else {
+        None
+    };
+    let mut already_approved = false;
+    if let Some(target) = denied_conflict {
+        if ctx.access != AccessMode::Sovereign {
             if !prompt_user_approval(
                 ctx,
                 &format!(
@@ -315,11 +322,41 @@ pub(crate) fn check_bash_gate(
                 ),
                 cmd,
             ) {
+                record_denied_shell(ctx, &policy, host, cmd);
+                return Err(if ctx.access == AccessMode::Safe {
+                    "User rejected command in SAFE mode.".to_string()
+                } else {
+                    "User declined sensitive command in AUTO mode.".to_string()
+                });
+            }
+            if let Ok(mut denied) = ctx.denied_shell_actions.lock() {
+                crate::guard::clear_reapproved_denials(&mut denied, cmd, host);
+            }
+            already_approved = true;
+        }
+    }
+
+    let auto_sensitive =
+        matches!(risk, ShellRisk::Destructive(_)) || crate::config::host_is_sensitive(host);
+    match ctx.access {
+        AccessMode::Safe => {
+            if !already_approved
+                && !prompt_user_approval(
+                    ctx,
+                    &format!(
+                        "{} [{}]",
+                        crate::config::tr_en("Komut Çalıştırma", "Command Execution"),
+                        host
+                    ),
+                    cmd,
+                )
+            {
+                record_denied_shell(ctx, &policy, host, cmd);
                 return Err("User rejected command in SAFE mode.".to_string());
             }
         }
         AccessMode::Auto => {
-            if auto_sensitive {
+            if auto_sensitive && !already_approved {
                 let reason = match &risk {
                     ShellRisk::Destructive(reason) => reason.clone(),
                     _ => format!(
@@ -341,6 +378,7 @@ pub(crate) fn check_bash_gate(
                     ),
                     cmd,
                 ) {
+                    record_denied_shell(ctx, &policy, host, cmd);
                     return Err("User declined sensitive command in AUTO mode.".to_string());
                 }
             }
@@ -617,6 +655,14 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
             &command.chars().take(300).collect::<String>(),
         )
     {
+        let policy = if ctx.last_cwd.is_dir() {
+            let mut p = ctx.policy.clone();
+            p.cwd = ctx.last_cwd.clone();
+            p
+        } else {
+            ctx.policy.clone()
+        };
+        record_denied_shell(ctx, &policy, &host, command);
         return "User declined sensitive script execution in AUTO mode.".to_string();
     }
     if let Some(intercept_msg) = intercept_shell_anti_pattern(command) {

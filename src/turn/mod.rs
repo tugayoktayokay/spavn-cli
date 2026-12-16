@@ -291,6 +291,8 @@ pub(crate) fn run_agent_turn(
     let mut highest_verification_level = VerificationLevel::None;
     let mut failed_tests = FailedTestRuns::default();
     let mut verification_nudges = 0usize;
+    let mut removal_gate_rounds = 0usize;
+    let mut removal_footer: Option<String> = None;
     let mut suite_auto_ran = false;
     // TTSR-style: each rule warning text is emitted at most once per turn so a
     // repeated model answer cannot loop the turn.
@@ -352,6 +354,10 @@ pub(crate) fn run_agent_turn(
             }
         }
     }
+
+    // Tool history below this index is the current turn; the removal completion gate only
+    // trusts evidence produced while working on the current request.
+    let turn_start_idx = messages.len();
 
     // Unbounded Turn Loop: continues until all tool calls, verification gates,
     // recovery retries, and queued steering/follow-up messages settle.
@@ -2188,6 +2194,23 @@ pub(crate) fn run_agent_turn(
                 println!("\n{}{}{}", YELLOW, f.trim(), RESET);
             }
             gate_set_tampered(true);
+        }
+        if let Some(f) = removal_footer.take() {
+            if let Some(c) = &mut assistant_msg.content {
+                if !c.contains(&f) {
+                    c.push_str(&f);
+                }
+            }
+            if let Some(last_m) = messages.last_mut() {
+                if last_m.role == "assistant" {
+                    last_m.content = assistant_msg.content.clone();
+                }
+            }
+            rewrite_session(session_file, messages);
+            gate_stat_add(GateStat::UnprovenFooter);
+            if !quiet {
+                println!("\n{}{}{}", YELLOW, f.trim(), RESET);
+            }
         }
         if let Some(f) = version_footer.take() {
             if let Some(c) = &mut assistant_msg.content {

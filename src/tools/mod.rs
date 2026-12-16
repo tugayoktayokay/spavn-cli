@@ -189,6 +189,7 @@ impl ToolContext {
             can_prompt: true,
             sandbox: false,
             unlocked_local_tools: std::collections::BTreeSet::new(),
+            denied_shell_actions: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
