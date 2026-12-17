@@ -171,7 +171,7 @@
       <text x="84" y="210" font-size="11" fill="#a78bfa">59ms</text>
       <text x="122" y="210" font-size="11" fill="#64748b">·</text>
       <text x="134" y="210" font-size="11" fill="#38bdf8">MCP + LSP</text>
-      <text x="290" y="210" text-anchor="end" font-size="11" fill="#64748b">v0.3.4</text>
+      <text x="290" y="210" text-anchor="end" font-size="11" fill="#64748b">v0.3.5</text>
     </g>
   </g>
 </svg>
