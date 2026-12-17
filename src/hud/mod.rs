@@ -27,14 +27,14 @@ pub mod toolcard;
 
 pub use cards::*;
 pub use dock::*;
+pub use fullscreen::{
+    clear_live_stream, clear_notices, enter_fullscreen, is_fullscreen_active, leave_fullscreen,
+    push_live_stream, push_notice, toggle_sidebar, wants_fullscreen_tui, FullScreenGuard,
+};
 pub use pickers::*;
 pub use theme::{
     clean_badge_label, cycle_theme_variant, render_user_message_block, set_theme_variant, theme,
     ColorCapability, Theme, ThemeVariant,
-};
-pub use fullscreen::{
-    clear_live_stream, clear_notices, enter_fullscreen, is_fullscreen_active, leave_fullscreen,
-    push_live_stream, push_notice, toggle_sidebar, wants_fullscreen_tui, FullScreenGuard,
 };
 pub use title::{
     clear_window_topic, restore_window_title, set_title_state, set_window_topic, TitleState,
@@ -1584,7 +1584,10 @@ pub fn set_sticky_dock_status(
         crate::spavn_engine::AgentPhase::Code => t.success,
     };
     let model_badge = if endpoint.is_local() {
-        format!("{}●{} {}{}{}", t.success, RESET, t.text, endpoint.key, RESET)
+        format!(
+            "{}●{} {}{}{}",
+            t.success, RESET, t.text, endpoint.key, RESET
+        )
     } else {
         format!("{}◆{} {}{}{}", t.accent, RESET, t.text, endpoint.key, RESET)
     };

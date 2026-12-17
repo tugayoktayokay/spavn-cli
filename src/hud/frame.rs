@@ -91,7 +91,9 @@ pub enum ResizeAction {
     /// In-place mode (e.g. Warp): re-arm settle timer without borrowing alt buffer.
     DeferInPlace,
     /// Burst went quiet (or user typed a key): optionally leave alt buffer and rebuild main screen once.
-    Settle { leave_alt: bool },
+    Settle {
+        leave_alt: bool,
+    },
 }
 
 /// OMP-style resize burst state machine: borrows the alternate screen once for the whole drag

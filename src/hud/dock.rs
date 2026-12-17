@@ -757,7 +757,10 @@ pub(crate) fn render_inline_dock(
     };
     let _ = busy_mode;
     let model_badge = if endpoint.is_local() {
-        format!("{}●{} {}{}{}", t.success, RESET, t.text, endpoint.key, RESET)
+        format!(
+            "{}●{} {}{}{}",
+            t.success, RESET, t.text, endpoint.key, RESET
+        )
     } else {
         format!("{}◆{} {}{}{}", t.accent, RESET, t.text, endpoint.key, RESET)
     };
@@ -928,8 +931,18 @@ pub(crate) fn render_inline_dock(
     let mut h_items = vec![
         format_context_usage_badge(),
         format!("{}{}{}", t.muted, tr_en("/: Menü", "/: Menu"), RESET),
-        format!("{}{}{}", t.muted, tr_en("/copy: Kopyala", "/copy: Copy"), RESET),
-        format!("{}@: {}{}", t.muted, tr_en("Dosya/Skill", "File/Skill"), RESET),
+        format!(
+            "{}{}{}",
+            t.muted,
+            tr_en("/copy: Kopyala", "/copy: Copy"),
+            RESET
+        ),
+        format!(
+            "{}@: {}{}",
+            t.muted,
+            tr_en("Dosya/Skill", "File/Skill"),
+            RESET
+        ),
         format!("{}/model{}", t.muted, RESET),
         format!("{}/diff{}", t.muted, RESET),
         format!("{}/commit{}", t.muted, RESET),
@@ -964,7 +977,12 @@ pub(crate) fn render_inline_dock(
             tr_en("Shift+Tab: Yetki", "Shift+Tab: Access"),
             RESET
         ));
-        h_items.push(format!("{}{}{}", t.subtle, tr_en("\\: Faz", "\\: Phase"), RESET));
+        h_items.push(format!(
+            "{}{}{}",
+            t.subtle,
+            tr_en("\\: Faz", "\\: Phase"),
+            RESET
+        ));
         if !input_chars.is_empty() {
             if let Some((s, e)) = sel_range {
                 if s < e {

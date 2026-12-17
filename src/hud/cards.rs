@@ -234,7 +234,10 @@ pub fn render_welcome_header(
     } else {
         format!("{}▸{} {}{}{}", t.accent, RESET, t.link, linked_cwd, RESET)
     };
-    let row3_info = format!("{}◇{} {}{}{}", t.subtle, RESET, t.muted, short_session, RESET);
+    let row3_info = format!(
+        "{}◇{} {}{}{}",
+        t.subtle, RESET, t.muted, short_session, RESET
+    );
 
     let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default();
@@ -415,11 +418,7 @@ pub fn render_resize_borrow_viewport(
     let mut start_idx = all_lines.len();
     for (idx, line) in all_lines.iter().enumerate().rev() {
         let w = visible_width(line);
-        let wrapped = if w == 0 {
-            1
-        } else {
-            w.div_ceil(safe_cols)
-        };
+        let wrapped = if w == 0 { 1 } else { w.div_ceil(safe_cols) };
         if used_rows + wrapped > avail_rows && start_idx < all_lines.len() {
             break;
         }

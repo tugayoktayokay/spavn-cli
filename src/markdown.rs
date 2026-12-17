@@ -729,7 +729,9 @@ pub fn render_markdown_table(raw_rows: &[String], term_cols: usize) -> String {
         }
         if distributed < extra {
             // Give any rounding remainder to the widest (usually description) column.
-            let widest = (0..num_cols).max_by_key(|&c| nat_w[c]).unwrap_or(num_cols - 1);
+            let widest = (0..num_cols)
+                .max_by_key(|&c| nat_w[c])
+                .unwrap_or(num_cols - 1);
             col_w[widest] += extra - distributed;
         }
     } else if total_nat > avail_w {
@@ -2080,7 +2082,8 @@ impl MarkdownStreamRenderer {
                     self.code_highlighter = None;
                     let t = crate::hud::theme();
                     if self.omp_minimal_code {
-                        self.out_buf.push_str(&format!("  {}``` {}\n", t.subtle, RESET));
+                        self.out_buf
+                            .push_str(&format!("  {}``` {}\n", t.subtle, RESET));
                     } else {
                         let rule_w = self.effective_cols().saturating_sub(6).max(16);
                         self.out_buf.push_str(&format!(

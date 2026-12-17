@@ -19,9 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::ansi::{
-    trailing_ansi_state, truncate_ansi_to_width, visible_width, BOLD, RESET,
-};
+use crate::ansi::{trailing_ansi_state, truncate_ansi_to_width, visible_width, BOLD, RESET};
 use crate::hud::frame::{ALT_ENTER, ALT_LEAVE, SYNC_END, SYNC_START};
 use crate::hud::theme::{clean_badge_label, render_user_message_block, theme};
 use crate::hud::{
@@ -102,8 +100,7 @@ static GIT_DIFF_CACHE: LazyLock<Mutex<Option<(String, Instant, Vec<(String, usiz
     LazyLock::new(|| Mutex::new(None));
 
 /// Rolling speed samples `(tok_per_sec, ttft_ms)` for the live sidebar sparkline.
-static SPEED_HISTORY: LazyLock<Mutex<Vec<(f64, u128)>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+static SPEED_HISTORY: LazyLock<Mutex<Vec<(f64, u128)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// Active floating toast notifications `(text, created_at)` shown top-right for 4.5s.
 static TOAST_QUEUE: LazyLock<Mutex<Vec<(String, Instant)>>> =
@@ -224,12 +221,18 @@ pub fn scroll_to_top() {
 }
 
 pub fn scroll_page_up() {
-    let page = LAST_BODY_HEIGHT.load(Ordering::Relaxed).saturating_sub(2).max(4);
+    let page = LAST_BODY_HEIGHT
+        .load(Ordering::Relaxed)
+        .saturating_sub(2)
+        .max(4);
     scroll_up(page);
 }
 
 pub fn scroll_page_down() {
-    let page = LAST_BODY_HEIGHT.load(Ordering::Relaxed).saturating_sub(2).max(4);
+    let page = LAST_BODY_HEIGHT
+        .load(Ordering::Relaxed)
+        .saturating_sub(2)
+        .max(4);
     scroll_down(page);
 }
 
@@ -269,7 +272,10 @@ pub fn enter_fullscreen() {
         return;
     }
     invalidate_screen_diff();
-    print!("{}{}{}\x1b[r\x1b[2J\x1b[3J\x1b[H", ALT_ENTER, MOUSE_ON, PASTE_ON);
+    print!(
+        "{}{}{}\x1b[r\x1b[2J\x1b[3J\x1b[H",
+        ALT_ENTER, MOUSE_ON, PASTE_ON
+    );
     let _ = io::stdout().flush();
 }
 
@@ -754,7 +760,12 @@ pub fn wrap_ansi_line(line: &str, max_w: usize) -> Vec<String> {
 }
 
 /// Builds the 2-row fixed Top Command Bar.
-fn build_top_bar(meta: &FullScreenMeta, cols: usize, scroll_off: usize, sidebar_open: bool) -> Vec<String> {
+fn build_top_bar(
+    meta: &FullScreenMeta,
+    cols: usize,
+    scroll_off: usize,
+    sidebar_open: bool,
+) -> Vec<String> {
     let t = theme();
     let (branch, dirty) = cached_git_info(&meta.cwd);
     let dir_name = std::path::Path::new(&meta.cwd)
@@ -798,12 +809,20 @@ fn build_top_bar(meta: &FullScreenMeta, cols: usize, scroll_off: usize, sidebar_
     let right_w = visible_width(&right);
     let row1 = if left_w + right_w + 2 <= cols {
         let gap = cols - left_w - right_w;
-        fit_width_eol(&format!("{}{}{}", left, " ".repeat(gap), right), cols, t.header_bg)
+        fit_width_eol(
+            &format!("{}{}{}", left, " ".repeat(gap), right),
+            cols,
+            t.header_bg,
+        )
     } else {
         let avail_left = cols.saturating_sub(right_w + 1);
         let (l_clip, l_w) = truncate_ansi_to_width(&left, avail_left);
         let gap = cols.saturating_sub(l_w + right_w);
-        fit_width_eol(&format!("{}{}{}", l_clip, " ".repeat(gap), right), cols, t.header_bg)
+        fit_width_eol(
+            &format!("{}{}{}", l_clip, " ".repeat(gap), right),
+            cols,
+            t.header_bg,
+        )
     };
 
     let row2 = if scroll_off > 0 {
@@ -939,7 +958,12 @@ fn build_sidebar(meta: &FullScreenMeta, body_rows: usize, width: usize) -> Vec<S
             t.accent_soft,
             title,
             RESET,
-            format!("{}{}{}", t.border, "─".repeat(inner.saturating_sub(title.len() + 2)), RESET)
+            format!(
+                "{}{}{}",
+                t.border,
+                "─".repeat(inner.saturating_sub(title.len() + 2)),
+                RESET
+            )
         ));
     };
 
@@ -1021,7 +1045,10 @@ fn build_sidebar(meta: &FullScreenMeta, body_rows: usize, width: usize) -> Vec<S
                 crate::LiveTaskStatus::Pending => ("○", t.subtle),
             };
             let (title_clip, _) = truncate_ansi_to_width(&task.title, inner.saturating_sub(4));
-            lines.push(format!(" {}{}{} {}{}{}", col, glyph, RESET, t.text, title_clip, RESET));
+            lines.push(format!(
+                " {}{}{} {}{}{}",
+                col, glyph, RESET, t.text, title_clip, RESET
+            ));
         }
     }
 
@@ -1155,7 +1182,11 @@ fn build_welcome_canvas(meta: &FullScreenMeta, main_w: usize, body_rows: usize) 
             "HIZLI BAŞLANGIÇ",
             &[
                 ("/model", "Model ve sağlayıcı değiştir", t.accent),
-                ("/theme", "obsidian · tokyo · catppuccin · vesper", t.accent_soft),
+                (
+                    "/theme",
+                    "obsidian · tokyo · catppuccin · vesper",
+                    t.accent_soft,
+                ),
                 ("/resume", "Önceki oturuma devam et", t.text),
                 ("@dosya", "Dosyayı bağlama ekle", t.text),
                 ("Ctrl+B", "Sağ telemetri panelini aç/kapa", t.muted),
@@ -1261,14 +1292,7 @@ fn build_omp_status_footer(meta: &FullScreenMeta, cols: usize, sidebar_open: boo
     let mut left_parts: Vec<String> = Vec::new();
     left_parts.push(format!(
         "{}{}{} {}·{} {}{}{}",
-        t.text,
-        meta.access_badge,
-        RESET,
-        t.subtle,
-        RESET,
-        t.accent_soft,
-        meta.phase_badge,
-        RESET
+        t.text, meta.access_badge, RESET, t.subtle, RESET, t.accent_soft, meta.phase_badge, RESET
     ));
     if !meta.default_host.is_empty() && meta.default_host != "local" {
         left_parts.push(format!("{}@{}{}", t.accent, meta.default_host, RESET));
@@ -1290,7 +1314,9 @@ fn build_omp_status_footer(meta: &FullScreenMeta, cols: usize, sidebar_open: boo
 
     let used = USED_CONTEXT_TOKENS.load(Ordering::Relaxed);
     let max = MAX_CONTEXT_TOKENS.load(Ordering::Relaxed).max(1);
-    let pct = ((used as f64 / max as f64) * 100.0).round().clamp(0.0, 100.0) as usize;
+    let pct = ((used as f64 / max as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as usize;
     let pct_col = if pct >= 85 {
         t.error
     } else if pct >= 65 {
@@ -1323,7 +1349,11 @@ fn build_omp_status_footer(meta: &FullScreenMeta, cols: usize, sidebar_open: boo
         pct,
         RESET
     ));
-    let sb_hint = if sidebar_open { "Ctrl+B ◧" } else { "Ctrl+B ▢" };
+    let sb_hint = if sidebar_open {
+        "Ctrl+B ◧"
+    } else {
+        "Ctrl+B ▢"
+    };
     if cols >= 96 {
         right_parts.push(format!(
             "{}⇧Tab mod · Ctrl+K palet · {}{}",
@@ -1339,12 +1369,20 @@ fn build_omp_status_footer(meta: &FullScreenMeta, cols: usize, sidebar_open: boo
     let rw = visible_width(&right);
     if lw + rw + 2 <= cols {
         let gap = cols - lw - rw;
-        fit_width_eol(&format!("{}{}{}", left, " ".repeat(gap), right), cols, t.header_bg)
+        fit_width_eol(
+            &format!("{}{}{}", left, " ".repeat(gap), right),
+            cols,
+            t.header_bg,
+        )
     } else {
         let avail = cols.saturating_sub(rw + 1);
         let (l_clip, l_w) = truncate_ansi_to_width(&left, avail);
         let gap = cols.saturating_sub(l_w + rw);
-        fit_width_eol(&format!("{}{}{}", l_clip, " ".repeat(gap), right), cols, t.header_bg)
+        fit_width_eol(
+            &format!("{}{}{}", l_clip, " ".repeat(gap), right),
+            cols,
+            t.header_bg,
+        )
     }
 }
 
@@ -1588,10 +1626,7 @@ pub struct ComposerView<'a> {
 
 /// Renders the entire Full-Screen App frame (Top Bar + Body/Sidebar + Floating Composer)
 /// using row-level differential updates inside a single DEC synchronized block.
-pub fn render_fullscreen_frame(
-    meta: &FullScreenMeta,
-    composer: &ComposerView<'_>,
-) {
+pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_>) {
     if !is_fullscreen_active() {
         return;
     }
@@ -1854,7 +1889,11 @@ fn build_composer(
         } else {
             format!("{}Görev, /komut veya @dosya...{}", t.subtle, RESET)
         };
-        (vec![format!("{}{}", prompt_pfx, placeholder)], 0usize, 0usize)
+        (
+            vec![format!("{}{}", prompt_pfx, placeholder)],
+            0usize,
+            0usize,
+        )
     } else {
         let mut lines_out: Vec<String> = Vec::new();
         let mut cur_line = String::new();
@@ -1904,11 +1943,7 @@ fn build_composer(
         };
         let mut rendered = Vec::new();
         for (idx, l) in lines_out.iter().enumerate().skip(start).take(3) {
-            let pfx = if idx == 0 {
-                prompt_pfx.as_str()
-            } else {
-                "   "
-            };
+            let pfx = if idx == 0 { prompt_pfx.as_str() } else { "   " };
             rendered.push(format!("{}{}{}{}", pfx, t.text, l, RESET));
         }
         (rendered, cursor_r.saturating_sub(start), cursor_x)
@@ -1919,7 +1954,10 @@ fn build_composer(
     for r in &input_rows {
         let inner_fit = fit_width(r, inner, t.composer_bg);
         out.push(fit_width(
-            &format!(" {}│{}{}{}│{}", border_col, RESET, inner_fit, border_col, RESET),
+            &format!(
+                " {}│{}{}{}│{}",
+                border_col, RESET, inner_fit, border_col, RESET
+            ),
             cols,
             "",
         ));
@@ -1950,7 +1988,8 @@ fn emit_diff_frame(
     out.push_str("\x1b[?25l\x1b[?7l");
 
     let full_repaint = if let Ok(mut diff) = SCREEN_DIFF.lock() {
-        let resized = diff.rows != rows || diff.cols != cols || diff.prev_lines.len() != frame.len();
+        let resized =
+            diff.rows != rows || diff.cols != cols || diff.prev_lines.len() != frame.len();
         if resized {
             out.push_str("\x1b[r\x1b[2J\x1b[3J\x1b[H");
             for (r, line) in frame.iter().enumerate() {
@@ -1998,10 +2037,7 @@ pub fn render_live_spinner_fullscreen(
     if !is_fullscreen_active() {
         return;
     }
-    let meta = META_STORE
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let meta = META_STORE.lock().map(|g| g.clone()).unwrap_or_default();
     let composer = ComposerView {
         chars: draft_chars,
         cursor_pos: draft_cursor,
@@ -2299,7 +2335,9 @@ mod tests {
             selection: None,
             suggestions: &[],
             suggestion_idx: None,
-            busy_label: Some("⚡ read /very/long/path/to/some/deeply/nested/file.rs · hazırlanıyor (999 B)"),
+            busy_label: Some(
+                "⚡ read /very/long/path/to/some/deeply/nested/file.rs · hazırlanıyor (999 B)",
+            ),
             busy_elapsed_secs: Some(3.2),
             queued_count: 0,
             steer_mode: Some(true),

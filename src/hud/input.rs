@@ -326,9 +326,7 @@ pub fn read_bottom_dock_input(
 
             if b == 27 {
                 let rem = &kbuf[idx - 1..n];
-                if let Some((consumed, mouse_ev)) =
-                    super::fullscreen::parse_sgr_mouse_event(rem)
-                {
+                if let Some((consumed, mouse_ev)) = super::fullscreen::parse_sgr_mouse_event(rem) {
                     idx += consumed - 1;
                     if super::fullscreen::is_fullscreen_active() {
                         match mouse_ev {
@@ -345,8 +343,7 @@ pub fn read_bottom_dock_input(
                                 if row == 1 && col >= cur_cols.saturating_sub(4) {
                                     let _ = super::fullscreen::toggle_sidebar();
                                     needs_redraw = true;
-                                } else if row == 2
-                                    && super::fullscreen::current_scroll_offset() > 0
+                                } else if row == 2 && super::fullscreen::current_scroll_offset() > 0
                                 {
                                     super::fullscreen::scroll_to_bottom();
                                     needs_redraw = true;

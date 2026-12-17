@@ -39,7 +39,14 @@ impl ThemeVariant {
     }
 
     pub fn all_names() -> &'static [&'static str] {
-        &["obsidian", "tokyo", "catppuccin", "vesper", "light", "minimal"]
+        &[
+            "obsidian",
+            "tokyo",
+            "catppuccin",
+            "vesper",
+            "light",
+            "minimal",
+        ]
     }
 }
 
@@ -118,20 +125,20 @@ impl Theme {
 const DARK_TRUECOLOR: Theme = Theme {
     capability: ColorCapability::TrueColor,
     variant: ThemeVariant::Dark,
-    border: "\x1b[38;2;68;76;92m",           // calm graphite rail
-    border_focus: "\x1b[38;2;124;168;255m",  // crisp electric periwinkle
-    accent: "\x1b[38;2;110;212;255m",        // spavn sky
-    accent_soft: "\x1b[38;2;162;138;255m",   // spavn violet
-    muted: "\x1b[38;2;138;148;166m",         // balanced cool gray
-    subtle: "\x1b[38;2;92;102;118m",         // quiet separator/hint gray
-    text: "\x1b[38;2;232;237;245m",          // high-legibility off-white
-    user_bg: "\x1b[48;2;24;29;40m",          // subtle obsidian-slate surface
-    user_bar: "\x1b[38;2;124;168;255m",      // crisp left accent rail
-    surface_subtle: "\x1b[48;2;32;38;52m",   // subtle selection/pill surface
-    header_bg: "\x1b[48;2;18;22;31m",        // deep obsidian top bar
-    sidebar_bg: "\x1b[48;2;16;20;28m",       // calm side rail surface
-    composer_bg: "\x1b[48;2;22;27;38m",      // elevated composer dock
-    pill_bg: "\x1b[48;2;34;41;56m",          // status pill background
+    border: "\x1b[38;2;68;76;92m",          // calm graphite rail
+    border_focus: "\x1b[38;2;124;168;255m", // crisp electric periwinkle
+    accent: "\x1b[38;2;110;212;255m",       // spavn sky
+    accent_soft: "\x1b[38;2;162;138;255m",  // spavn violet
+    muted: "\x1b[38;2;138;148;166m",        // balanced cool gray
+    subtle: "\x1b[38;2;92;102;118m",        // quiet separator/hint gray
+    text: "\x1b[38;2;232;237;245m",         // high-legibility off-white
+    user_bg: "\x1b[48;2;24;29;40m",         // subtle obsidian-slate surface
+    user_bar: "\x1b[38;2;124;168;255m",     // crisp left accent rail
+    surface_subtle: "\x1b[48;2;32;38;52m",  // subtle selection/pill surface
+    header_bg: "\x1b[48;2;18;22;31m",       // deep obsidian top bar
+    sidebar_bg: "\x1b[48;2;16;20;28m",      // calm side rail surface
+    composer_bg: "\x1b[48;2;22;27;38m",     // elevated composer dock
+    pill_bg: "\x1b[48;2;34;41;56m",         // status pill background
     brand_rgb: (110, 212, 255),
     brand_end_rgb: (162, 138, 255),
     link: "\x1b[38;2;108;180;255m",          // crisp link blue
