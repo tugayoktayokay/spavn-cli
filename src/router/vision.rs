@@ -113,14 +113,24 @@ pub(crate) fn extract_dragged_images_raw(text: &str) -> Vec<DraggedImage> {
                         start_candidates.push(i);
                     } else {
                         let prev = prefix[..i].chars().last().unwrap_or(' ');
-                        if prev == ' ' || prev == '\'' || prev == '"' || prev == '\n' {
+                        if prev == ' '
+                            || prev == '\''
+                            || prev == '"'
+                            || prev == '\n'
+                            || prev == '\\'
+                        {
                             start_candidates.push(i);
                         }
                     }
                 }
             }
             for &start_idx in start_candidates.iter().rev() {
+                let mut span_start = start_idx;
+                while span_start > 0 && text.as_bytes()[span_start - 1] == b'\\' {
+                    span_start -= 1;
+                }
                 let raw_slice = &text[start_idx..end_idx];
+                let full_span = &text[span_start..end_idx];
                 let raw_path = raw_slice
                     .trim_matches(|c| c == '\'' || c == '"')
                     .replace("\\ ", " ");
@@ -133,7 +143,7 @@ pub(crate) fn extract_dragged_images_raw(text: &str) -> Vec<DraggedImage> {
                                 .map(|n| n.to_string_lossy().to_string())
                                 .unwrap_or_else(|| raw_path.clone());
                             results.push(DraggedImage {
-                                raw_span: raw_slice.to_string(),
+                                raw_span: full_span.to_string(),
                                 path: expanded.to_string_lossy().to_string(),
                                 filename: fname,
                                 mime,

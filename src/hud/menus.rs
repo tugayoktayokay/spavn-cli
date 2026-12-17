@@ -8,28 +8,16 @@ pub struct MenuItem {
     pub desc: String,
 }
 
-/// Drops ANSI escape sequences so menu search matches only the visible text.
+/// Drops ANSI escape sequences (CSI, OSC 8 hyperlinks, DCS/APC) so menu search and `/copy`
+/// match only the visible text.
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
+        if ch == '\x1b' {
+            crate::ansi::skip_escape(&mut chars);
+        } else {
             out.push(ch);
-            continue;
-        }
-        match chars.peek() {
-            Some('[') => {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            Some(_) => {
-                chars.next();
-            }
-            None => {}
         }
     }
     out
@@ -111,6 +99,31 @@ pub(crate) fn step_column(nav: NavKey, focus_right: bool) -> bool {
     }
 }
 
+/// Emits a menu/picker box either as a centered floating modal in Full-Screen mode
+/// or as an inline upward-anchored block in classic scrollback mode.
+fn emit_menu_frame(
+    is_fs: bool,
+    total_lines: usize,
+    modal_top: usize,
+    modal_left: usize,
+    body_with_newlines: &str,
+) {
+    if is_fs {
+        let mut frame = String::from("\x1b[?2026h\x1b[?7l");
+        for (idx, line) in body_with_newlines.lines().enumerate() {
+            frame.push_str(&format!("\x1b[{};{}H{}", modal_top + idx, modal_left, line));
+        }
+        frame.push_str("\x1b[?7h\x1b[?2026l");
+        print!("{}", frame);
+    } else {
+        print!(
+            "\x1b[?2026h\x1b[?7l\x1b[{}A\r\x1b[J{}\x1b[?7h\x1b[?2026l",
+            total_lines, body_with_newlines
+        );
+    }
+    let _ = io::stdout().flush();
+}
+
 pub fn select_interactive_menu(
     title: &str,
     items: &[MenuItem],
@@ -136,10 +149,17 @@ pub fn select_interactive_menu(
     let mut matched: Vec<usize> = filter_menu_rows(items, &query);
     let max_vis_items = items.len().min(12);
     let total_lines = max_vis_items + 2;
+    let is_fs = super::fullscreen::is_fullscreen_active();
 
-    print!("\n\x1b[?25l");
-    for _ in 0..total_lines {
-        println!();
+    if is_fs {
+        super::fullscreen::suspend_mouse_tracking();
+        print!("\x1b[?25l");
+        let _ = io::stdout().flush();
+    } else {
+        print!("\n\x1b[?25l");
+        for _ in 0..total_lines {
+            println!();
+        }
     }
 
     let mut stdin = io::stdin();
@@ -162,9 +182,15 @@ pub fn select_interactive_menu(
         if needs_redraw {
             matched = filter_menu_rows(items, &query);
             sel_pos = sel_pos.min(matched.len().saturating_sub(1));
-            let max_w = last_cols.saturating_sub(2).max(20);
+            let max_w = if is_fs {
+                last_cols.saturating_sub(6).clamp(32, 86)
+            } else {
+                last_cols.saturating_sub(2).max(20)
+            };
             let inner_w = max_w.saturating_sub(2);
-            let mut out = format!("\x1b[?2026h\x1b[?7l\x1b[{}A\r\x1b[J", total_lines);
+            let modal_top = last_rows.saturating_sub(total_lines) / 2 + 1;
+            let modal_left = last_cols.saturating_sub(max_w) / 2 + 1;
+            let mut out = String::new();
             let raw_hdr = if query.is_empty() {
                 format!(
                     "{}╭─ {} {}(↑/↓ · Enter · Yaz: ara · Esc){} ",
@@ -255,20 +281,47 @@ pub fn select_interactive_menu(
                     )
                 };
 
+                let t = crate::hud::theme();
                 let (trunc_inner, used_inner) = truncate_ansi_to_width(&row_inner, inner_w);
                 let right_pad = " ".repeat(inner_w.saturating_sub(used_inner));
+                let right_rail = if matched.len() > max_vis_items {
+                    let thumb_h = ((max_vis_items * max_vis_items) / matched.len()).max(1);
+                    let max_scroll = matched.len().saturating_sub(max_vis_items).max(1);
+                    let thumb_top =
+                        (win_start * (max_vis_items.saturating_sub(thumb_h))) / max_scroll;
+                    if r >= thumb_top && r < thumb_top + thumb_h {
+                        format!("{}{}┃{}", BOLD, t.border_focus, RESET)
+                    } else {
+                        format!("{}│{}", t.subtle, RESET)
+                    }
+                } else {
+                    format!("{}│{}", t.border, RESET)
+                };
                 out.push_str(&format!(
-                    "{}│{}{}{}{}│{}\n",
-                    CYAN, RESET, trunc_inner, right_pad, CYAN, RESET
+                    "{}│{}{}{}{}\n",
+                    t.border, RESET, trunc_inner, right_pad, right_rail
                 ));
             }
-            let bot_pad = "─".repeat(inner_w);
-            out.push_str(&format!(
-                "{}╰{}╯{}\n\x1b[?7h\x1b[?2026l",
-                CYAN, bot_pad, RESET
-            ));
-            print!("{}", out);
-            let _ = io::stdout().flush();
+            let t = crate::hud::theme();
+            let bot_line = if matched.len() > max_vis_items {
+                let pos_tag = format!(" {}/{} ", sel_pos + 1, matched.len());
+                let tag_w = pos_tag.chars().count();
+                let left_dashes = inner_w.saturating_sub(tag_w + 2);
+                format!(
+                    "{}╰{}{}{}{}{}──╯{}",
+                    t.border,
+                    "─".repeat(left_dashes),
+                    t.muted,
+                    pos_tag,
+                    RESET,
+                    t.border,
+                    RESET
+                )
+            } else {
+                format!("{}╰{}╯{}", t.border, "─".repeat(inner_w), RESET)
+            };
+            out.push_str(&format!("{}\n", bot_line));
+            emit_menu_frame(is_fs, total_lines, modal_top, modal_left, &out);
             needs_redraw = false;
         }
 
@@ -356,7 +409,13 @@ pub fn select_interactive_menu(
         }
     }
 
-    print!("\x1b[{}A\r\x1b[J\x1b[?7h\x1b[?25h", total_lines);
+    if is_fs {
+        super::fullscreen::resume_mouse_tracking();
+        super::fullscreen::invalidate_screen_diff();
+        print!("\x1b[?7h\x1b[?25h");
+    } else {
+        print!("\x1b[{}A\r\x1b[J\x1b[?7h\x1b[?25h", total_lines);
+    }
     let _ = io::stdout().flush();
     unsafe {
         tcsetattr(0, TCSANOW, &orig_termios);
@@ -913,10 +972,17 @@ pub fn interactive_select_model(current_key: &str, local_first: bool) -> Option<
 
     let body_rows = 10usize;
     let total_lines = body_rows + 4;
+    let is_fs = super::fullscreen::is_fullscreen_active();
 
-    print!("\n\x1b[?25l");
-    for _ in 0..total_lines {
-        println!();
+    if is_fs {
+        super::fullscreen::suspend_mouse_tracking();
+        print!("\x1b[?25l");
+        let _ = io::stdout().flush();
+    } else {
+        print!("\n\x1b[?25l");
+        for _ in 0..total_lines {
+            println!();
+        }
     }
 
     let mut stdin = io::stdin();
@@ -937,8 +1003,14 @@ pub fn interactive_select_model(current_key: &str, local_first: bool) -> Option<
         }
 
         if needs_redraw {
-            let max_w = last_cols.saturating_sub(2).max(20);
+            let max_w = if is_fs {
+                last_cols.saturating_sub(6).clamp(52, 98)
+            } else {
+                last_cols.saturating_sub(2).max(20)
+            };
             let right_inner_w = max_w.saturating_sub(33);
+            let modal_top = last_rows.saturating_sub(total_lines) / 2 + 1;
+            let modal_left = last_cols.saturating_sub(max_w) / 2 + 1;
             let vis_provs = filter_provider_rows(&providers, &prov_query);
             // Keep the two columns in sync with the active filters: the highlight always
             // lands on a visible row so `Enter` never picks an off-screen provider/model.
@@ -950,7 +1022,7 @@ pub fn interactive_select_model(current_key: &str, local_first: bool) -> Option<
             if !vis_models.is_empty() && !vis_models.contains(&model_indices[prov_idx]) {
                 model_indices[prov_idx] = vis_models[0];
             }
-            let mut out = format!("\x1b[?2026h\x1b[?7l\x1b[{}A\r\x1b[J", total_lines);
+            let mut out = String::new();
             let raw_hdr = format!(
                 "{}╭─ {} {}(←/→: Column · ↑/↓: Select · Type to search · Enter · Esc){} ",
                 CYAN,
@@ -1138,9 +1210,8 @@ pub fn interactive_select_model(current_key: &str, local_first: bool) -> Option<
                 "{}╰──────────────────────────────┴{}╯{}",
                 CYAN, bot_right, RESET
             );
-            out.push_str(&format!("{}\n\x1b[?7h\x1b[?2026l", raw_bot));
-            print!("{}", out);
-            let _ = io::stdout().flush();
+            out.push_str(&format!("{}\n", raw_bot));
+            emit_menu_frame(is_fs, total_lines, modal_top, modal_left, &out);
             needs_redraw = false;
         }
 
@@ -1282,7 +1353,13 @@ pub fn interactive_select_model(current_key: &str, local_first: bool) -> Option<
         }
     }
 
-    print!("\x1b[{}A\r\x1b[J\x1b[?7h\x1b[?25h", total_lines);
+    if is_fs {
+        super::fullscreen::resume_mouse_tracking();
+        super::fullscreen::invalidate_screen_diff();
+        print!("\x1b[?7h\x1b[?25h");
+    } else {
+        print!("\x1b[{}A\r\x1b[J\x1b[?7h\x1b[?25h", total_lines);
+    }
     let _ = io::stdout().flush();
     drop(_term_guard);
     unsafe {

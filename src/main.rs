@@ -27,7 +27,6 @@ use spavn::tools::{AccessMode, ToolContext};
 use std::path::PathBuf;
 
 const CYAN: &str = "\x1b[36m";
-const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
@@ -819,20 +818,25 @@ fn main() {
         .to_string_lossy()
         .to_string();
 
-    setup_scroll_region();
+    let _fs_guard = hud::FullScreenGuard::enter_if_enabled();
+    if !hud::is_fullscreen_active() {
+        setup_scroll_region();
+    }
     // Read the cache before the check can rewrite it: the banner shows what was already known, and
     // anything this run discovers arrives later through the input loop instead.
     let known_update = spavn::update::cached_notice();
     spavn::update::spawn_background_check();
     spavn::router::spawn_background_provider_discovery();
     spavn::tools::mcp_subagent::spawn_background_mcp_discovery();
-    render_welcome_header(
-        &endpoint,
-        ctx.access,
-        &ctx.default_host,
-        &cwd,
-        &session_name,
-    );
+    if !hud::is_fullscreen_active() {
+        render_welcome_header(
+            &endpoint,
+            ctx.access,
+            &ctx.default_host,
+            &cwd,
+            &session_name,
+        );
+    }
     if let Some(info) = known_update {
         hud::render_update_notice(&info);
     }
@@ -1092,27 +1096,21 @@ fn main() {
                 .replace(&escaped, &format!("[🖼️ {}]", img.filename))
                 .replace(&img.path, &format!("[🖼️ {}]", img.filename));
         }
-        println!(
-            "\n{}╭─ 👤 Siz · {}{}{}",
-            CYAN, DIM, user_header_badge, RESET
-        );
-        for line in display_input.lines() {
-            println!("{}│{} {}{}{}", CYAN, RESET, BOLD, line, RESET);
-        }
-        for img in &dragged_imgs {
-            hud::render_inline_image_preview(img);
-        }
-        if !activated_skills.is_empty() {
-            println!(
-                "{}│{} {}🧩 Enjekte Edilen Yetenek: @{}{}",
-                CYAN,
-                RESET,
-                GREEN,
-                activated_skills.join(", @"),
-                RESET
+        let (_, term_cols) = hud::term_size();
+        if !hud::is_fullscreen_active() {
+            print!(
+                "{}",
+                hud::render_user_message_block(
+                    &display_input,
+                    user_header_badge,
+                    &activated_skills,
+                    term_cols,
+                )
             );
+            for img in &dragged_imgs {
+                hud::render_inline_image_preview(img);
+            }
         }
-        println!("{}╰─{}", CYAN, RESET);
         ctx.current_model = endpoint.key.clone();
         ctx.current_prompt = input.clone();
         // Before the auto title lands the newest user line stays the topic; after it only the
@@ -1130,6 +1128,21 @@ fn main() {
         let user_msg = ChatMessage::user(expanded_input);
         append_message(&session_file, &user_msg);
         messages.push(user_msg);
+        if hud::is_fullscreen_active() {
+            hud::clear_live_stream();
+            hud::clear_notices();
+            hud::fullscreen::scroll_to_bottom();
+            hud::fullscreen::update_meta(
+                &endpoint,
+                ctx.access,
+                &active_phase,
+                &ctx.default_host,
+                &quota_badge,
+                &cwd,
+                &session_name,
+                &messages,
+            );
+        }
         ctx.session_path = Some(session_file.clone());
         if let Err(err) = run_agent_turn(
             &endpoint,
@@ -1140,10 +1153,18 @@ fn main() {
             Some(&quota_badge),
             false,
         ) {
-            eprintln!("\n{}✗ Hata: {}{}", RED, err, RESET);
+            if hud::is_fullscreen_active() {
+                hud::push_notice(&format!("{}✗ Hata: {}{}", RED, err, RESET));
+            } else {
+                eprintln!("\n{}✗ Hata: {}{}", RED, err, RESET);
+            }
         }
         apply_new_context_if_requested(&mut ctx, &endpoint, &mut messages, &session_file);
-        hud::print_copy_hint();
+        if hud::is_fullscreen_active() {
+            hud::clear_live_stream();
+        } else {
+            hud::print_copy_hint();
+        }
 
         if ctx.undo_stack.len() > undo_before {
             let touched: Vec<String> = ctx.undo_stack[undo_before..]

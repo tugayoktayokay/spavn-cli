@@ -1,3 +1,14 @@
+/// Route slash command `println!` output through `hud::emit_line` so Full-Screen TUI mode
+/// captures every command report cleanly into the viewport without scrolling raw stdout.
+macro_rules! println {
+    () => {
+        crate::hud::emit_line("")
+    };
+    ($($arg:tt)*) => {
+        crate::hud::emit_line(&format!($($arg)*))
+    };
+}
+
 mod dev_cmds;
 mod session_cmds;
 
@@ -511,6 +522,7 @@ fn cmd_reload(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
             "--host",
             &ctx.default_host,
         ];
+        crate::hud::leave_fullscreen();
         #[cfg(unix)]
         {
             let _ = std::process::Command::new(&exe_path)
@@ -707,6 +719,53 @@ fn cmd_help(_c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
 }
 
 pub fn dispatch_slash_command(input: &str, c: &mut SlashCtx<'_>) -> SlashOutcome {
+    let trimmed = input.trim();
+    if trimmed == "/theme" || trimmed.starts_with("/theme ") {
+        let arg = trimmed.strip_prefix("/theme").unwrap_or("").trim();
+        let msg = if arg.is_empty() {
+            let next = hud::cycle_theme_variant();
+            hud::fullscreen::invalidate_screen_diff();
+            format!(
+                "🎨 Tema değiştirildi: {} (mevcut: {})",
+                next,
+                hud::ThemeVariant::all_names().join(", ")
+            )
+        } else {
+            match hud::set_theme_variant(arg) {
+                Ok(v) => {
+                    hud::fullscreen::invalidate_screen_diff();
+                    format!("🎨 Aktif tema: {}", v.as_str())
+                }
+                Err(e) => format!("✗ {}", e),
+            }
+        };
+        if hud::is_fullscreen_active() {
+            hud::push_notice(&msg);
+        } else {
+            println!("\n{}", msg);
+        }
+        return SlashOutcome::Handled;
+    }
+    if trimmed == "/tui" || trimmed.starts_with("/tui ") {
+        let arg = trimmed
+            .strip_prefix("/tui")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let want_fs = match arg.as_str() {
+            "fullscreen" | "full" | "app" | "on" => true,
+            "inline" | "classic" | "off" => false,
+            _ => !hud::is_fullscreen_active(),
+        };
+        if want_fs {
+            hud::enter_fullscreen();
+            hud::push_notice("◆ Full-Screen App TUI aktif (Ctrl+B: yan panel · PgUp/Dn: kaydır)");
+        } else {
+            hud::leave_fullscreen();
+            println!("\n◆ Classic Inline TUI moduna geçildi (/tui ile tekrar tam ekrana dönebilirsiniz).");
+        }
+        return SlashOutcome::Handled;
+    }
     for handler in SLASH_HANDLERS {
         if let Some(outcome) = handler(c, input) {
             return outcome;

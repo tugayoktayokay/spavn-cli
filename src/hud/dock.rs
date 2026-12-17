@@ -1,5 +1,14 @@
 use super::*;
 
+static DOCK_FRAME: std::sync::LazyLock<Mutex<crate::hud::frame::FrameRenderer>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::hud::frame::FrameRenderer::new()));
+
+pub(crate) fn reset_dock_frame_cache() {
+    if let Ok(mut f) = DOCK_FRAME.lock() {
+        f.reset();
+    }
+}
+
 /// Switches the controlling tty to non-canonical, no-echo mode with the given read timeout.
 ///
 /// Callers must own a `TermiosGuard` built from the *original* termios so the tty is
@@ -423,6 +432,20 @@ pub fn compute_input_suggestions(input_buf: &str) -> Vec<(String, String)> {
             ),
             ("/new", tr_en("/new (Yeni Oturum)", "/new (New Session)")),
             (
+                "/theme",
+                tr_en(
+                    "/theme (TUI Teması: obsidian · tokyo · catppuccin · vesper · light)",
+                    "/theme (TUI Theme: obsidian · tokyo · catppuccin · vesper · light)",
+                ),
+            ),
+            (
+                "/tui",
+                tr_en(
+                    "/tui (Tam Ekran / Inline TUI Geçişi)",
+                    "/tui (Toggle Full-Screen / Inline TUI)",
+                ),
+            ),
+            (
                 "/fork",
                 tr_en("/fork (Oturumu Dallandır)", "/fork (Fork Session)"),
             ),
@@ -627,7 +650,7 @@ pub(crate) fn image_token_span_before_cursor(
     let mut start = cursor_pos - 1;
     while start > 0 {
         start -= 1;
-        if chars[start] == '[' && chars.get(start + 1) == Some(&'🖼') {
+        if chars[start] == '[' && matches!(chars.get(start + 1), Some(&'🖼') | Some(&'📋')) {
             return Some((start, cursor_pos));
         }
         if chars[start] == ']' {
@@ -641,7 +664,9 @@ pub(crate) fn image_token_span_at_cursor(
     chars: &[char],
     cursor_pos: usize,
 ) -> Option<(usize, usize)> {
-    if cursor_pos + 1 >= chars.len() || chars[cursor_pos] != '[' || chars[cursor_pos + 1] != '🖼'
+    if cursor_pos + 1 >= chars.len()
+        || chars[cursor_pos] != '['
+        || !matches!(chars[cursor_pos + 1], '🖼' | '📋')
     {
         return None;
     }
@@ -654,24 +679,42 @@ pub(crate) fn image_token_span_at_cursor(
 }
 
 pub(crate) fn style_inline_image_tokens(line: &str) -> String {
-    if !line.contains("[🖼️ ") {
+    if !line.contains("[🖼️ ") && !line.contains("[📋 ") {
         return line.to_string();
     }
-    let mut out = String::with_capacity(line.len() + 16);
+    let t = crate::hud::theme();
+    let mut out = String::with_capacity(line.len() + 24);
     let mut rest = line;
-    while let Some(s) = rest.find("[🖼️ ") {
+    while !rest.is_empty() {
+        let img_pos = rest.find("[🖼️ ");
+        let paste_pos = rest.find("[📋 ");
+        let next = match (img_pos, paste_pos) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    Some((a, false))
+                } else {
+                    Some((b, true))
+                }
+            }
+            (Some(a), None) => Some((a, false)),
+            (None, Some(b)) => Some((b, true)),
+            (None, None) => None,
+        };
+        let Some((s, is_paste)) = next else {
+            out.push_str(rest);
+            break;
+        };
         out.push_str(&rest[..s]);
         if let Some(e) = rest[s..].find(']') {
             let token = &rest[s..=s + e];
-            out.push_str(&format!("{}{}{}{}", BOLD, GREEN, token, RESET));
+            let color = if is_paste { t.accent_soft } else { t.success };
+            out.push_str(&format!("{}{}{}{}", BOLD, color, token, RESET));
             rest = &rest[s + e + 1..];
         } else {
             out.push_str(&rest[s..]);
-            rest = "";
             break;
         }
     }
-    out.push_str(rest);
     out
 }
 
@@ -696,43 +739,55 @@ pub(crate) fn render_inline_dock(
 ) {
     let full_w = cols.saturating_sub(2).max(6);
 
+    let t = crate::hud::theme();
     let access_color = match access {
-        AccessMode::Safe => CYAN,
-        AccessMode::Auto => YELLOW,
-        AccessMode::Sovereign => RED,
+        AccessMode::Safe => t.accent,
+        AccessMode::Auto => t.warning,
+        AccessMode::Sovereign => t.error,
     };
     let phase_color = match phase {
-        crate::spavn_engine::AgentPhase::Plan => MAGENTA,
-        crate::spavn_engine::AgentPhase::Code => GREEN,
+        crate::spavn_engine::AgentPhase::Plan => t.accent_soft,
+        crate::spavn_engine::AgentPhase::Code => t.success,
     };
 
     let queue_tag = if queued_count > 0 {
-        format!(" {}📥{}{}", GREEN, queued_count, RESET)
+        format!("{}+{}{}", t.success, queued_count, RESET)
     } else {
         String::new()
     };
     let _ = busy_mode;
     let model_badge = if endpoint.is_local() {
-        format!("🟢 {}{}{}", GREEN, endpoint.key, RESET)
+        format!("{}●{} {}{}{}", t.success, RESET, t.text, endpoint.key, RESET)
     } else {
-        format!("🧠 {}{}{}", GREEN, endpoint.key, RESET)
+        format!("{}◆{} {}{}{}", t.accent, RESET, t.text, endpoint.key, RESET)
     };
     let mut status_items = vec![
-        format!("{}{}{}{}", BOLD, access_color, access.short_badge(), RESET),
-        format!("{}{}{}", phase_color, phase.short_badge(), RESET),
+        format!(
+            "{}{}{}{}",
+            BOLD,
+            access_color,
+            crate::hud::clean_badge_label(access.short_badge()),
+            RESET
+        ),
+        format!(
+            "{}{}{}",
+            phase_color,
+            crate::hud::clean_badge_label(phase.short_badge()),
+            RESET
+        ),
         model_badge,
     ];
     if default_host != "local" && !default_host.is_empty() {
-        status_items.push(format!("🖥️  {}{}{}", MAGENTA, default_host, RESET));
+        status_items.push(format!("{}⌁ {}{}", t.accent_soft, default_host, RESET));
     }
     status_items.push(effective_quota_badge(endpoint, quota_badge));
     if !queue_tag.is_empty() {
-        status_items.push(queue_tag.trim().to_string());
+        status_items.push(queue_tag);
     }
     set_sticky_dock_status(endpoint, access, phase, default_host, quota_badge);
-    let top_prefix_first = format!("{}╭─{} ", CYAN, RESET);
-    let top_prefix_cont = format!("{}│{}  ", CYAN, RESET);
-    let top_sep = format!(" {}·{} ", DIM, RESET);
+    let top_prefix_first = format!("{}╭─{} ", t.border, RESET);
+    let top_prefix_cont = format!("{}│{}  ", t.border, RESET);
+    let top_sep = format!(" {}·{} ", t.subtle, RESET);
     let mut top_lines = flex_wrap_items(
         &top_prefix_first,
         &top_prefix_cont,
@@ -826,14 +881,13 @@ pub(crate) fn render_inline_dock(
             let raw = if abs_idx == 0 {
                 if input_chars.is_empty() && suggestions.is_empty() {
                     format!(
-                        "{}│{} {}❯{} {}█{} {}{}{}",
-                        CYAN,
+                        "{}│{} {}{}❯{} {}{}{}",
+                        t.border,
                         RESET,
+                        t.border_focus,
                         BOLD,
                         RESET,
-                        CYAN,
-                        RESET,
-                        DIM,
+                        t.subtle,
                         tr_en(
                             "Mesaj yazın veya / ile komutları açın...",
                             "Type a prompt or press / for commands..."
@@ -842,16 +896,22 @@ pub(crate) fn render_inline_dock(
                     )
                 } else {
                     format!(
-                        "{}│{} {}❯{} {}",
-                        CYAN,
+                        "{}│{} {}{}❯{} {}",
+                        t.border,
                         RESET,
+                        t.border_focus,
                         BOLD,
                         RESET,
                         style_inline_image_tokens(line)
                     )
                 }
             } else {
-                format!("{}│{}   {}", CYAN, RESET, style_inline_image_tokens(line))
+                format!(
+                    "{}│{}   {}",
+                    t.border,
+                    RESET,
+                    style_inline_image_tokens(line)
+                )
             };
             let (trunc, _) = truncate_ansi_to_width(&raw, full_w);
             trunc
@@ -860,22 +920,26 @@ pub(crate) fn render_inline_dock(
     let input_joined = formatted_input_lines.join("\n");
     let input_line_count = formatted_input_lines.len().max(1);
 
-    let bot_prefix_first = format!("{}╰─{} ", CYAN, RESET);
+    let bot_prefix_first = if suggestions.is_empty() {
+        format!("{}╰─{} ", t.border, RESET)
+    } else {
+        format!("{}├─{} ", t.border, RESET)
+    };
     let mut h_items = vec![
         format_context_usage_badge(),
-        format!("{}{}{}", DIM, tr_en("/: Menü", "/: Menu"), RESET),
-        format!("{}{}{}", DIM, tr_en("/copy: Kopyala", "/copy: Copy"), RESET),
-        format!("{}@: {}{}", DIM, tr_en("Dosya/Skill", "File/Skill"), RESET),
-        format!("{}/model{}", DIM, RESET),
-        format!("{}/diff{}", DIM, RESET),
-        format!("{}/commit{}", DIM, RESET),
+        format!("{}{}{}", t.muted, tr_en("/: Menü", "/: Menu"), RESET),
+        format!("{}{}{}", t.muted, tr_en("/copy: Kopyala", "/copy: Copy"), RESET),
+        format!("{}@: {}{}", t.muted, tr_en("Dosya/Skill", "File/Skill"), RESET),
+        format!("{}/model{}", t.muted, RESET),
+        format!("{}/diff{}", t.muted, RESET),
+        format!("{}/commit{}", t.muted, RESET),
     ];
     if total_wrapped_rows > MAX_VISIBLE_INPUT_ROWS {
         h_items.insert(
             1,
             format!(
-                "{}📋 {} {}{}",
-                CYAN,
+                "{}{} {}{}",
+                t.accent,
                 total_wrapped_rows,
                 tr_en("satır", "lines"),
                 RESET
@@ -883,13 +947,24 @@ pub(crate) fn render_inline_dock(
         );
     }
     if suggestions.is_empty() {
+        if crate::hud::compact_tool_cards() {
+            h_items.insert(
+                1,
+                format!(
+                    "{}{}{}",
+                    t.accent_soft,
+                    tr_en("Ctrl+T: Kompakt", "Ctrl+T: Compact"),
+                    RESET
+                ),
+            );
+        }
         h_items.push(format!(
             "{}{}{}",
-            DIM,
+            t.subtle,
             tr_en("Shift+Tab: Yetki", "Shift+Tab: Access"),
             RESET
         ));
-        h_items.push(format!("{}{}{}", DIM, tr_en("\\: Faz", "\\: Phase"), RESET));
+        h_items.push(format!("{}{}{}", t.subtle, tr_en("\\: Faz", "\\: Phase"), RESET));
         if !input_chars.is_empty() {
             if let Some((s, e)) = sel_range {
                 if s < e {
@@ -897,7 +972,7 @@ pub(crate) fn render_inline_dock(
                         0,
                         format!(
                             "{}{}{}",
-                            YELLOW,
+                            t.warning,
                             tr_en(
                                 &format!("Seçili: {} krk (Backspace: Sil)", e - s),
                                 &format!("Selected: {} chars (Backspace: Delete)", e - s)
@@ -909,7 +984,7 @@ pub(crate) fn render_inline_dock(
             } else {
                 h_items.push(format!(
                     "{}{}{}",
-                    YELLOW,
+                    t.muted,
                     tr_en(
                         "Shift+←/→: Seç · Esc: Temizle",
                         "Shift+←/→: Select · Esc: Clear"
@@ -922,10 +997,10 @@ pub(crate) fn render_inline_dock(
         let sel = selected_idx
             .unwrap_or(0)
             .min(suggestions.len().saturating_sub(1));
-        h_items.insert(0, format!("{}(↑/↓ · Tab · Enter · Esc){}", YELLOW, RESET));
+        h_items.insert(0, format!("{}(↑/↓ · Tab · Enter · Esc){}", t.accent, RESET));
         h_items.insert(
             0,
-            format!("{}{}/{}{}", DIM, sel + 1, suggestions.len(), RESET),
+            format!("{}{}/{}{}", t.muted, sel + 1, suggestions.len(), RESET),
         );
     }
 
@@ -936,7 +1011,7 @@ pub(crate) fn render_inline_dock(
         &format!(
             "{}{}",
             bot_prefix_first,
-            h_items.join(&format!(" {}·{} ", DIM, RESET))
+            h_items.join(&format!(" {}·{} ", t.subtle, RESET))
         ),
         full_w,
     );
@@ -953,13 +1028,18 @@ pub(crate) fn render_inline_dock(
             .take(SUGGESTION_ROWS)
         {
             let raw = if i == sel {
-                format!("\x1b[1;7;36m ❯ {} \x1b[0m", label)
+                format!(
+                    "{}{}{} ❯ {}{} {}",
+                    t.surface_subtle, BOLD, t.border_focus, t.text, label, RESET
+                )
             } else {
-                format!("{}  {}{}", DIM, label, RESET)
+                format!("{}   {}{}", t.muted, label, RESET)
             };
             let (trunc, _) = truncate_ansi_to_width(&raw, full_w.saturating_sub(6));
-            bottom_lines.push(format!("{}│{}  {}", CYAN, RESET, trunc));
+            bottom_lines.push(format!("{}│{}  {}", t.border, RESET, trunc));
         }
+        let close_w = full_w.saturating_sub(2).min(48);
+        bottom_lines.push(format!("{}╰{}{}", t.border, "─".repeat(close_w), RESET));
     }
 
     let bottom_count = bottom_lines.len().max(1);
@@ -991,18 +1071,45 @@ pub(crate) fn render_inline_dock(
         ""
     };
     let cursor_col = (5 + cursor_col_offset).min(full_w);
-    print!(
-        "\x1b[?2026h\x1b[?25l\x1b[?7l{}{}\x1b[{}A\r\x1b[J{}\n{}\n{}\x1b[?7h\x1b[{}A\r\x1b[{}G\x1b[?2026l",
-        shrink_clear,
-        pin_bottom,
-        geometry.up_to_start,
-        top_joined,
-        input_joined,
-        bottom_joined,
-        geometry.lines_below_cursor,
-        cursor_col
-    );
-    let _ = io::stdout().flush();
+    let mut frame_lines = Vec::with_capacity(total_rows);
+    frame_lines.extend(top_lines.iter().cloned());
+    frame_lines.extend(formatted_input_lines.iter().cloned());
+    frame_lines.extend(bottom_lines.iter().cloned());
+
+    let diff_patch = if prev_top_w.is_some() && shrink_clear.is_empty() {
+        DOCK_FRAME
+            .lock()
+            .ok()
+            .and_then(|mut f| f.diff_same_height(&frame_lines, cols))
+    } else {
+        if let Ok(mut f) = DOCK_FRAME.lock() {
+            f.record_full(&frame_lines, cols);
+        }
+        None
+    };
+
+    if let Some(patch) = diff_patch {
+        if !patch.is_empty() || *prev_cursor_col != cursor_col {
+            print!(
+                "\x1b[?2026h\x1b[?25l\x1b[?7l\x1b[{}A\r{}\x1b[?7h\x1b[{}A\r\x1b[{}G\x1b[?2026l",
+                geometry.up_to_start, patch, geometry.lines_below_cursor, cursor_col
+            );
+            let _ = io::stdout().flush();
+        }
+    } else {
+        print!(
+            "\x1b[?2026h\x1b[?25l\x1b[?7l{}{}\x1b[{}A\r\x1b[J{}\n{}\n{}\x1b[?7h\x1b[{}A\r\x1b[{}G\x1b[?2026l",
+            shrink_clear,
+            pin_bottom,
+            geometry.up_to_start,
+            top_joined,
+            input_joined,
+            bottom_joined,
+            geometry.lines_below_cursor,
+            cursor_col
+        );
+        let _ = io::stdout().flush();
+    }
     *prev_top_w = Some(geometry.next_top_w);
     *prev_cursor_col = cursor_col;
 }

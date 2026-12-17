@@ -15,16 +15,27 @@ use std::time::{Duration, Instant};
 mod cards;
 mod dock;
 mod edit;
+pub mod frame;
+pub mod fullscreen;
 mod input;
 mod keys;
 mod menus;
 mod pickers;
+pub mod theme;
 mod title;
 pub mod toolcard;
 
 pub use cards::*;
 pub use dock::*;
 pub use pickers::*;
+pub use theme::{
+    clean_badge_label, cycle_theme_variant, render_user_message_block, set_theme_variant, theme,
+    ColorCapability, Theme, ThemeVariant,
+};
+pub use fullscreen::{
+    clear_live_stream, clear_notices, enter_fullscreen, is_fullscreen_active, leave_fullscreen,
+    push_live_stream, push_notice, toggle_sidebar, wants_fullscreen_tui, FullScreenGuard,
+};
 pub use title::{
     clear_window_topic, restore_window_title, set_title_state, set_window_topic, TitleState,
     WorkingGuard,
@@ -36,10 +47,23 @@ pub use menus::{
 };
 
 pub(crate) static LAST_TERM_ROWS: AtomicUsize = AtomicUsize::new(0);
+static COMPACT_TOOL_CARDS: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether compact (collapsed-body) tool cards are active (`Ctrl+T`).
+pub fn compact_tool_cards() -> bool {
+    COMPACT_TOOL_CARDS.load(Ordering::Relaxed)
+}
+
+/// Toggles compact tool cards (`Ctrl+T`) and returns the new state.
+pub fn toggle_compact_tool_cards() -> bool {
+    let prev = COMPACT_TOOL_CARDS.fetch_xor(true, Ordering::SeqCst);
+    !prev
+}
 pub(crate) static LAST_TERM_COLS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static STICKY_DOCK_STATUS: std::sync::Mutex<Option<String>> =
     std::sync::Mutex::new(None);
 pub(crate) static SPINNER_PAUSED: AtomicBool = AtomicBool::new(false);
+pub(crate) static SPINNER_PAUSE_ACK: AtomicBool = AtomicBool::new(false);
 pub(crate) static IDLE_RECAP_ENABLED: AtomicBool = AtomicBool::new(true);
 pub(crate) static USED_CONTEXT_TOKENS: AtomicUsize = AtomicUsize::new(1_200);
 pub(crate) static MAX_CONTEXT_TOKENS: AtomicUsize = AtomicUsize::new(200_000);
@@ -425,13 +449,32 @@ pub(crate) fn rebuild_spinner_dock_lines(
         String::new()
     };
 
-    let top_raw = format!(
-        "{} {}│{} {}{}{} {} ({:.1}s){}",
-        status_hdr, CYAN, RESET, CYAN, FRAMES[frame_idx], RESET, state.label, elapsed, queue_status
-    );
-    let (top_line, _) = truncate_ansi_to_width(&top_raw, max_w);
+    let (top_line, _) = truncate_ansi_to_width(status_hdr, max_w);
     let has_typed = state.is_typing || !state.typing_buf.is_empty();
     let mut mid_lines: Vec<String> = Vec::new();
+    let elapsed_str = if elapsed >= 60.0 {
+        let mins = (elapsed as u64) / 60;
+        let secs = (elapsed as u64) % 60;
+        format!("{}m {:02}s", mins, secs)
+    } else {
+        format!("{:.1}s", elapsed)
+    };
+    let t = theme();
+    let activity_raw = format!(
+        "{}│{} {}{}{} {} {}· {}{}{}",
+        t.border,
+        RESET,
+        t.accent,
+        FRAMES[frame_idx],
+        RESET,
+        state.label,
+        t.muted,
+        elapsed_str,
+        RESET,
+        queue_status
+    );
+    let (activity_line, _) = truncate_ansi_to_width(&activity_raw, max_w);
+    mid_lines.push(activity_line);
     if let Some(task_bar) = crate::format_live_tasks_compact_bar(max_w) {
         mid_lines.push(task_bar);
     }
@@ -673,6 +716,30 @@ pub(crate) fn partial_screen_reset(state: &mut SpinnerScreenState) {
 }
 
 /// Recomputes the memos after an external mutation restores prefix/carry text.
+/// Computes a clean hanging indent for a wrapped prose/list line:
+/// - `  1. text`  → 5 spaces (aligns under `text`)
+/// - `  • text`   → 4 spaces (aligns under `text`)
+/// - `  ☐ text`   → 4 spaces
+/// - `     text`  → preserves leading spaces (clamped to 12)
+fn hanging_wrap_indent(line: &str) -> String {
+    let plain = crate::hud::menus::strip_ansi(line);
+    let lead = plain.chars().take_while(|&c| c == ' ').count();
+    let rest = &plain[lead..];
+    if let Some(after_bullet) = rest
+        .strip_prefix("• ")
+        .or_else(|| rest.strip_prefix("☐ "))
+        .or_else(|| rest.strip_prefix("☑ "))
+    {
+        let _ = after_bullet;
+        return " ".repeat((lead + 2).min(12));
+    }
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && rest[digits..].starts_with(". ") {
+        return " ".repeat((lead + digits + 2).min(12));
+    }
+    " ".repeat(lead.clamp(2, 12))
+}
+
 fn partial_screen_recount(state: &mut SpinnerScreenState) {
     let mut vw = 0usize;
     let mut esc = 0u8;
@@ -722,6 +789,10 @@ pub(crate) fn spinner_print_locked(state: &mut SpinnerScreenState, text: &str) {
     if text.is_empty() {
         return;
     }
+    if fullscreen::is_fullscreen_active() {
+        fullscreen::push_live_stream(text);
+        return;
+    }
     if !state.active || state.paused {
         print!("{}", text);
         let _ = io::stdout().flush();
@@ -744,8 +815,12 @@ pub(crate) fn spinner_print_locked(state: &mut SpinnerScreenState, text: &str) {
                 partial_screen_reset(state);
                 continue;
             }
+            let (osc8_open, _) = crate::ansi::trailing_ansi_state(&state.partial_line);
             out.push_str("\u{1b}[?7h");
             out.push_str(&state.partial_line);
+            if osc8_open.is_some() {
+                out.push_str("\x1b]8;;\x07");
+            }
             out.push_str("\u{1b}[0m\n");
             partial_screen_reset(state);
         } else {
@@ -770,15 +845,28 @@ pub(crate) fn spinner_print_locked(state: &mut SpinnerScreenState, text: &str) {
                         if let Some(rel_sp) = state.partial_line[pfx_len..].rfind(' ') {
                             if rel_sp > 8 {
                                 let split_at = pfx_len + rel_sp;
+                                let head = &state.partial_line[..split_at];
+                                let (osc8_open, sgr_restore) =
+                                    crate::ansi::trailing_ansi_state(head);
+                                let cont_indent = if !state.partial_prefix.is_empty() {
+                                    state.partial_prefix.clone()
+                                } else {
+                                    hanging_wrap_indent(head)
+                                };
                                 let carry = state.partial_line[split_at + 1..].to_string();
                                 out.push_str("\u{1b}[?7h");
-                                out.push_str(&state.partial_line[..split_at]);
+                                out.push_str(head);
+                                if osc8_open.is_some() {
+                                    out.push_str("\x1b]8;;\x07");
+                                }
                                 out.push_str("\u{1b}[0m\n");
                                 state.partial_line.clear();
-                                if !state.partial_prefix.is_empty() {
-                                    state.partial_line.push_str(&state.partial_prefix);
-                                } else {
-                                    state.partial_line.push_str("  ");
+                                state.partial_line.push_str(&cont_indent);
+                                if let Some(ref open_seq) = osc8_open {
+                                    state.partial_line.push_str(open_seq);
+                                }
+                                if !sgr_restore.is_empty() {
+                                    state.partial_line.push_str(&sgr_restore);
                                 }
                                 state.partial_line.push_str(&carry);
                                 partial_screen_recount(state);
@@ -786,14 +874,26 @@ pub(crate) fn spinner_print_locked(state: &mut SpinnerScreenState, text: &str) {
                             }
                         }
                     }
+                    let head = state.partial_line.trim_end();
+                    let (osc8_open, sgr_restore) = crate::ansi::trailing_ansi_state(head);
+                    let cont_indent = if !state.partial_prefix.is_empty() {
+                        state.partial_prefix.clone()
+                    } else {
+                        hanging_wrap_indent(head)
+                    };
                     out.push_str("\u{1b}[?7h");
-                    out.push_str(state.partial_line.trim_end());
+                    out.push_str(head);
+                    if osc8_open.is_some() {
+                        out.push_str("\x1b]8;;\x07");
+                    }
                     out.push_str("\u{1b}[0m\n");
                     state.partial_line.clear();
-                    if !state.partial_prefix.is_empty() {
-                        state.partial_line.push_str(&state.partial_prefix);
-                    } else {
-                        state.partial_line.push_str("  ");
+                    state.partial_line.push_str(&cont_indent);
+                    if let Some(ref open_seq) = osc8_open {
+                        state.partial_line.push_str(open_seq);
+                    }
+                    if !sgr_restore.is_empty() {
+                        state.partial_line.push_str(&sgr_restore);
                     }
                     partial_screen_recount(state);
                 }
@@ -852,12 +952,30 @@ pub(crate) fn close_thinking_box_locked(state: &mut SpinnerScreenState) {
 
 pub fn spinner_print(text: &str) {
     record_output_fragment(text);
+    if fullscreen::is_fullscreen_active() {
+        fullscreen::push_live_stream(text);
+        return;
+    }
     if let Ok(mut state) = SPINNER_SCREEN.lock() {
         spinner_print_locked(&mut state, text);
     } else {
         print!("{}", text);
         let _ = io::stdout().flush();
     }
+}
+
+/// Prints a complete line either into the Full-Screen live viewport (never corrupting stdout)
+/// or directly via `println!` in classic inline mode.
+pub fn emit_line(line: &str) {
+    record_output_fragment(line);
+    record_output_fragment("\n");
+    if fullscreen::is_fullscreen_active() {
+        fullscreen::push_live_stream(line);
+        fullscreen::push_live_stream("\n");
+        fullscreen::repaint_live_stream();
+        return;
+    }
+    println!("{}", line);
 }
 
 /// Rolling buffer fed by every HUD print; Ctrl+Y copies its ANSI-stripped content.
@@ -1265,7 +1383,30 @@ pub fn stream_thinking_delta(think_delta: &str, show_thinking: bool) {
 
 pub fn close_thinking_box_if_open() {
     if let Ok(mut state) = SPINNER_SCREEN.lock() {
+        let was_open = state.thinking_box_open;
+        let chars = state.thinking_chars;
         close_thinking_box_locked(&mut state);
+        // When thinking was hidden (default), leave a compact 1-line summary badge so the user
+        // knows reasoning occurred and can expand with `/think` or `Ctrl+T`.
+        if !was_open && chars > 0 {
+            let t = theme();
+            let badge = format!(
+                "{}◇{} {} {}·{} {} {} {}·{} {}/think{}\n",
+                t.subtle,
+                t.muted,
+                tr_en("Düşünce", "Thought"),
+                t.subtle,
+                t.muted,
+                chars,
+                tr_en("krk", "ch"),
+                t.subtle,
+                t.subtle,
+                "",
+                RESET
+            );
+            state.thinking_chars = 0;
+            spinner_print_locked(&mut state, &badge);
+        }
     }
 }
 
@@ -1355,8 +1496,15 @@ pub fn notify_tool_call_streaming_args(tool_name: &str, partial_args: &str, arg_
 
 pub fn pause_active_spinner() {
     if !SPINNER_PAUSED.swap(true, Ordering::SeqCst) {
-        if let Ok(mut state) = SPINNER_SCREEN.lock() {
-            if state.active && !state.paused {
+        let was_active = if let Ok(mut state) = SPINNER_SCREEN.lock() {
+            if fullscreen::is_fullscreen_active() {
+                if state.active {
+                    state.paused = true;
+                    true
+                } else {
+                    false
+                }
+            } else if state.active && !state.paused {
                 state.paused = true;
                 let mut out = String::from("\x1b[?2026h\x1b[?7l\r\x1b[J");
                 if !state.partial_line.is_empty() {
@@ -1369,6 +1517,21 @@ pub fn pause_active_spinner() {
                 out.push_str("\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?2026l");
                 print!("{}", out);
                 let _ = io::stdout().flush();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        // Wait for the LiveSpinner background thread to finish restoring termios before any
+        // modal/approver enters raw mode — prevents the thread from re-enabling ECHO mid-modal.
+        if was_active {
+            let start = Instant::now();
+            while !SPINNER_PAUSE_ACK.load(Ordering::SeqCst)
+                && start.elapsed() < Duration::from_millis(200)
+            {
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
     }
@@ -1376,6 +1539,16 @@ pub fn pause_active_spinner() {
 
 pub fn resume_active_spinner() {
     if SPINNER_PAUSED.swap(false, Ordering::SeqCst) {
+        SPINNER_PAUSE_ACK.store(false, Ordering::SeqCst);
+        if fullscreen::is_fullscreen_active() {
+            if let Ok(mut state) = SPINNER_SCREEN.lock() {
+                if state.active {
+                    state.paused = false;
+                }
+            }
+            fullscreen::invalidate_screen_diff();
+            return;
+        }
         if let Ok(mut state) = SPINNER_SCREEN.lock() {
             if state.active && state.paused {
                 state.paused = false;
@@ -1400,42 +1573,43 @@ pub fn set_sticky_dock_status(
     _quota_badge: &str,
 ) {
     update_max_context_window(endpoint.context_window_tokens());
+    let t = theme();
     let access_color = match access {
-        AccessMode::Safe => CYAN,
-        AccessMode::Auto => YELLOW,
-        AccessMode::Sovereign => RED,
+        AccessMode::Safe => t.accent,
+        AccessMode::Auto => t.warning,
+        AccessMode::Sovereign => t.error,
     };
     let phase_color = match phase {
-        crate::spavn_engine::AgentPhase::Plan => MAGENTA,
-        crate::spavn_engine::AgentPhase::Code => GREEN,
+        crate::spavn_engine::AgentPhase::Plan => t.accent_soft,
+        crate::spavn_engine::AgentPhase::Code => t.success,
     };
     let model_badge = if endpoint.is_local() {
-        format!("🟢 {}{}{}", GREEN, endpoint.key, RESET)
+        format!("{}●{} {}{}{}", t.success, RESET, t.text, endpoint.key, RESET)
     } else {
-        format!("🧠 {}{}{}", GREEN, endpoint.key, RESET)
+        format!("{}◆{} {}{}{}", t.accent, RESET, t.text, endpoint.key, RESET)
     };
     let host_part = if default_host == "local" || default_host.is_empty() {
         String::new()
     } else {
         format!(
-            " {}·{} 🖥️  {}{}{}",
-            DIM, RESET, MAGENTA, default_host, RESET
+            " {}·{} {}⌁ {}{}",
+            t.subtle, RESET, t.accent_soft, default_host, RESET
         )
     };
     let line = format!(
         "{}╭─{} {}{}{}{} {}·{} {}{}{} {}·{} {}{}",
-        CYAN,
+        t.border,
         RESET,
         BOLD,
         access_color,
-        access.short_badge(),
+        clean_badge_label(access.short_badge()),
         RESET,
-        DIM,
+        t.subtle,
         RESET,
         phase_color,
-        phase.short_badge(),
+        clean_badge_label(phase.short_badge()),
         RESET,
-        DIM,
+        t.subtle,
         RESET,
         model_badge,
         host_part
@@ -1446,11 +1620,12 @@ pub fn set_sticky_dock_status(
 }
 
 pub fn get_sticky_dock_status() -> String {
+    let t = theme();
     STICKY_DOCK_STATUS
         .lock()
         .ok()
         .and_then(|g| g.clone())
-        .unwrap_or_else(|| format!("{}╭─ ⚡ SPAVN LIVE INPUT{}", CYAN, RESET))
+        .unwrap_or_else(|| format!("{}╭─{} {}✦ spavn{}", t.border, RESET, t.accent, RESET))
 }
 
 pub use crate::ansi::{
@@ -1727,6 +1902,14 @@ mod partial_memo_tests {
         partial_screen_recount(&mut s);
         assert_eq!(s.partial_vw, visible_width(&s.partial_line));
         assert!(s.partial_has_box);
+    }
+
+    #[test]
+    fn strip_ansi_drops_osc8_hyperlinks_cleanly() {
+        let linked = "\x1b]8;;https://spavn.dev\x07\x1b[4;36mSpavn\x1b[0m\x1b]8;;\x07 ok";
+        assert_eq!(crate::hud::menus::strip_ansi(linked), "Spavn ok");
+        let st_linked = "\x1b]8;;https://spavn.dev\x1b\\Spavn\x1b]8;;\x1b\\";
+        assert_eq!(crate::hud::menus::strip_ansi(st_linked), "Spavn");
     }
 
     /// OSC sequences (\x1b]…BEL or \x1b]…\x1b\\) must count zero width, exactly

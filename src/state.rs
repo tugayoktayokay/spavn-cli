@@ -545,6 +545,7 @@ extern "C" fn handle_sigwinch(_sig: i32) {
 #[link(name = "c")]
 unsafe extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn siginterrupt(sig: i32, flag: i32) -> i32;
 }
 
 #[cfg(windows)]
@@ -567,6 +568,9 @@ pub fn install_sigint_handler() {
     unsafe {
         let _ = signal(2, handle_sigint);
         let _ = signal(28, handle_sigwinch);
+        // Disable SA_RESTART on SIGWINCH so blocking stdin `read()` wakes up with EINTR
+        // immediately on terminal resize instead of waiting for VTIME.
+        let _ = siginterrupt(28, 1);
         // Ignore SIGTTIN (21) and SIGTTOU (22) (SIG_IGN = 1) so child shells (`zsh -i`) that
         // steal the foreground process group cannot suspend the SPAVN HUD/spinner on TTY I/O.
         let _ = signal(21, std::mem::transmute::<usize, extern "C" fn(i32)>(1));

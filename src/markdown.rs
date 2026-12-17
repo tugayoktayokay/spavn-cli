@@ -1,11 +1,13 @@
 use crate::hud::{char_display_width, spinner_print, term_size};
+use std::rc::Rc;
 
 const CYAN: &str = "\x1b[36m";
 const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
 
-fn parse_table_row_cells(line: &str) -> Vec<String> {
+/// Splits a markdown table row into raw cell strings without stripping `[label](url)` links.
+fn parse_table_row_cells_raw(line: &str) -> Vec<String> {
     let trimmed = line.trim();
     let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
     let inner = inner.strip_suffix('|').unwrap_or(inner);
@@ -13,19 +15,6 @@ fn parse_table_row_cells(line: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut in_code = false;
     let mut chars = inner.chars().peekable();
-    let push_cell = |cur: &mut String, cells: &mut Vec<String>| {
-        let raw = cur.trim();
-        // Code spans display raw markdown by design; plain cells collapse
-        // `[label](url)` / `![alt](url)` to their visible label so column
-        // widths and wrapping measure what the reader actually sees.
-        let cell = if raw.contains('`') {
-            raw.to_string()
-        } else {
-            strip_md_links(raw)
-        };
-        cells.push(cell.trim().to_string());
-        cur.clear();
-    };
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             if let Some(&next_c) = chars.peek() {
@@ -44,13 +33,191 @@ fn parse_table_row_cells(line: &str) -> Vec<String> {
             continue;
         }
         if ch == '|' && !in_code {
-            push_cell(&mut cur, &mut cells);
+            cells.push(cur.trim().to_string());
+            cur.clear();
         } else {
             cur.push(ch);
         }
     }
-    push_cell(&mut cur, &mut cells);
+    cells.push(cur.trim().to_string());
     cells
+}
+
+#[cfg(test)]
+fn parse_table_row_cells(line: &str) -> Vec<String> {
+    parse_table_row_cells_raw(line)
+        .into_iter()
+        .map(|raw| {
+            if raw.contains('`') {
+                raw
+            } else {
+                strip_md_links(&raw).trim().to_string()
+            }
+        })
+        .collect()
+}
+
+/// Splits trailing sentence punctuation (and unbalanced closing parens/brackets) off a bare URL.
+/// Keeps balanced parens such as `https://en.wikipedia.org/wiki/Rust_(programming_language)`.
+pub(crate) fn trim_bare_url_trailing(raw: &str) -> (&str, &str) {
+    let mut end = raw.len();
+    while end > 0 {
+        let prefix = &raw[..end];
+        let Some(ch) = prefix.chars().next_back() else {
+            break;
+        };
+        let strip = match ch {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' => true,
+            ')' => {
+                let opens = prefix.bytes().filter(|&b| b == b'(').count();
+                let closes = prefix.bytes().filter(|&b| b == b')').count();
+                closes > opens
+            }
+            ']' => {
+                let opens = prefix.bytes().filter(|&b| b == b'[').count();
+                let closes = prefix.bytes().filter(|&b| b == b']').count();
+                closes > opens
+            }
+            '}' => {
+                let opens = prefix.bytes().filter(|&b| b == b'{').count();
+                let closes = prefix.bytes().filter(|&b| b == b'}').count();
+                closes > opens
+            }
+            _ => false,
+        };
+        if strip {
+            end -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (&raw[..end], &raw[end..])
+}
+
+/// Checks if an inline-code span refers to an existing local file (optionally with `:line` / `#Lline`).
+pub(crate) fn resolve_existing_local_file_uri(code: &str) -> Option<String> {
+    let s = code.trim();
+    if s.is_empty()
+        || s.len() > 220
+        || s.contains("://")
+        || s.starts_with('-')
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let (base, line) = crate::ansi::parse_file_path_and_line(s);
+    if base.is_empty() {
+        return None;
+    }
+    let has_path_shape = base.contains('/') || {
+        if let Some((stem, ext)) = base.rsplit_once('.') {
+            !stem.is_empty()
+                && !ext.is_empty()
+                && ext.len() <= 10
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        } else {
+            false
+        }
+    };
+    if !has_path_shape {
+        return None;
+    }
+    let candidate = if let Some(rest) = base.strip_prefix("~/") {
+        std::env::var("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("/"))
+            .join(rest)
+    } else {
+        std::path::PathBuf::from(base)
+    };
+    if candidate.exists() {
+        crate::ansi::file_path_to_uri(base, line)
+    } else {
+        None
+    }
+}
+
+/// Parses a markdown link `[label](url)` or `![alt](url)` starting at `chars[start]`.
+/// Returns `Some((visible_label, target_url, next_index))`.
+fn parse_md_link_at(chars: &[char], start: usize) -> Option<(String, String, usize)> {
+    let is_image = chars.get(start) == Some(&'!') && chars.get(start + 1) == Some(&'[');
+    let open = if is_image {
+        start + 1
+    } else if chars.get(start) == Some(&'[') {
+        start
+    } else {
+        return None;
+    };
+    let mut close = open + 1;
+    let mut b_depth = 1usize;
+    while close < chars.len() {
+        match chars[close] {
+            '[' => b_depth += 1,
+            ']' => {
+                b_depth -= 1;
+                if b_depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        close += 1;
+    }
+    if close >= chars.len() || chars.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let mut p_depth = 1usize;
+    let mut end = close + 2;
+    while end < chars.len() && p_depth > 0 {
+        match chars[end] {
+            '(' => p_depth += 1,
+            ')' => p_depth -= 1,
+            _ => {}
+        }
+        end += 1;
+    }
+    if p_depth != 0 {
+        return None;
+    }
+    let raw_label: String = chars[open + 1..close].iter().collect();
+    let label = strip_md_links(&raw_label);
+    let raw_url: String = chars[close + 2..end - 1].iter().collect();
+    // Support optional markdown link title: `[label](https://example.com "title")`
+    let url = raw_url
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(['<', '>'])
+        .to_string();
+    let visible = if label.is_empty() { url.clone() } else { label };
+    Some((visible, url, end))
+}
+
+/// Strips simple inline markdown delimiters (`**`, `__`, `` ` ``, paired `*`) from a `[label](url)`
+/// display text so links like `[**Title** — *Subtitle*](url)` never leak raw asterisks.
+fn clean_link_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let chars: Vec<char> = label.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if (c == '*' || c == '_') && i + 1 < chars.len() && chars[i + 1] == c {
+            i += 2;
+            continue;
+        }
+        if c == '`' || c == '*' {
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// Collapses markdown image/link syntax to the label the reader sees:
@@ -122,26 +289,138 @@ fn is_table_separator_row(cells: &[String]) -> bool {
         })
 }
 
-fn parse_cell_styled_chars(raw: &str, is_header: bool) -> Vec<(char, &'static str)> {
+#[derive(Clone)]
+struct StyledChar {
+    ch: char,
+    style: &'static str,
+    link: Option<Rc<str>>,
+}
+
+fn parse_cell_styled_chars(raw: &str, is_header: bool) -> Vec<StyledChar> {
     let base_style: &'static str = if is_header { "\x1b[1;36m" } else { "\x1b[0m" };
     let bold_style: &'static str = "\x1b[1;97m";
     let code_style: &'static str = if is_header { "\x1b[1;97m" } else { "\x1b[36m" };
     let italic_style: &'static str = if is_header { "\x1b[1;36m" } else { "\x1b[3m" };
+    let strike_style: &'static str = "\x1b[9m";
+    let link_style: &'static str = if is_header {
+        "\x1b[1;4;36m"
+    } else {
+        "\x1b[4;36m"
+    };
 
-    let mut out: Vec<(char, &'static str)> = Vec::with_capacity(raw.len());
+    let mut out: Vec<StyledChar> = Vec::with_capacity(raw.len());
     let mut in_bold = false;
     let mut in_italic = false;
-    let mut in_code = false;
+    let mut in_strike = false;
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
         let ch = chars[i];
+        // Inline code span: preserve raw content; attach file:// link if it exists on disk.
         if ch == '`' {
-            in_code = !in_code;
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`') {
+                let end = i + 1 + rel_end;
+                let code_text: String = chars[i + 1..end].iter().collect();
+                let link: Option<Rc<str>> =
+                    resolve_existing_local_file_uri(&code_text).map(Rc::from);
+                for c in code_text.chars() {
+                    out.push(StyledChar {
+                        ch: c,
+                        style: code_style,
+                        link: link.clone(),
+                    });
+                }
+                i = end + 1;
+                continue;
+            }
             i += 1;
             continue;
         }
-        if !in_code && ch == '*' {
+        // Markdown link or image: `[label](url)` / `![alt](url)`
+        if ch == '[' || (ch == '!' && chars.get(i + 1) == Some(&'[')) {
+            if let Some((label, url, next_i)) = parse_md_link_at(&chars, i) {
+                let resolved: Option<Rc<str>> =
+                    crate::ansi::resolve_osc8_target(&url).map(Rc::from);
+                let style = if resolved.is_some() {
+                    link_style
+                } else {
+                    base_style
+                };
+                for c in label.chars() {
+                    out.push(StyledChar {
+                        ch: c,
+                        style,
+                        link: resolved.clone(),
+                    });
+                }
+                i = next_i;
+                continue;
+            }
+        }
+        // Autolink `<https://...>` / `<http://...>`
+        if ch == '<' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '>') {
+                let candidate: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                let lower = candidate.to_ascii_lowercase();
+                if (lower.starts_with("http://") || lower.starts_with("https://"))
+                    && !candidate.chars().any(char::is_whitespace)
+                {
+                    let resolved: Option<Rc<str>> =
+                        crate::ansi::resolve_osc8_target(&candidate).map(Rc::from);
+                    for c in candidate.chars() {
+                        out.push(StyledChar {
+                            ch: c,
+                            style: link_style,
+                            link: resolved.clone(),
+                        });
+                    }
+                    i = i + 1 + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        // Bare URL `https://...` / `http://...`
+        if ch == 'h' || ch == 'H' {
+            let rest: String = chars[i..].iter().take(8).collect();
+            let lower = rest.to_ascii_lowercase();
+            if lower.starts_with("https://") || lower.starts_with("http://") {
+                let mut end = i;
+                while end < chars.len()
+                    && !chars[end].is_whitespace()
+                    && !matches!(chars[end], '<' | '>' | '"' | '\'')
+                {
+                    end += 1;
+                }
+                let raw_url: String = chars[i..end].iter().collect();
+                let (url_part, trail) = trim_bare_url_trailing(&raw_url);
+                if url_part.len() > 8 {
+                    let resolved: Option<Rc<str>> =
+                        crate::ansi::resolve_osc8_target(url_part).map(Rc::from);
+                    for c in url_part.chars() {
+                        out.push(StyledChar {
+                            ch: c,
+                            style: link_style,
+                            link: resolved.clone(),
+                        });
+                    }
+                    for c in trail.chars() {
+                        out.push(StyledChar {
+                            ch: c,
+                            style: base_style,
+                            link: None,
+                        });
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if ch == '~' && i + 1 < chars.len() && chars[i + 1] == '~' {
+            in_strike = !in_strike;
+            i += 2;
+            continue;
+        }
+        if ch == '*' {
             if i + 1 < chars.len() && chars[i + 1] == '*' {
                 in_bold = !in_bold;
                 i += 2;
@@ -152,8 +431,8 @@ fn parse_cell_styled_chars(raw: &str, is_header: bool) -> Vec<(char, &'static st
                 continue;
             }
         }
-        let style = if in_code {
-            code_style
+        let style = if in_strike {
+            strike_style
         } else if in_bold {
             bold_style
         } else if in_italic {
@@ -161,45 +440,65 @@ fn parse_cell_styled_chars(raw: &str, is_header: bool) -> Vec<(char, &'static st
         } else {
             base_style
         };
-        out.push((ch, style));
+        out.push(StyledChar {
+            ch,
+            style,
+            link: None,
+        });
         i += 1;
     }
     out
 }
 
-fn styled_visual_width(styled: &[(char, &'static str)]) -> usize {
-    styled.iter().map(|(ch, _)| char_display_width(*ch)).sum()
+fn styled_visual_width(styled: &[StyledChar]) -> usize {
+    styled.iter().map(|sc| char_display_width(sc.ch)).sum()
 }
 
-fn styled_max_word_width(styled: &[(char, &'static str)]) -> usize {
+fn styled_max_word_width(styled: &[StyledChar]) -> usize {
     let mut max_w = 0usize;
     let mut cur_w = 0usize;
-    for &(ch, _) in styled {
-        if ch.is_whitespace() {
+    for sc in styled {
+        if sc.ch.is_whitespace() {
             max_w = max_w.max(cur_w);
             cur_w = 0;
         } else {
-            cur_w += char_display_width(ch);
+            cur_w += char_display_width(sc.ch);
         }
     }
     max_w.max(cur_w)
 }
 
-fn render_styled_slice_padded(slice: &[(char, &'static str)], target_width: usize) -> String {
-    let mut out = String::with_capacity(target_width + 24);
+fn render_styled_slice_padded(slice: &[StyledChar], target_width: usize) -> String {
+    let mut out = String::with_capacity(target_width + 32);
     let mut cur_style = "";
+    let mut cur_link: Option<&str> = None;
     let mut used_w = 0usize;
-    for &(ch, style) in slice {
-        let w = char_display_width(ch);
+    for sc in slice {
+        let w = char_display_width(sc.ch);
         if used_w + w > target_width {
             break;
         }
-        if style != cur_style {
-            out.push_str(style);
-            cur_style = style;
+        let next_link = sc.link.as_deref();
+        if next_link != cur_link {
+            if cur_link.is_some() {
+                out.push_str("\x1b]8;;\x07");
+            }
+            if let Some(uri) = next_link {
+                out.push_str("\x1b]8;;");
+                out.push_str(uri);
+                out.push('\x07');
+            }
+            cur_link = next_link;
         }
-        out.push(ch);
+        if sc.style != cur_style {
+            out.push_str(sc.style);
+            cur_style = sc.style;
+        }
+        out.push(sc.ch);
         used_w += w;
+    }
+    if cur_link.is_some() {
+        out.push_str("\x1b]8;;\x07");
     }
     out.push_str(RESET);
     if used_w < target_width {
@@ -208,56 +507,61 @@ fn render_styled_slice_padded(slice: &[(char, &'static str)], target_width: usiz
     out
 }
 
-fn wrap_styled_cell(styled: &[(char, &'static str)], col_width: usize) -> Vec<String> {
+fn wrap_styled_cell(styled: &[StyledChar], col_width: usize) -> Vec<String> {
     let width = col_width.max(2);
     if styled.is_empty() {
         return vec![" ".repeat(width)];
     }
-    let mut lines: Vec<Vec<(char, &'static str)>> = Vec::new();
-    let mut cur_line: Vec<(char, &'static str)> = Vec::new();
+    let mut lines: Vec<Vec<StyledChar>> = Vec::new();
+    let mut cur_line: Vec<StyledChar> = Vec::new();
     let mut cur_w = 0usize;
 
     let mut idx = 0usize;
     while idx < styled.len() {
-        if styled[idx].0.is_whitespace() {
-            while idx < styled.len() && styled[idx].0.is_whitespace() {
+        if styled[idx].ch.is_whitespace() {
+            let ws_link = styled[idx].link.clone();
+            while idx < styled.len() && styled[idx].ch.is_whitespace() {
                 idx += 1;
             }
             if !cur_line.is_empty() && cur_w < width {
-                let space_style = cur_line.last().map(|x| x.1).unwrap_or("\x1b[0m");
-                cur_line.push((' ', space_style));
+                let space_style = cur_line.last().map(|x| x.style).unwrap_or("\x1b[0m");
+                cur_line.push(StyledChar {
+                    ch: ' ',
+                    style: space_style,
+                    link: ws_link,
+                });
                 cur_w += 1;
             }
             continue;
         }
         let word_start = idx;
         let mut word_w = 0usize;
-        while idx < styled.len() && !styled[idx].0.is_whitespace() {
-            word_w += char_display_width(styled[idx].0);
+        while idx < styled.len() && !styled[idx].ch.is_whitespace() {
+            word_w += char_display_width(styled[idx].ch);
             idx += 1;
         }
         let word = &styled[word_start..idx];
 
         if !cur_line.is_empty() && cur_w + word_w > width {
-            while cur_line.last().map(|(c, _)| *c == ' ').unwrap_or(false) {
+            while cur_line.last().map(|sc| sc.ch == ' ').unwrap_or(false) {
                 cur_line.pop();
             }
             lines.push(std::mem::take(&mut cur_line));
             cur_w = 0;
         }
 
-        for &(ch, st) in word {
-            let cw = char_display_width(ch);
+        for sc in word {
+            let cw = char_display_width(sc.ch);
             if cur_w + cw > width && !cur_line.is_empty() {
                 lines.push(std::mem::take(&mut cur_line));
                 cur_w = 0;
             }
-            cur_line.push((ch, st));
+            cur_line.push(sc.clone());
             cur_w += cw;
         }
     }
 
-    while cur_line.last().map(|(c, _)| *c == ' ').unwrap_or(false) {
+    while cur_line.last().map(|sc| sc.ch == ' ').unwrap_or(false) {
         cur_line.pop();
     }
     if !cur_line.is_empty() || lines.is_empty() {
@@ -273,7 +577,7 @@ fn wrap_styled_cell(styled: &[(char, &'static str)], col_width: usize) -> Vec<St
 pub fn render_markdown_table(raw_rows: &[String], term_cols: usize) -> String {
     let parsed_rows: Vec<Vec<String>> = raw_rows
         .iter()
-        .map(|r| parse_table_row_cells(r))
+        .map(|r| parse_table_row_cells_raw(r))
         .filter(|cells| cells.iter().any(|c| !c.trim().is_empty()))
         .collect();
     if parsed_rows.is_empty() {
@@ -314,13 +618,13 @@ pub fn render_markdown_table(raw_rows: &[String], term_cols: usize) -> String {
         return String::new();
     }
 
-    let styled_header: Option<Vec<Vec<(char, &'static str)>>> = header_cells.map(|mut h| {
+    let styled_header: Option<Vec<Vec<StyledChar>>> = header_cells.map(|mut h| {
         h.resize(num_cols, String::new());
         h.into_iter()
             .map(|c| parse_cell_styled_chars(&c, true))
             .collect()
     });
-    let styled_body: Vec<Vec<Vec<(char, &'static str)>>> = body_rows
+    let styled_body: Vec<Vec<Vec<StyledChar>>> = body_rows
         .into_iter()
         .map(|mut r| {
             r.resize(num_cols, String::new());
@@ -374,12 +678,20 @@ pub fn render_markdown_table(raw_rows: &[String], term_cols: usize) -> String {
                 if row[c].is_empty() {
                     continue;
                 }
-                let mut combined: Vec<(char, &'static str)> = Vec::new();
+                let mut combined: Vec<StyledChar> = Vec::new();
                 if let Some(ref hdr) = styled_header {
                     if !hdr[c].is_empty() {
                         combined.extend_from_slice(&hdr[c]);
-                        combined.push((':', "\x1b[2;36m"));
-                        combined.push((' ', ""));
+                        combined.push(StyledChar {
+                            ch: ':',
+                            style: "\x1b[2;36m",
+                            link: None,
+                        });
+                        combined.push(StyledChar {
+                            ch: ' ',
+                            style: "",
+                            link: None,
+                        });
                     }
                 }
                 combined.extend_from_slice(&row[c]);
@@ -405,7 +717,22 @@ pub fn render_markdown_table(raw_rows: &[String], term_cols: usize) -> String {
     let total_nat: usize = nat_w.iter().sum();
 
     let mut col_w = nat_w.clone();
-    if total_nat > avail_w {
+    if total_nat < avail_w && total_nat > 0 {
+        // Expand columns proportionally to fill the available viewport width responsively
+        // so tables sit cleanly edge-to-edge on wide screens instead of looking cramped.
+        let extra = avail_w - total_nat;
+        let mut distributed = 0usize;
+        for c in 0..num_cols {
+            let add = (extra * nat_w[c]) / total_nat;
+            col_w[c] += add;
+            distributed += add;
+        }
+        if distributed < extra {
+            // Give any rounding remainder to the widest (usually description) column.
+            let widest = (0..num_cols).max_by_key(|&c| nat_w[c]).unwrap_or(num_cols - 1);
+            col_w[widest] += extra - distributed;
+        }
+    } else if total_nat > avail_w {
         let mut locked = vec![false; num_cols];
         let mut locked_sum = 0usize;
         let mut unlocked_count = num_cols;
@@ -470,12 +797,12 @@ pub fn render_markdown_table(raw_rows: &[String], term_cols: usize) -> String {
         }
     }
 
+    let t = crate::hud::theme();
     let draw_rule = |left: &str, mid: &str, right: &str| -> String {
         let segs: Vec<String> = col_w.iter().map(|&w| "─".repeat(w + 2)).collect();
         format!(
-            "  {}{}{}{}{}{}\n",
-            DIM,
-            CYAN,
+            "  {}{}{}{}{}\n",
+            t.border,
             left,
             segs.join(mid),
             right,
@@ -486,7 +813,7 @@ pub fn render_markdown_table(raw_rows: &[String], term_cols: usize) -> String {
     let mut out = String::new();
     out.push_str(&draw_rule("╭", "┬", "╮"));
 
-    let bdr = format!("{}{}│{}", DIM, CYAN, RESET);
+    let bdr = format!("{}│{}", t.border, RESET);
     if let Some(ref hdr) = styled_header {
         let wrapped_cols: Vec<Vec<String>> = (0..num_cols)
             .map(|c| wrap_styled_cell(&hdr[c], col_w[c]))
@@ -833,21 +1160,152 @@ fn highlight_code_line(line: &str) -> String {
     out
 }
 
+enum InlinePending {
+    None,
+    /// Saw `!` — might be `![alt](url)`.
+    Bang,
+    /// Saw `[` or `![` — buffering visible label until matching `]`.
+    BracketLabel {
+        is_image: bool,
+        raw: String,
+        depth: usize,
+    },
+    /// Saw `]` after label — waiting for `(` to confirm a link.
+    AfterBracket {
+        is_image: bool,
+        label: String,
+    },
+    /// Saw `](` — buffering target URL until matching `)`.
+    LinkUrl {
+        is_image: bool,
+        label: String,
+        url: String,
+        paren_depth: usize,
+    },
+    /// Saw `<` — checking if `<http://...>` or `<https://...>` autolink.
+    AngleUrl {
+        buf: String,
+    },
+    /// Saw `h`/`H` at non-word boundary — checking if bare `http://...` or `https://...`.
+    BareUrl {
+        buf: String,
+    },
+    /// Inside `` `...` `` — buffering single-line code span to detect local file links.
+    InlineCode {
+        buf: String,
+    },
+    /// Right after `- ` / `* ` — checking for `- [ ] ` or `- [x] ` task checkbox.
+    BulletCheckbox {
+        indent: String,
+        buf: String,
+    },
+}
+
+fn syntect_syntax_set() -> &'static syntect::parsing::SyntaxSet {
+    static SS: std::sync::OnceLock<syntect::parsing::SyntaxSet> = std::sync::OnceLock::new();
+    SS.get_or_init(syntect::parsing::SyntaxSet::load_defaults_newlines)
+}
+
+fn syntect_theme() -> &'static syntect::highlighting::Theme {
+    static TH: std::sync::OnceLock<syntect::highlighting::Theme> = std::sync::OnceLock::new();
+    TH.get_or_init(|| {
+        let ts = syntect::highlighting::ThemeSet::load_defaults();
+        let name = if crate::hud::theme().variant == crate::hud::ThemeVariant::Light {
+            "InspiredGitHub"
+        } else {
+            "base16-ocean.dark"
+        };
+        ts.themes
+            .get(name)
+            .or_else(|| ts.themes.values().next())
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
+fn make_code_highlighter(lang: &str) -> Option<syntect::easy::HighlightLines<'static>> {
+    let token = lang.trim().to_ascii_lowercase();
+    if token.is_empty() {
+        return None;
+    }
+    let mapped = match token.as_str() {
+        "ts" | "tsx" | "typescript" => "js",
+        "jsx" => "js",
+        "kt" | "kts" | "kotlin" => "java",
+        "zsh" | "shell" | "bash" => "sh",
+        "py" | "python3" => "py",
+        "rs" => "rs",
+        "yml" => "yaml",
+        "dockerfile" => "sh",
+        other => other,
+    };
+    let ss = syntect_syntax_set();
+    let syntax = ss
+        .find_syntax_by_token(token.as_str())
+        .or_else(|| ss.find_syntax_by_token(mapped))?;
+    Some(syntect::easy::HighlightLines::new(syntax, syntect_theme()))
+}
+
+fn highlight_with_syntect(
+    hl: &mut syntect::easy::HighlightLines<'static>,
+    line: &str,
+) -> Option<String> {
+    let ss = syntect_syntax_set();
+    let t = crate::hud::theme();
+    if t.is_no_color() {
+        return Some(line.to_string());
+    }
+    let with_nl = format!("{}\n", line);
+    let ranges = hl.highlight_line(&with_nl, ss).ok()?;
+    let mut out = String::with_capacity(line.len() + 32);
+    for (style, text) in ranges {
+        let piece = text.trim_end_matches('\n');
+        if piece.is_empty() {
+            continue;
+        }
+        let fg = style.foreground;
+        out.push_str(&t.rgb_fg(fg.r, fg.g, fg.b));
+        if style
+            .font_style
+            .contains(syntect::highlighting::FontStyle::BOLD)
+        {
+            out.push_str("\x1b[1m");
+        }
+        if style
+            .font_style
+            .contains(syntect::highlighting::FontStyle::ITALIC)
+        {
+            out.push_str("\x1b[3m");
+        }
+        out.push_str(piece);
+        out.push_str(RESET);
+    }
+    Some(out)
+}
+
 pub struct MarkdownStreamRenderer {
     at_line_start: bool,
     prefix_buf: String,
     in_code_block: bool,
+    code_fence_len: usize,
+    code_line_num: usize,
     code_lang: CodeLang,
-    in_heading: bool,
+    code_highlighter: Option<syntect::easy::HighlightLines<'static>>,
+    heading_level: u8,
     in_quote: bool,
     in_bold: bool,
     in_italic: bool,
+    in_strike: bool,
     in_inline_code: bool,
     pending_underscore: bool,
     last_word: bool,
     star_count: usize,
+    tilde_count: usize,
+    inline_pending: InlinePending,
     table_rows: Vec<String>,
     out_buf: String,
+    render_width: Option<usize>,
+    omp_minimal_code: bool,
 }
 
 impl Default for MarkdownStreamRenderer {
@@ -862,17 +1320,69 @@ impl MarkdownStreamRenderer {
             at_line_start: true,
             prefix_buf: String::new(),
             in_code_block: false,
+            code_fence_len: 0,
+            code_line_num: 0,
             code_lang: CodeLang::Generic,
-            in_heading: false,
+            code_highlighter: None,
+            heading_level: 0,
             in_quote: false,
             in_bold: false,
             in_italic: false,
+            in_strike: false,
             in_inline_code: false,
             pending_underscore: false,
             last_word: false,
             star_count: 0,
+            tilde_count: 0,
+            inline_pending: InlinePending::None,
             table_rows: Vec::new(),
             out_buf: String::new(),
+            render_width: None,
+            omp_minimal_code: false,
+        }
+    }
+
+    fn effective_cols(&self) -> usize {
+        self.render_width.unwrap_or_else(|| term_size().1)
+    }
+
+    /// Renders a complete markdown string into an ANSI/OSC 8 string without printing to stdout.
+    pub fn render_to_string(input: &str) -> String {
+        let mut r = Self::new();
+        for ch in input.chars() {
+            r.push_char(ch);
+        }
+        r.finish_to_buf();
+        std::mem::take(&mut r.out_buf)
+    }
+
+    /// Renders a complete markdown string responsively constrained to `max_width` display columns
+    /// (tables, code block frames, and horizontal rules scale to match the active pane width).
+    pub fn render_to_string_for_width(input: &str, max_width: usize) -> String {
+        let mut r = Self::new();
+        r.render_width = Some(max_width.max(24));
+        r.omp_minimal_code = true;
+        for ch in input.chars() {
+            r.push_char(ch);
+        }
+        r.finish_to_buf();
+        std::mem::take(&mut r.out_buf)
+    }
+
+    fn active_restore_style(&self) -> &'static str {
+        if self.heading_level > 0 {
+            match self.heading_level {
+                1 => "\x1b[1;4;36m",
+                2 => "\x1b[1;36m",
+                3 => "\x1b[1;97m",
+                _ => "\x1b[1;2;36m",
+            }
+        } else if self.in_bold {
+            "\x1b[1;97m"
+        } else if self.in_quote {
+            "\x1b[3m"
+        } else {
+            ""
         }
     }
 
@@ -881,7 +1391,7 @@ impl MarkdownStreamRenderer {
             return;
         }
         let rows = std::mem::take(&mut self.table_rows);
-        let cols = term_size().1;
+        let cols = self.effective_cols();
         let rendered = render_markdown_table(&rows, cols);
         self.out_buf.push_str(&rendered);
     }
@@ -901,21 +1411,31 @@ impl MarkdownStreamRenderer {
         }
     }
 
-    pub fn finish(&mut self) {
+    fn finish_to_buf(&mut self) {
         if self.at_line_start && !self.prefix_buf.is_empty() {
             let pending = std::mem::take(&mut self.prefix_buf);
             if self.in_code_block {
                 let line = pending.trim_end_matches(['\r', '\n']);
-                if line.trim().starts_with("```") {
+                let trimmed_l = line.trim();
+                let ticks = trimmed_l.chars().take_while(|&c| c == '`').count();
+                if ticks >= self.code_fence_len.max(3) && trimmed_l[ticks..].trim().is_empty() {
                     self.in_code_block = false;
+                    self.code_fence_len = 0;
+                    self.code_line_num = 0;
                     self.code_lang = CodeLang::Generic;
-                    let rule_w = term_size().1.saturating_sub(8).clamp(16, 60);
-                    self.out_buf
-                        .push_str(&format!("  {}╰{}{}\n", DIM, "─".repeat(rule_w), RESET));
-                } else {
+                    let rule_w = self.effective_cols().saturating_sub(6).max(16);
                     self.out_buf.push_str(&format!(
-                        "  {}│{} {}\n",
+                        "\r  {}╰{}{}\n",
                         DIM,
+                        "─".repeat(rule_w),
+                        RESET
+                    ));
+                } else {
+                    self.code_line_num += 1;
+                    self.out_buf.push_str(&format!(
+                        "  {}│{:>3} │{} {}\n",
+                        DIM,
+                        self.code_line_num,
                         RESET,
                         highlight_code_line_lang(line, self.code_lang)
                     ));
@@ -933,16 +1453,20 @@ impl MarkdownStreamRenderer {
         }
         if self.in_code_block {
             self.in_code_block = false;
+            self.code_fence_len = 0;
+            self.code_line_num = 0;
             self.code_lang = CodeLang::Generic;
-            let rule_w = term_size().1.saturating_sub(8).clamp(16, 60);
+            let rule_w = self.effective_cols().saturating_sub(6).max(16);
             self.out_buf
                 .push_str(&format!("\r  {}╰{}{}\n", DIM, "─".repeat(rule_w), RESET));
         }
+        self.flush_inline_pending();
         self.flush_table();
         if self.pending_underscore {
             self.pending_underscore = false;
             self.out_buf.push('_');
         }
+        self.flush_tildes(true);
         self.flush_stars(true);
         if !self.at_line_start {
             self.out_buf.push_str(RESET);
@@ -951,18 +1475,118 @@ impl MarkdownStreamRenderer {
         } else {
             self.out_buf.push_str(RESET);
         }
+    }
+
+    pub fn finish(&mut self) {
+        self.finish_to_buf();
         if !self.out_buf.is_empty() {
             let text = std::mem::take(&mut self.out_buf);
             spinner_print(&text);
         }
     }
 
+    fn emit_osc8_link(&mut self, target: &str, display: &str) {
+        let restore = self.active_restore_style();
+        let clean_display = clean_link_label(display);
+        let linked = crate::ansi::osc8_styled_link(target, &clean_display, restore);
+        self.out_buf.push_str(&linked);
+        self.last_word = clean_display
+            .chars()
+            .next_back()
+            .map(|c| c.is_alphanumeric())
+            .unwrap_or(false);
+    }
+
+    fn flush_inline_pending(&mut self) {
+        let state = std::mem::replace(&mut self.inline_pending, InlinePending::None);
+        match state {
+            InlinePending::None => {}
+            InlinePending::Bang => {
+                self.out_buf.push('!');
+                self.last_word = false;
+            }
+            InlinePending::BracketLabel { is_image, raw, .. } => {
+                if is_image {
+                    self.out_buf.push('!');
+                }
+                self.out_buf.push('[');
+                for c in raw.chars() {
+                    self.emit_plain_inline_char(c);
+                }
+            }
+            InlinePending::AfterBracket { is_image, label } => {
+                if is_image {
+                    self.out_buf.push('!');
+                }
+                self.out_buf.push('[');
+                for c in label.chars() {
+                    self.emit_plain_inline_char(c);
+                }
+                self.out_buf.push(']');
+                self.last_word = false;
+            }
+            InlinePending::LinkUrl {
+                is_image,
+                label,
+                url,
+                ..
+            } => {
+                if is_image {
+                    self.out_buf.push('!');
+                }
+                self.out_buf.push('[');
+                self.out_buf.push_str(&label);
+                self.out_buf.push_str("](");
+                self.out_buf.push_str(&url);
+                self.last_word = false;
+            }
+            InlinePending::AngleUrl { buf } => {
+                self.out_buf.push('<');
+                for c in buf.chars() {
+                    self.emit_plain_inline_char(c);
+                }
+            }
+            InlinePending::BareUrl { buf } => {
+                let lower = buf.to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    let (url_part, trail) = trim_bare_url_trailing(&buf);
+                    if url_part.len() > 8 {
+                        self.emit_osc8_link(url_part, url_part);
+                        for c in trail.chars() {
+                            self.emit_plain_inline_char(c);
+                        }
+                        return;
+                    }
+                }
+                for c in buf.chars() {
+                    self.emit_plain_inline_char(c);
+                }
+            }
+            InlinePending::InlineCode { buf } => {
+                // Unclosed backtick span: emit as open cyan inline code.
+                self.out_buf.push_str("\x1b[36m");
+                self.out_buf.push_str(&buf);
+                self.in_inline_code = true;
+            }
+            InlinePending::BulletCheckbox { indent, buf } => {
+                self.out_buf
+                    .push_str(&format!("  {}{}\x1b[36m•{} ", indent, BOLD, RESET));
+                for c in buf.chars() {
+                    self.emit_inline_char(c);
+                }
+            }
+        }
+    }
+
     fn reset_line_styles(&mut self) {
+        self.flush_inline_pending();
+        self.flush_tildes(true);
         self.flush_stars(true);
-        self.in_heading = false;
+        self.heading_level = 0;
         self.in_quote = false;
         self.in_bold = false;
         self.in_italic = false;
+        self.in_strike = false;
         self.in_inline_code = false;
         self.last_word = false;
         if self.pending_underscore {
@@ -982,8 +1606,8 @@ impl MarkdownStreamRenderer {
         self.star_count = 0;
         if count >= 2 {
             self.in_bold = !self.in_bold;
-            if self.in_heading {
-                self.out_buf.push_str("\x1b[1;36m");
+            if self.heading_level > 0 {
+                self.out_buf.push_str(self.active_restore_style());
             } else if self.in_bold {
                 self.out_buf.push_str("\x1b[1;97m");
             } else {
@@ -996,6 +1620,24 @@ impl MarkdownStreamRenderer {
             } else {
                 self.out_buf.push_str("\x1b[23m");
             }
+        }
+    }
+
+    fn flush_tildes(&mut self, _at_eol: bool) {
+        if self.tilde_count == 0 {
+            return;
+        }
+        let count = self.tilde_count;
+        self.tilde_count = 0;
+        if count >= 2 {
+            self.in_strike = !self.in_strike;
+            if self.in_strike {
+                self.out_buf.push_str("\x1b[9m");
+            } else {
+                self.out_buf.push_str("\x1b[29m");
+            }
+        } else {
+            self.out_buf.push('~');
         }
     }
 
@@ -1016,26 +1658,371 @@ impl MarkdownStreamRenderer {
             return;
         }
 
-        if !self.in_inline_code {
-            if ch == '*' {
-                self.star_count += 1;
-                if self.star_count == 2 {
-                    self.flush_stars(false);
+        // Advance active incremental inline state machine first.
+        match std::mem::replace(&mut self.inline_pending, InlinePending::None) {
+            InlinePending::None => {}
+            InlinePending::BulletCheckbox { indent, mut buf } => {
+                buf.push(ch);
+                let is_prefix = "[ ] ".starts_with(&buf)
+                    || "[x] ".starts_with(&buf)
+                    || "[X] ".starts_with(&buf);
+                if buf == "[ ] " {
+                    self.out_buf
+                        .push_str(&format!("  {}\x1b[2;36m☐\x1b[0m ", indent));
+                    self.last_word = false;
+                    return;
+                } else if buf == "[x] " || buf == "[X] " {
+                    self.out_buf
+                        .push_str(&format!("  {}\x1b[32m☑\x1b[0m ", indent));
+                    self.last_word = false;
+                    return;
+                } else if is_prefix {
+                    self.inline_pending = InlinePending::BulletCheckbox { indent, buf };
+                    return;
+                } else {
+                    self.out_buf
+                        .push_str(&format!("  {}{}\x1b[36m•{} ", indent, BOLD, RESET));
+                    for c in buf.chars() {
+                        self.emit_inline_char(c);
+                    }
+                    return;
                 }
-                self.last_word = false;
+            }
+            InlinePending::InlineCode { mut buf } => {
+                if ch == '`' {
+                    let restore = self.active_restore_style();
+                    if let Some(uri) = resolve_existing_local_file_uri(&buf) {
+                        self.out_buf.push_str(&format!(
+                            "\x1b]8;;{}\x07\x1b[36m{}\x1b[39m\x1b]8;;\x07{}",
+                            uri, buf, restore
+                        ));
+                    } else {
+                        self.out_buf.push_str("\x1b[36m");
+                        self.out_buf.push_str(&buf);
+                        self.out_buf.push_str("\x1b[39m");
+                        self.out_buf.push_str(restore);
+                    }
+                    self.last_word = false;
+                    return;
+                }
+                buf.push(ch);
+                if buf.len() > 256 {
+                    self.out_buf.push_str("\x1b[36m");
+                    self.out_buf.push_str(&buf);
+                    self.in_inline_code = true;
+                } else {
+                    self.inline_pending = InlinePending::InlineCode { buf };
+                }
                 return;
             }
-
-            if self.star_count == 1 && ch == ' ' {
-                self.star_count = 0;
-                self.out_buf.push_str("* ");
+            InlinePending::Bang => {
+                if ch == '[' {
+                    self.inline_pending = InlinePending::BracketLabel {
+                        is_image: true,
+                        raw: String::new(),
+                        depth: 1,
+                    };
+                    return;
+                }
+                self.out_buf.push('!');
                 self.last_word = false;
-                return;
+                // fall through to process `ch`
             }
-            self.flush_stars(false);
+            InlinePending::BracketLabel {
+                is_image,
+                mut raw,
+                mut depth,
+            } => {
+                if ch == '[' {
+                    depth += 1;
+                    raw.push(ch);
+                    self.inline_pending = InlinePending::BracketLabel {
+                        is_image,
+                        raw,
+                        depth,
+                    };
+                    return;
+                } else if ch == ']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.inline_pending = InlinePending::AfterBracket {
+                            is_image,
+                            label: raw,
+                        };
+                        return;
+                    }
+                    raw.push(ch);
+                    self.inline_pending = InlinePending::BracketLabel {
+                        is_image,
+                        raw,
+                        depth,
+                    };
+                    return;
+                } else if raw.len() >= 256 {
+                    if is_image {
+                        self.out_buf.push('!');
+                    }
+                    self.out_buf.push('[');
+                    for c in raw.chars() {
+                        self.emit_plain_inline_char(c);
+                    }
+                    self.emit_plain_inline_char(ch);
+                    return;
+                } else {
+                    raw.push(ch);
+                    self.inline_pending = InlinePending::BracketLabel {
+                        is_image,
+                        raw,
+                        depth,
+                    };
+                    return;
+                }
+            }
+            InlinePending::AfterBracket { is_image, label } => {
+                if ch == '(' {
+                    self.inline_pending = InlinePending::LinkUrl {
+                        is_image,
+                        label,
+                        url: String::new(),
+                        paren_depth: 1,
+                    };
+                    return;
+                }
+                if is_image {
+                    self.out_buf.push('!');
+                }
+                self.out_buf.push('[');
+                for c in label.chars() {
+                    self.emit_plain_inline_char(c);
+                }
+                self.out_buf.push(']');
+                self.last_word = false;
+                // fall through to process `ch`
+            }
+            InlinePending::LinkUrl {
+                is_image,
+                label,
+                mut url,
+                mut paren_depth,
+            } => {
+                if ch == '(' {
+                    paren_depth += 1;
+                    url.push(ch);
+                    self.inline_pending = InlinePending::LinkUrl {
+                        is_image,
+                        label,
+                        url,
+                        paren_depth,
+                    };
+                    return;
+                } else if ch == ')' {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        let clean_url = url
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim_matches(['<', '>']);
+                        let clean_label = strip_md_links(&label);
+                        let visible = if clean_label.is_empty() {
+                            clean_url
+                        } else {
+                            clean_label.as_str()
+                        };
+                        self.emit_osc8_link(clean_url, visible);
+                        return;
+                    }
+                    url.push(ch);
+                    self.inline_pending = InlinePending::LinkUrl {
+                        is_image,
+                        label,
+                        url,
+                        paren_depth,
+                    };
+                    return;
+                } else if url.len() >= 2048 {
+                    if is_image {
+                        self.out_buf.push('!');
+                    }
+                    self.out_buf.push('[');
+                    self.out_buf.push_str(&label);
+                    self.out_buf.push_str("](");
+                    self.out_buf.push_str(&url);
+                    self.out_buf.push(ch);
+                    return;
+                } else {
+                    url.push(ch);
+                    self.inline_pending = InlinePending::LinkUrl {
+                        is_image,
+                        label,
+                        url,
+                        paren_depth,
+                    };
+                    return;
+                }
+            }
+            InlinePending::AngleUrl { mut buf } => {
+                if ch == '>' {
+                    let lower = buf.to_ascii_lowercase();
+                    if (lower.starts_with("http://") || lower.starts_with("https://"))
+                        && buf.len() > 8
+                    {
+                        self.emit_osc8_link(&buf, &buf);
+                    } else {
+                        self.out_buf.push('<');
+                        self.out_buf.push_str(&buf);
+                        self.out_buf.push('>');
+                    }
+                    return;
+                }
+                if ch.is_whitespace() || buf.len() >= 2048 {
+                    self.out_buf.push('<');
+                    for c in buf.chars() {
+                        self.emit_plain_inline_char(c);
+                    }
+                    // fall through to process `ch`
+                } else {
+                    buf.push(ch);
+                    let lower = buf.to_ascii_lowercase();
+                    let still_ok = if lower.len() <= 8 {
+                        "https://".starts_with(&lower) || "http://".starts_with(&lower)
+                    } else {
+                        lower.starts_with("https://") || lower.starts_with("http://")
+                    };
+                    if still_ok {
+                        self.inline_pending = InlinePending::AngleUrl { buf };
+                        return;
+                    }
+                    self.out_buf.push('<');
+                    for c in buf.chars() {
+                        self.emit_plain_inline_char(c);
+                    }
+                    return;
+                }
+            }
+            InlinePending::BareUrl { mut buf } => {
+                let lower = buf.to_ascii_lowercase();
+                let confirmed = lower.starts_with("http://") || lower.starts_with("https://");
+                if confirmed {
+                    if ch.is_whitespace()
+                        || matches!(ch, '<' | '>' | '"' | '\'')
+                        || buf.len() >= 2048
+                    {
+                        let (url_part, trail) = trim_bare_url_trailing(&buf);
+                        if url_part.len() > 8 {
+                            self.emit_osc8_link(url_part, url_part);
+                            for c in trail.chars() {
+                                self.emit_plain_inline_char(c);
+                            }
+                        } else {
+                            for c in buf.chars() {
+                                self.emit_plain_inline_char(c);
+                            }
+                        }
+                        // fall through to process `ch`
+                    } else {
+                        buf.push(ch);
+                        self.inline_pending = InlinePending::BareUrl { buf };
+                        return;
+                    }
+                } else {
+                    buf.push(ch);
+                    let lower2 = buf.to_ascii_lowercase();
+                    if "https://".starts_with(&lower2) || "http://".starts_with(&lower2) {
+                        self.inline_pending = InlinePending::BareUrl { buf };
+                        return;
+                    }
+                    for c in buf.chars() {
+                        self.emit_plain_inline_char(c);
+                    }
+                    return;
+                }
+            }
         }
 
-        if ch == '_' && !self.in_inline_code {
+        // If we are inside an overflowed (>256) inline code span, wait for closing backtick.
+        if self.in_inline_code {
+            if ch == '`' {
+                self.in_inline_code = false;
+                self.last_word = false;
+                self.out_buf.push_str("\x1b[39m");
+                self.out_buf.push_str(self.active_restore_style());
+            } else {
+                self.out_buf.push(ch);
+            }
+            return;
+        }
+
+        // Start a new incremental inline token when applicable.
+        if ch == '`' {
+            self.flush_stars(false);
+            self.flush_tildes(false);
+            self.inline_pending = InlinePending::InlineCode { buf: String::new() };
+            return;
+        }
+        if ch == '!' {
+            self.flush_stars(false);
+            self.flush_tildes(false);
+            self.inline_pending = InlinePending::Bang;
+            return;
+        }
+        if ch == '[' {
+            self.flush_stars(false);
+            self.flush_tildes(false);
+            self.inline_pending = InlinePending::BracketLabel {
+                is_image: false,
+                raw: String::new(),
+                depth: 1,
+            };
+            return;
+        }
+        if ch == '<' {
+            self.flush_stars(false);
+            self.flush_tildes(false);
+            self.inline_pending = InlinePending::AngleUrl { buf: String::new() };
+            return;
+        }
+        if (ch == 'h' || ch == 'H') && !self.last_word {
+            self.flush_stars(false);
+            self.flush_tildes(false);
+            self.inline_pending = InlinePending::BareUrl {
+                buf: ch.to_string(),
+            };
+            return;
+        }
+
+        self.emit_plain_inline_char(ch);
+    }
+
+    fn emit_plain_inline_char(&mut self, ch: char) {
+        if ch == '*' {
+            self.flush_tildes(false);
+            self.star_count += 1;
+            if self.star_count == 2 {
+                self.flush_stars(false);
+            }
+            self.last_word = false;
+            return;
+        }
+        if self.star_count == 1 && ch == ' ' {
+            self.star_count = 0;
+            self.out_buf.push_str("* ");
+            self.last_word = false;
+            return;
+        }
+        self.flush_stars(false);
+
+        if ch == '~' {
+            self.tilde_count += 1;
+            if self.tilde_count == 2 {
+                self.flush_tildes(false);
+            }
+            self.last_word = false;
+            return;
+        }
+        self.flush_tildes(false);
+
+        if ch == '_' {
             if self.pending_underscore {
                 // "__" in a row: literal underscores, intraword per CommonMark
                 self.pending_underscore = false;
@@ -1069,37 +2056,6 @@ impl MarkdownStreamRenderer {
             }
         }
 
-        if ch == '`' {
-            self.in_inline_code = !self.in_inline_code;
-            self.last_word = false;
-            if self.in_inline_code {
-                self.out_buf.push_str("\x1b[36m");
-            } else if self.in_heading {
-                self.out_buf.push_str("\x1b[1;36m");
-            } else if self.in_bold {
-                self.out_buf.push_str("\x1b[1;97m");
-            } else {
-                self.out_buf.push_str("\x1b[39m");
-            }
-            return;
-        }
-
-        if ch == '|' && !self.in_inline_code {
-            self.last_word = false;
-            self.out_buf.push_str(&format!(
-                "{}│{}",
-                DIM,
-                if self.in_heading {
-                    "\x1b[1;36m"
-                } else if self.in_bold {
-                    "\x1b[1;97m"
-                } else {
-                    RESET
-                }
-            ));
-            return;
-        }
-
         self.out_buf.push(ch);
         self.last_word = ch.is_alphanumeric();
     }
@@ -1114,19 +2070,42 @@ impl MarkdownStreamRenderer {
             self.prefix_buf.push(ch);
             if ch == '\n' {
                 let line = self.prefix_buf.trim_end_matches(['\r', '\n']);
-                if line.trim().starts_with("```") {
+                let trimmed_l = line.trim();
+                let ticks = trimmed_l.chars().take_while(|&c| c == '`').count();
+                if ticks >= self.code_fence_len.max(3) && trimmed_l[ticks..].trim().is_empty() {
                     self.in_code_block = false;
+                    self.code_fence_len = 0;
+                    self.code_line_num = 0;
                     self.code_lang = CodeLang::Generic;
-                    let rule_w = term_size().1.saturating_sub(8).clamp(16, 60);
-                    self.out_buf
-                        .push_str(&format!("  {}╰{}{}\n", DIM, "─".repeat(rule_w), RESET));
+                    self.code_highlighter = None;
+                    let t = crate::hud::theme();
+                    if self.omp_minimal_code {
+                        self.out_buf.push_str(&format!("  {}``` {}\n", t.subtle, RESET));
+                    } else {
+                        let rule_w = self.effective_cols().saturating_sub(6).max(16);
+                        self.out_buf.push_str(&format!(
+                            "  {}╰{}{}\n",
+                            t.border,
+                            "─".repeat(rule_w),
+                            RESET
+                        ));
+                    }
                 } else {
-                    self.out_buf.push_str(&format!(
-                        "  {}│{} {}\n",
-                        DIM,
-                        RESET,
-                        highlight_code_line_lang(line, self.code_lang)
-                    ));
+                    self.code_line_num += 1;
+                    let t = crate::hud::theme();
+                    let highlighted = self
+                        .code_highlighter
+                        .as_mut()
+                        .and_then(|hl| highlight_with_syntect(hl, line))
+                        .unwrap_or_else(|| highlight_code_line_lang(line, self.code_lang));
+                    if self.omp_minimal_code {
+                        self.out_buf.push_str(&format!("    {}\n", highlighted));
+                    } else {
+                        self.out_buf.push_str(&format!(
+                            "  {}│{}{:>3} {}│{} {}\n",
+                            t.border, t.muted, self.code_line_num, t.border, RESET, highlighted
+                        ));
+                    }
                 }
                 self.prefix_buf.clear();
                 self.at_line_start = true;
@@ -1151,21 +2130,41 @@ impl MarkdownStreamRenderer {
                 return;
             }
             if trimmed.starts_with("```") {
-                let lang = trimmed.trim_start_matches('`').trim();
-                let label = if lang.is_empty() { "kod" } else { lang };
+                let ticks = trimmed.chars().take_while(|&c| c == '`').count();
+                let lang = trimmed[ticks..].trim();
+                let label = if lang.is_empty() {
+                    crate::config::tr_en("kod", "code")
+                } else {
+                    lang
+                };
                 self.in_code_block = true;
+                self.code_fence_len = ticks;
+                self.code_line_num = 0;
                 self.code_lang = CodeLang::from_fence(lang);
-                let rule_w = term_size()
-                    .1
-                    .saturating_sub(14 + label.chars().count())
-                    .clamp(8, 52);
-                self.out_buf.push_str(&format!(
-                    "  {}╭─ 💻 {} {}{}\n",
-                    DIM,
-                    label,
-                    "─".repeat(rule_w),
-                    RESET
-                ));
+                self.code_highlighter = make_code_highlighter(lang);
+                let t = crate::hud::theme();
+                if self.omp_minimal_code {
+                    self.out_buf.push_str(&format!(
+                        "  {}``` {}{}{}\n",
+                        t.subtle, t.accent_soft, label, RESET
+                    ));
+                } else {
+                    let rule_w = self
+                        .effective_cols()
+                        .saturating_sub(9 + label.chars().count())
+                        .max(8);
+                    self.out_buf.push_str(&format!(
+                        "  {}╭─{} {}{}{} {}{}{}\n",
+                        t.border,
+                        RESET,
+                        t.accent,
+                        label,
+                        RESET,
+                        t.border,
+                        "─".repeat(rule_w),
+                        RESET
+                    ));
+                }
                 self.at_line_start = true;
                 return;
             }
@@ -1174,7 +2173,7 @@ impl MarkdownStreamRenderer {
                     || trimmed.chars().all(|c| c == '*')
                     || trimmed.chars().all(|c| c == '─'))
             {
-                let rule_w = term_size().1.saturating_sub(6).clamp(16, 60);
+                let rule_w = self.effective_cols().saturating_sub(4).max(16);
                 self.out_buf
                     .push_str(&format!("  {}{}{}\n", DIM, "─".repeat(rule_w), RESET));
                 self.at_line_start = true;
@@ -1212,8 +2211,14 @@ impl MarkdownStreamRenderer {
                 if next_c == ' ' && hashes <= 6 {
                     self.prefix_buf.clear();
                     self.at_line_start = false;
-                    self.in_heading = true;
-                    self.out_buf.push_str("\n  \x1b[1;36m▍ ");
+                    self.heading_level = hashes as u8;
+                    let prefix = match hashes {
+                        1 => "\n  \x1b[1;4;36m▍ ",
+                        2 => "\n  \x1b[1;36m▎ ",
+                        3 => "\n  \x1b[1;97m▸ ",
+                        _ => "\n  \x1b[1;2;36m▪ ",
+                    };
+                    self.out_buf.push_str(prefix);
                 } else {
                     let pending = rest.to_string();
                     self.prefix_buf.clear();
@@ -1227,7 +2232,18 @@ impl MarkdownStreamRenderer {
             return;
         }
 
-        if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("• ") {
+        if rest.starts_with("- ") || rest.starts_with("* ") {
+            let indent = " ".repeat(leading_spaces.min(6));
+            self.prefix_buf.clear();
+            self.at_line_start = false;
+            self.inline_pending = InlinePending::BulletCheckbox {
+                indent,
+                buf: String::new(),
+            };
+            return;
+        }
+
+        if rest.starts_with("• ") {
             let indent = " ".repeat(leading_spaces.min(6));
             self.prefix_buf.clear();
             self.at_line_start = false;
@@ -1539,5 +2555,121 @@ mod robustness_tests {
         assert!(r.in_code_block);
         r.finish();
         assert!(!r.in_code_block);
+    }
+
+    #[test]
+    fn streaming_renders_markdown_links_as_osc8_hyperlinks() {
+        let out = MarkdownStreamRenderer::render_to_string(
+            "See [Spavn Docs](https://spavn.dev/docs) and [Wiki](https://en.wikipedia.org/wiki/Rust_(programming_language)).",
+        );
+        assert!(out.contains(
+            "\x1b]8;;https://spavn.dev/docs\x07\x1b[4;36mSpavn Docs\x1b[24;39m\x1b]8;;\x07"
+        ));
+        assert!(out.contains("\x1b]8;;https://en.wikipedia.org/wiki/Rust_(programming_language)\x07\x1b[4;36mWiki\x1b[24;39m\x1b]8;;\x07"));
+        // Raw markdown syntax must not leak to the reader
+        assert!(!out.contains("[Spavn Docs]("));
+        assert!(!out.contains("[Wiki]("));
+    }
+
+    #[test]
+    fn streaming_code_block_supports_nested_fences_and_line_numbers() {
+        let md = "````markdown\n```rust\nfn main() {}\n```\n````\n";
+        let out = MarkdownStreamRenderer::render_to_string(md);
+        assert!(out.contains("markdown"), "expected lang label: {out}");
+        assert!(out.contains("  1 "), "expected line 1 gutter: {out}");
+        assert!(out.contains("  2 "), "expected line 2 gutter: {out}");
+        assert!(out.contains("  3 "), "expected line 3 gutter: {out}");
+        assert!(
+            out.contains("```rust"),
+            "nested triple backticks must stay inside block: {out}"
+        );
+    }
+
+    #[test]
+    fn syntect_highlights_rust_and_python_multiline_constructs() {
+        let md = "```python\ndef greet(name: str) -> str:\n    \"\"\"multi-line\n    docstring\"\"\"\n    return f\"hi {name}\"\n```\n";
+        let out = MarkdownStreamRenderer::render_to_string(md);
+        assert!(out.contains("python"), "expected python fence label: {out}");
+        assert!(out.contains("greet"), "expected function name: {out}");
+        assert!(
+            out.contains("docstring"),
+            "expected multiline docstring: {out}"
+        );
+        // Syntect should emit color escapes when not NO_COLOR.
+        if !crate::hud::theme().is_no_color() {
+            assert!(
+                out.contains("\x1b[38;"),
+                "expected syntect ANSI color escapes: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_renders_bare_and_angle_urls_with_clean_punctuation() {
+        let out = MarkdownStreamRenderer::render_to_string(
+            "Open https://example.com/a_(b). Also <https://example.org/x>!",
+        );
+        assert!(out.contains("\x1b]8;;https://example.com/a_(b)\x07\x1b[4;36mhttps://example.com/a_(b)\x1b[24;39m\x1b]8;;\x07."));
+        assert!(out.contains("\x1b]8;;https://example.org/x\x07\x1b[4;36mhttps://example.org/x\x1b[24;39m\x1b]8;;\x07!"));
+        // Trailing period must stay outside the OSC 8 link
+        assert!(!out.contains("https://example.com/a_(b).\x07"));
+    }
+
+    #[test]
+    fn streaming_renders_nested_image_link_and_preserves_plain_brackets() {
+        let out = MarkdownStreamRenderer::render_to_string(
+            "[INFO] badge: [![build](https://img.shields.io/a.svg)](https://github.com/org/repo)",
+        );
+        assert!(out.contains("[INFO]"));
+        assert!(out.contains(
+            "\x1b]8;;https://github.com/org/repo\x07\x1b[4;36mbuild\x1b[24;39m\x1b]8;;\x07"
+        ));
+    }
+
+    #[test]
+    fn streaming_renders_checkboxes_strikethrough_and_heading_hierarchy() {
+        let out = MarkdownStreamRenderer::render_to_string(
+            "# Title\n## Section\n### Sub\n- [ ] pending\n- [x] done\n- [Link](https://spavn.dev)\n~~old~~ text and a || b",
+        );
+        assert!(out.contains("\x1b[1;4;36m▍ Title"));
+        assert!(out.contains("\x1b[1;36m▎ Section"));
+        assert!(out.contains("\x1b[1;97m▸ Sub"));
+        assert!(out.contains("☐\x1b[0m pending"));
+        assert!(out.contains("☑\x1b[0m done"));
+        assert!(out.contains("\x1b]8;;https://spavn.dev\x07\x1b[4;36mLink\x1b[24;39m\x1b]8;;\x07"));
+        assert!(out.contains("\x1b[9mold\x1b[29m"));
+        // Prose `||` must NOT be corrupted into box-drawing `││`
+        assert!(out.contains("a || b"));
+    }
+
+    #[test]
+    fn streaming_inline_code_links_existing_local_file_with_line() {
+        let out = MarkdownStreamRenderer::render_to_string(
+            "Check `Cargo.toml:3` and `nonexistent_xyz_file.rs:9`",
+        );
+        assert!(out.contains("\x1b]8;;file://"));
+        assert!(out.contains("Cargo.toml#L3\x07\x1b[36mCargo.toml:3\x1b[39m\x1b]8;;\x07"));
+        assert!(!out.contains("nonexistent_xyz_file.rs#L9"));
+    }
+
+    #[test]
+    fn markdown_table_preserves_clickable_osc8_links_without_bleeding_borders() {
+        let rows = vec![
+            "| Repo | Link |".to_string(),
+            "|---|---|".to_string(),
+            "| spavn | [GitHub](https://github.com/tugayoktayokay/spavn-cli) |".to_string(),
+        ];
+        let out = render_markdown_table(&rows, 80);
+        assert!(out.contains("\x1b]8;;https://github.com/tugayoktayokay/spavn-cli\x07"));
+        assert!(out.contains("GitHub"));
+        assert!(!out.contains("[GitHub]("));
+        // Every opened OSC 8 link must be closed before the cell border
+        let opens = out.matches("\x1b]8;;https://").count();
+        let closes = out.matches("\x1b]8;;\x07").count();
+        assert_eq!(opens, closes);
+        // Column widths stay within terminal budget
+        for line in out.lines() {
+            assert!(crate::ansi::visible_width(line) <= 80);
+        }
     }
 }

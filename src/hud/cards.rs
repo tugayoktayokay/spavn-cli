@@ -211,26 +211,30 @@ pub fn render_welcome_header(
         "\x1b[38;2;103;95;255m▟\x1b[0m",
     );
 
-    let sep = format!(" {}·{} ", DIM, RESET);
+    let t = crate::hud::theme();
+    let sep = format!(" {}·{} ", t.subtle, RESET);
     let row1_info = format!(
-        "{}\x1b[38;2;180;92;255mS\x1b[38;2;156;98;255mP\x1b[38;2;132;112;255mA\x1b[38;2;118;162;255mV\x1b[38;2;120;237;255mN{} {}\x1b[38;2;166;96;255mv{}{}{}Autonomous Engineering Harness{}",
+        "{}\x1b[38;2;180;92;255mS\x1b[38;2;156;98;255mP\x1b[38;2;132;112;255mA\x1b[38;2;118;162;255mV\x1b[38;2;120;237;255mN{} {}{}v{}{}{}{}Autonomous Engineering Harness{}",
         BOLD,
         RESET,
+        t.accent_soft,
         BOLD,
         env!("CARGO_PKG_VERSION"),
         RESET,
         sep,
+        t.muted,
         RESET
     );
+    let linked_cwd = crate::ansi::osc8_file_link(cwd, None, &short_cwd);
     let row2_info = if let Some(br) = git_branch {
         format!(
-            "📂 {}{}{}{}🌿 {}{}{}",
-            CYAN, short_cwd, RESET, sep, GREEN, br, RESET
+            "{}▸{} {}{}{}{}{}⎇ {}{}",
+            t.accent, RESET, t.link, linked_cwd, RESET, sep, t.success, br, RESET
         )
     } else {
-        format!("📂 {}{}{}", CYAN, short_cwd, RESET)
+        format!("{}▸{} {}{}{}", t.accent, RESET, t.link, linked_cwd, RESET)
     };
-    let row3_info = format!("💬 {}{}{}", DIM, short_session, RESET);
+    let row3_info = format!("{}◇{} {}{}{}", t.subtle, RESET, t.muted, short_session, RESET);
 
     let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default();
@@ -305,18 +309,11 @@ pub fn redraw_full_viewport(
             if clean.is_empty() {
                 continue;
             }
-            println!(
-                "\n{}╭─{} {}👤 {}{}",
-                CYAN,
-                RESET,
-                BOLD,
-                tr_en("Siz", "You"),
-                RESET
+            let (_, term_cols) = term_size();
+            print!(
+                "{}",
+                crate::hud::render_user_message_block(&clean, "", &[], term_cols)
             );
-            for line in clean.lines() {
-                println!("{}│{} {}{}{}", CYAN, RESET, BOLD, line, RESET);
-            }
-            println!("{}╰─{}", CYAN, RESET);
         } else if m.role == "assistant" {
             let clean = raw_content.trim();
             if clean.is_empty() {
@@ -326,10 +323,112 @@ pub fn redraw_full_viewport(
             let mut md = MarkdownStreamRenderer::new();
             md.push_replay(clean);
             md.finish();
-            println!("{}╰─{}", CYAN, RESET);
         }
     }
     let _ = io::stdout().flush();
+}
+
+/// Fast O(viewport) live preview used on the borrowed alternate screen during an active
+/// drag-resize burst. Renders only the newest messages at `(rows, cols)`, clips to the visual
+/// tail that fits above the bottom dock, and leaves `\x1b[?2026h` open so `render_inline_dock`
+/// can paint the dock and close `\x1b[?2026l` in a single tear-free synchronized frame.
+#[allow(clippy::too_many_arguments)]
+pub fn render_resize_borrow_viewport(
+    endpoint: &ModelEndpoint,
+    access: AccessMode,
+    default_host: &str,
+    cwd: &str,
+    session_name: &str,
+    messages: &[crate::router::ChatMessage],
+    rows: usize,
+    cols: usize,
+) {
+    print!("\x1b[?2026h\x1b[?25l\x1b[2J\x1b[H");
+    let visible_msgs: Vec<&crate::router::ChatMessage> = messages
+        .iter()
+        .skip(1)
+        .filter(|m| m.role == "user" || m.role == "assistant")
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    if visible_msgs.is_empty() {
+        render_welcome_header(endpoint, access, default_host, cwd, session_name);
+        return;
+    }
+
+    let safe_cols = cols.max(20);
+    let mut rendered = String::new();
+    for m in visible_msgs {
+        let Some(raw_content) = &m.content else {
+            continue;
+        };
+        if m.role == "user" {
+            if raw_content.starts_with("[SPAVN VERIFICATION GATE]")
+                || raw_content.starts_with("[SPAVN Auto-Compact")
+                || raw_content.starts_with("[SPAVN Semantic Context Handoff")
+                || raw_content.starts_with("[LIVE USER STEERING")
+                || raw_content.starts_with("[SPAVN FOCUS GATE")
+                || raw_content.starts_with("[Self-Correction")
+            {
+                continue;
+            }
+            let clean = strip_internal_tags_for_display(raw_content);
+            if clean.is_empty() {
+                continue;
+            }
+            rendered.push_str(&crate::hud::render_user_message_block(
+                &clean,
+                "",
+                &[],
+                safe_cols,
+            ));
+        } else if m.role == "assistant" {
+            let clean = raw_content.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let t = crate::hud::theme();
+            rendered.push_str(&format!(
+                "\n  {}✦{} {}{}{}\n",
+                t.accent, RESET, BOLD, endpoint.key, RESET
+            ));
+            rendered.push_str(&MarkdownStreamRenderer::render_to_string(clean));
+            if !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+        }
+    }
+
+    if rendered.is_empty() {
+        render_welcome_header(endpoint, access, default_host, cwd, session_name);
+        return;
+    }
+
+    // Reserve bottom rows for the inline dock so the alternate screen never scrolls.
+    let avail_rows = rows.saturating_sub(5).max(1);
+    let all_lines: Vec<&str> = rendered.lines().collect();
+    let mut used_rows = 0usize;
+    let mut start_idx = all_lines.len();
+    for (idx, line) in all_lines.iter().enumerate().rev() {
+        let w = visible_width(line);
+        let wrapped = if w == 0 {
+            1
+        } else {
+            w.div_ceil(safe_cols)
+        };
+        if used_rows + wrapped > avail_rows && start_idx < all_lines.len() {
+            break;
+        }
+        used_rows += wrapped;
+        start_idx = idx;
+    }
+
+    let tail = all_lines[start_idx..].join("\r\n");
+    print!("{}", tail);
 }
 
 /// Boxed upgrade notice for the welcome banner and the input loop.
@@ -338,6 +437,13 @@ pub fn redraw_full_viewport(
 /// unconditionally. The wording carries the exact command for the channel this binary was
 /// installed from, so the user never has to look it up.
 pub fn render_update_notice(info: &crate::update::UpdateInfo) {
+    if crate::hud::is_fullscreen_active() {
+        crate::hud::push_notice(&format!(
+            "↑ Yeni SPAVN sürümü mevcut: {} → {} ({})",
+            info.current, info.latest, info.command
+        ));
+        return;
+    }
     let (_, cols) = term_size();
     let max_w = cols.saturating_sub(2).max(30);
     let title = tr_en("YENİ SÜRÜM VAR", "NEW VERSION AVAILABLE");
@@ -366,7 +472,8 @@ pub fn render_update_notice(info: &crate::update::UpdateInfo) {
         RESET
     );
     if !info.url.is_empty() {
-        println!("{}│{}  {}{}{}", YELLOW, RESET, DIM, info.url, RESET);
+        let linked_url = crate::ansi::osc8_styled_link(&info.url, &info.url, "");
+        println!("{}│{}  {}{}", YELLOW, RESET, linked_url, RESET);
     }
     println!("{}╰{}{}", YELLOW, "─".repeat(bot_rule_w), RESET);
 }
@@ -430,9 +537,14 @@ pub fn render_full_quota_card() {
         return;
     };
 
+    let (_, cols) = term_size();
+    let panel_w = cols.saturating_sub(2).clamp(32, 82);
+    let top_dash = panel_w.saturating_sub(30);
     println!(
-        "\n{}╭─ 🔋 SPAVN RATE LIMIT PANEL ─────────────────────────────────────────────────────{}",
-        CYAN, RESET
+        "\n{}╭─ 🔋 SPAVN RATE LIMIT PANEL {}{}",
+        CYAN,
+        "─".repeat(top_dash),
+        RESET
     );
     if let Some(arr) = parsed.as_array() {
         for acc in arr {
@@ -466,8 +578,10 @@ pub fn render_full_quota_card() {
         }
     }
     println!(
-        "{}╰────────────────────────────────────────────────────────────────────────────{}",
-        CYAN, RESET
+        "{}╰{}{}",
+        CYAN,
+        "─".repeat(panel_w.saturating_sub(1)),
+        RESET
     );
 }
 
@@ -516,9 +630,14 @@ pub fn render_fleet_radar() {
     let results: Vec<_> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
     spin.stop();
 
+    let (_, cols) = term_size();
+    let panel_w = cols.saturating_sub(2).clamp(36, 82);
+    let top_dash = panel_w.saturating_sub(56);
     println!(
-        "\n{}╭─ 🛰️  SPAVN HEDEF SUNUCU RADARI (~/.spavn/config.json) ─────────────────────{}",
-        CYAN, RESET
+        "\n{}╭─ 🛰️  SPAVN HEDEF SUNUCU RADARI (~/.spavn/config.json) {}{}",
+        CYAN,
+        "─".repeat(top_dash),
+        RESET
     );
     for (label, ok, ms, up) in results {
         let status = if ok {
@@ -526,27 +645,39 @@ pub fn render_fleet_radar() {
         } else {
             format!("{}🔴 OFFLINE        {}", RED, RESET)
         };
-        println!(
+        let row = format!(
             "{}│{} {:<17} │ {} │ {}{}{}",
             CYAN, RESET, label, status, DIM, up, RESET
         );
+        let (trunc, _) = truncate_ansi_to_width(&row, panel_w);
+        println!("{}", trunc);
     }
     println!(
-        "{}╰────────────────────────────────────────────────────────────────────────────{}",
-        CYAN, RESET
+        "{}╰{}{}",
+        CYAN,
+        "─".repeat(panel_w.saturating_sub(1)),
+        RESET
     );
 }
 
 pub fn render_assistant_header(model_key: &str) {
     close_thinking_box_if_open();
+    let t = crate::hud::theme();
     spinner_print(&format!(
-        "\n{}╭─ {}⚡ SPAVN{} {}· {}{}{}\n",
-        CYAN, BOLD, RESET, DIM, CYAN, model_key, RESET
+        "\n{}✦{} {}{}spavn{} {}·{} {}{}{}\n",
+        t.accent, RESET, BOLD, t.text, RESET, t.subtle, RESET, t.accent_soft, model_key, RESET
     ));
 }
 
 /// Renders an inline image preview in iTerm2 / WezTerm via OSC 1337 (`\x1b]1337;File=...`).
 pub fn render_inline_image_preview(img: &crate::router::DraggedImage) {
+    if crate::hud::is_fullscreen_active() {
+        // In Full-Screen TUI mode, inline images are rendered inside the compositor viewport
+        // via OMP-style reserved rows + OSC 1337 so stdout never scrolls over the composer.
+        let kb = (img.size_bytes as f64 / 1024.0).max(0.1);
+        crate::hud::push_notice(&format!("🖼️ {} ({:.1} KB)", img.filename, kb));
+        return;
+    }
     pause_active_spinner();
     let kb = (img.size_bytes as f64 / 1024.0).max(0.1);
     let label = tr_en("Görsel Eklendi: ", "Image added: ");
@@ -573,24 +704,31 @@ pub fn render_assistant_footer(
     total_sec: f64,
     tok_per_sec: f64,
 ) {
+    crate::hud::fullscreen::record_turn_speed(tok_per_sec, ttft_ms);
+    let t = crate::hud::theme();
     let speed_color = if tok_per_sec >= 40.0 {
-        GREEN
+        t.success
     } else if tok_per_sec >= 18.0 {
-        CYAN
+        t.accent
     } else {
-        DIM
+        t.muted
     };
+    let clean_access = crate::hud::clean_badge_label(access_badge);
+    let ttft_fmt = crate::hud::toolcard::format_duration_ms(ttft_ms);
+    let sep = format!(" {}·{} ", t.subtle, t.muted);
     spinner_print(&format!(
-        "\r{}╰─{} {}✓ {}{} {}· {} · TTFT {}ms · {:.1}s · {}{:.1} tok/s{}\n",
-        CYAN,
+        "\r{}✓{} {}{}{}{}{}ttft {}{}{:.1}s{}{}{:.1} tok/s{}\n",
+        t.success,
         RESET,
-        GREEN,
-        RESET,
+        t.muted,
         model_key,
-        DIM,
-        access_badge,
-        ttft_ms,
+        sep,
+        clean_access,
+        sep,
+        ttft_fmt,
+        sep,
         total_sec,
+        sep,
         speed_color,
         tok_per_sec,
         RESET

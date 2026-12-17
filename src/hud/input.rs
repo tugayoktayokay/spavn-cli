@@ -2,6 +2,10 @@ use super::edit::{delete_word_backward, jump_left, jump_right, selection_range};
 use super::*;
 
 fn erase_inline_dock(prev_top_w: Option<usize>, _prev_cursor_col: usize) {
+    if super::fullscreen::is_fullscreen_active() {
+        return;
+    }
+    dock::reset_dock_frame_cache();
     if let Some(prev_top_w) = prev_top_w {
         let up_to_start = prev_top_w.max(1);
         print!("\x1b[{}A\r\x1b[J\x1b[?7h\x1b[?25h", up_to_start);
@@ -38,11 +42,25 @@ pub fn read_bottom_dock_input(
     let _term_guard = TermiosGuard(orig_termios);
     // 100ms non-blocking timeout so resize events are picked up between keystrokes.
     enter_raw_mode(&orig_termios, 1);
-    // Reserve 3 rows at the bottom (scrolling existing output up if already on the last row)
-    // and then jump to the bottom-most row (`\x1b[999B`) so the 4-line dock always sits flush
-    // at the bottom of the terminal without overwriting the last lines of assistant output.
-    print!("\x1b[?2004h\n\n\n\x1b[999B");
-    let _ = io::stdout().flush();
+    let is_fs = super::fullscreen::is_fullscreen_active();
+    if is_fs {
+        super::fullscreen::update_meta(
+            endpoint,
+            *access,
+            phase,
+            default_host,
+            quota_badge,
+            cwd,
+            session_name,
+            messages,
+        );
+    } else {
+        // Reserve 3 rows at the bottom (scrolling existing output up if already on the last row)
+        // and then jump to the bottom-most row (`\x1b[999B`) so the 4-line dock always sits flush
+        // at the bottom of the terminal without overwriting the last lines of assistant output.
+        print!("\x1b[?2004h\n\n\n\x1b[999B");
+        let _ = io::stdout().flush();
+    }
 
     let mut chars: Vec<char> = initial_prefill.unwrap_or("").chars().collect();
     let mut cursor_pos: usize = chars.len();
@@ -51,10 +69,16 @@ pub fn read_bottom_dock_input(
     let mut suggestion_idx: Option<usize> = None;
     let mut kbuf = [0u8; 4096];
     let mut in_paste = false;
+    let mut paste_buf = String::new();
+    let mut paste_store = super::edit::PasteStore::default();
     let _ = crate::take_resized();
     let (mut last_rows, mut last_cols) = term_size();
+    let allow_alt_borrow = super::frame::should_borrow_alt_screen();
+    let mut resize_burst = super::frame::ResizeBurst::new();
+    let mut alt_guard = super::frame::AltScreenGuard::new();
     let mut needs_redraw = true;
     let mut full_resize_pending = false;
+    let mut borrow_paint_pending = false;
     let busy_mode = load_user_config().busy_input_mode;
     let mut prev_top_w: Option<usize> = None;
     PREV_DOCK_BOTTOM_COUNT.store(1, Ordering::SeqCst);
@@ -62,29 +86,46 @@ pub fn read_bottom_dock_input(
     let mut last_input_at = Instant::now();
     let mut idle_recap_shown = false;
     loop {
+        let _sig_resized = crate::take_resized();
         let (rows, cols) = term_size();
-        if (rows, cols) != (last_rows, last_cols) || crate::take_resized() {
-            // Wait until active mouse-drag resize pauses for 50ms before redrawing,
-            // and ignore SIGWINCH events from window moves where (rows, cols) did not change.
-            let mut stable = (rows, cols);
-            let mut quiet_ticks = 0u8;
-            for _ in 0..24 {
-                thread::sleep(Duration::from_millis(25));
-                let _ = crate::take_resized();
-                let next = term_size();
-                if next == stable {
-                    quiet_ticks += 1;
-                    if quiet_ticks >= 2 {
-                        break;
+        let now = Instant::now();
+        if (rows, cols) != (last_rows, last_cols) {
+            last_rows = rows;
+            last_cols = cols;
+            if super::fullscreen::is_fullscreen_active() {
+                super::fullscreen::invalidate_screen_diff();
+                needs_redraw = true;
+            } else {
+                match resize_burst.on_size_changed(now, allow_alt_borrow) {
+                    super::frame::ResizeAction::BeginBorrow => {
+                        // Blank the live dock on the normal screen before borrowing the alt screen
+                        // so shrinking never pushes torn dock rows into native scrollback.
+                        erase_inline_dock(prev_top_w, prev_cursor_col);
+                        prev_top_w = None;
+                        prev_cursor_col = 1;
+                        alt_guard.enter();
+                        borrow_paint_pending = true;
+                        needs_redraw = true;
                     }
-                } else {
-                    stable = next;
-                    quiet_ticks = 0;
+                    super::frame::ResizeAction::PaintBorrow => {
+                        borrow_paint_pending = true;
+                        needs_redraw = true;
+                    }
+                    super::frame::ResizeAction::Coalesce
+                    | super::frame::ResizeAction::DeferInPlace => {}
+                    super::frame::ResizeAction::Settle { .. }
+                    | super::frame::ResizeAction::None => {}
                 }
             }
-            if stable != (last_rows, last_cols) {
-                last_rows = stable.0;
-                last_cols = stable.1;
+        } else if !super::fullscreen::is_fullscreen_active() {
+            if let super::frame::ResizeAction::Settle { leave_alt } =
+                resize_burst.poll_settle(now, false)
+            {
+                if leave_alt {
+                    print!("{}", super::frame::SYNC_START);
+                    alt_guard.leave();
+                }
+                borrow_paint_pending = false;
                 full_resize_pending = true;
                 needs_redraw = true;
             }
@@ -134,42 +175,108 @@ pub fn read_bottom_dock_input(
         }
 
         if needs_redraw {
-            if full_resize_pending {
-                redraw_full_viewport(endpoint, *access, default_host, cwd, session_name, messages);
-                print!("\n\n\n\x1b[999B\x1b[?2026l");
-                let _ = io::stdout().flush();
-                prev_top_w = None;
-                prev_cursor_col = 1;
-                full_resize_pending = false;
-            }
-
-            let recap_str = if idle_recap_shown {
-                build_session_recap_line(messages, last_cols)
-            } else {
-                None
-            };
-
             let cur_sel = selection_range(sel_anchor, cursor_pos);
+            if super::fullscreen::is_fullscreen_active() {
+                super::fullscreen::update_meta(
+                    endpoint,
+                    *access,
+                    phase,
+                    default_host,
+                    quota_badge,
+                    cwd,
+                    session_name,
+                    messages,
+                );
+                let meta = super::fullscreen::FullScreenMeta {
+                    model_key: endpoint.key.clone(),
+                    access_badge: clean_badge_label(access.badge()),
+                    phase_badge: clean_badge_label(phase.badge()),
+                    default_host: default_host.to_string(),
+                    quota_badge: quota_badge.to_string(),
+                    cwd: cwd.to_string(),
+                    session_name: session_name.to_string(),
+                    message_count: messages.len().saturating_sub(1),
+                    turn_count: messages.iter().skip(1).filter(|x| x.role == "user").count(),
+                    last_messages: {
+                        let skip = messages.len().saturating_sub(40);
+                        messages[skip..].to_vec()
+                    },
+                };
+                let composer = super::fullscreen::ComposerView {
+                    chars: &chars,
+                    cursor_pos,
+                    selection: cur_sel,
+                    suggestions: &suggestions,
+                    suggestion_idx,
+                    busy_label: None,
+                    busy_elapsed_secs: None,
+                    queued_count: crate::queued_message_count(),
+                    steer_mode: None,
+                };
+                super::fullscreen::render_fullscreen_frame(&meta, &composer);
+                needs_redraw = false;
+            } else {
+                if full_resize_pending {
+                    dock::reset_dock_frame_cache();
+                    redraw_full_viewport(
+                        endpoint,
+                        *access,
+                        default_host,
+                        cwd,
+                        session_name,
+                        messages,
+                    );
+                    // Keep DEC synchronized output (\x1b[?2026h) open until `render_inline_dock`
+                    // paints the bottom dock and emits \x1b[?2026l` so settled rebuilds never
+                    // flash a dockless frame.
+                    print!("\n\n\n\x1b[999B");
+                    prev_top_w = None;
+                    prev_cursor_col = 1;
+                    full_resize_pending = false;
+                } else if borrow_paint_pending {
+                    dock::reset_dock_frame_cache();
+                    cards::render_resize_borrow_viewport(
+                        endpoint,
+                        *access,
+                        default_host,
+                        cwd,
+                        session_name,
+                        messages,
+                        last_rows,
+                        last_cols,
+                    );
+                    print!("\x1b[999B");
+                    prev_top_w = None;
+                    prev_cursor_col = 1;
+                    borrow_paint_pending = false;
+                }
 
-            render_inline_dock(
-                endpoint,
-                *access,
-                phase,
-                default_host,
-                quota_badge,
-                &chars,
-                cursor_pos,
-                cur_sel,
-                &suggestions,
-                suggestion_idx,
-                crate::queued_message_count(),
-                &busy_mode,
-                recap_str.as_deref(),
-                &mut prev_top_w,
-                &mut prev_cursor_col,
-                last_cols,
-            );
-            needs_redraw = false;
+                let recap_str = if idle_recap_shown {
+                    build_session_recap_line(messages, last_cols)
+                } else {
+                    None
+                };
+
+                render_inline_dock(
+                    endpoint,
+                    *access,
+                    phase,
+                    default_host,
+                    quota_badge,
+                    &chars,
+                    cursor_pos,
+                    cur_sel,
+                    &suggestions,
+                    suggestion_idx,
+                    crate::queued_message_count(),
+                    &busy_mode,
+                    recap_str.as_deref(),
+                    &mut prev_top_w,
+                    &mut prev_cursor_col,
+                    last_cols,
+                );
+                needs_redraw = false;
+            }
         }
         let n_read = unsafe { read(0, kbuf.as_mut_ptr() as *mut std::ffi::c_void, kbuf.len()) };
         let n = if n_read == 0 {
@@ -186,6 +293,16 @@ pub fn read_bottom_dock_input(
             }
             return PromptEvent::Exit;
         } else {
+            if let super::frame::ResizeAction::Settle { leave_alt } =
+                resize_burst.poll_settle(Instant::now(), true)
+            {
+                if leave_alt {
+                    print!("{}", super::frame::SYNC_START);
+                    alt_guard.leave();
+                }
+                borrow_paint_pending = false;
+                full_resize_pending = true;
+            }
             last_input_at = Instant::now();
             needs_redraw = true;
             n_read as usize
@@ -209,14 +326,74 @@ pub fn read_bottom_dock_input(
 
             if b == 27 {
                 let rem = &kbuf[idx - 1..n];
+                if let Some((consumed, mouse_ev)) =
+                    super::fullscreen::parse_sgr_mouse_event(rem)
+                {
+                    idx += consumed - 1;
+                    if super::fullscreen::is_fullscreen_active() {
+                        match mouse_ev {
+                            super::fullscreen::SgrMouseEvent::Wheel(wheel_delta) => {
+                                if wheel_delta < 0 {
+                                    super::fullscreen::scroll_up((-wheel_delta) as usize);
+                                } else if wheel_delta > 0 {
+                                    super::fullscreen::scroll_down(wheel_delta as usize);
+                                }
+                                needs_redraw = true;
+                            }
+                            super::fullscreen::SgrMouseEvent::LeftClick { col, row } => {
+                                let (_, cur_cols) = term_size();
+                                if row == 1 && col >= cur_cols.saturating_sub(4) {
+                                    let _ = super::fullscreen::toggle_sidebar();
+                                    needs_redraw = true;
+                                } else if row == 2
+                                    && super::fullscreen::current_scroll_offset() > 0
+                                {
+                                    super::fullscreen::scroll_to_bottom();
+                                    needs_redraw = true;
+                                }
+                            }
+                            super::fullscreen::SgrMouseEvent::Other => {}
+                        }
+                    }
+                    continue;
+                }
+                if rem.starts_with(b"\x1b[5~") {
+                    idx += 3;
+                    if super::fullscreen::is_fullscreen_active() {
+                        super::fullscreen::scroll_page_up();
+                        needs_redraw = true;
+                    }
+                    continue;
+                }
+                if rem.starts_with(b"\x1b[6~") {
+                    idx += 3;
+                    if super::fullscreen::is_fullscreen_active() {
+                        super::fullscreen::scroll_page_down();
+                        needs_redraw = true;
+                    }
+                    continue;
+                }
                 if rem.starts_with(b"\x1b[200~") {
                     in_paste = true;
+                    paste_buf.clear();
                     idx += 5;
                     continue;
                 }
                 if rem.starts_with(b"\x1b[201~") {
                     in_paste = false;
                     idx += 5;
+                    if !paste_buf.is_empty() {
+                        if let Some((s, e)) = selection_range(sel_anchor.take(), cursor_pos) {
+                            chars.drain(s..e);
+                            cursor_pos = s;
+                        }
+                        let inserted = paste_store.commit(&paste_buf);
+                        paste_buf.clear();
+                        for ch in inserted.chars() {
+                            chars.insert(cursor_pos, ch);
+                            cursor_pos += 1;
+                        }
+                    }
                     continue;
                 }
                 // Option+Backspace (macOS sends \x1b\x7f or \x1b\x08): delete selection or word backward
@@ -440,15 +617,25 @@ pub fn read_bottom_dock_input(
                             if idx < n && kbuf[idx] == b'~' {
                                 idx += 1;
                             }
-                            sel_anchor = None;
-                            cursor_pos = 0;
+                            if super::fullscreen::is_fullscreen_active() && chars.is_empty() {
+                                super::fullscreen::scroll_to_top();
+                                needs_redraw = true;
+                            } else {
+                                sel_anchor = None;
+                                cursor_pos = 0;
+                            }
                         }
                         b'4' | b'8' => {
                             if idx < n && kbuf[idx] == b'~' {
                                 idx += 1;
                             }
-                            sel_anchor = None;
-                            cursor_pos = chars.len();
+                            if super::fullscreen::is_fullscreen_active() && chars.is_empty() {
+                                super::fullscreen::scroll_to_bottom();
+                                needs_redraw = true;
+                            } else {
+                                sel_anchor = None;
+                                cursor_pos = chars.len();
+                            }
                         }
                         _ => {
                             while idx < n && !(b'@'..=b'~').contains(&kbuf[idx - 1]) {
@@ -530,9 +717,32 @@ pub fn read_bottom_dock_input(
                     }
                     return PromptEvent::ShowSkills;
                 }
+                20 => {
+                    // Ctrl+T: toggle compact/expanded tool cards
+                    let compact = crate::hud::toggle_compact_tool_cards();
+                    if super::fullscreen::is_fullscreen_active() {
+                        super::fullscreen::push_toast(if compact {
+                            "✓ Kart görünümü: Kompakt"
+                        } else {
+                            "✓ Kart görünümü: Detaylı"
+                        });
+                    }
+                    needs_redraw = true;
+                }
                 b'\r' | b'\n' => {
-                    // Never auto-submit when pasting (either bracketed paste or multi-byte chunk)
-                    if in_paste || n > 1 {
+                    if in_paste {
+                        if b == b'\r' {
+                            paste_buf.push('\n');
+                            if idx < n && kbuf[idx] == b'\n' {
+                                idx += 1;
+                            }
+                        } else {
+                            paste_buf.push('\n');
+                        }
+                        continue;
+                    }
+                    // Never auto-submit when pasting a multi-byte chunk outside bracketed paste
+                    if n > 1 {
                         if idx < n
                             && kbuf[idx..n].iter().any(|&c| c >= 32 && c != b'~')
                             && chars.last().copied() != Some(' ')
@@ -575,7 +785,7 @@ pub fn read_bottom_dock_input(
                     unsafe {
                         tcsetattr(0, TCSANOW, &orig_termios);
                     }
-                    return PromptEvent::Submit(submitted);
+                    return PromptEvent::Submit(paste_store.expand(&submitted));
                 }
                 1 => {
                     sel_anchor = None;
@@ -586,8 +796,13 @@ pub fn read_bottom_dock_input(
                     cursor_pos = chars.len();
                 }
                 2 => {
-                    sel_anchor = None;
-                    cursor_pos = cursor_pos.saturating_sub(1);
+                    if super::fullscreen::is_fullscreen_active() {
+                        let _ = super::fullscreen::toggle_sidebar();
+                        needs_redraw = true;
+                    } else {
+                        sel_anchor = None;
+                        cursor_pos = cursor_pos.saturating_sub(1);
+                    }
                 }
                 6 => {
                     sel_anchor = None;
@@ -604,10 +819,28 @@ pub fn read_bottom_dock_input(
                     cursor_pos = delete_word_backward(&mut chars, cursor_pos);
                 }
                 11 => {
-                    // Ctrl+K: delete from cursor to end of input
-                    sel_anchor = None;
-                    chars.truncate(cursor_pos);
-                    suggestion_idx = None;
+                    // Ctrl+K: open Global Command Palette when prompt is empty in Full-Screen mode;
+                    // otherwise delete from cursor to end of input (standard readline behavior).
+                    if super::fullscreen::is_fullscreen_active() && chars.is_empty() {
+                        unsafe {
+                            tcsetattr(0, TCSANOW, &orig_termios);
+                        }
+                        let picked = super::menus::interactive_select_slash_command();
+                        enter_raw_mode(&orig_termios, 0);
+                        if let Some(cmd) = picked {
+                            print!("\x1b[?2004l");
+                            erase_inline_dock(prev_top_w, prev_cursor_col);
+                            unsafe {
+                                tcsetattr(0, TCSANOW, &orig_termios);
+                            }
+                            return PromptEvent::Submit(cmd);
+                        }
+                        needs_redraw = true;
+                    } else {
+                        sel_anchor = None;
+                        chars.truncate(cursor_pos);
+                        suggestion_idx = None;
+                    }
                 }
                 127 | 8 => {
                     if let Some(a) = sel_anchor.take() {
@@ -686,17 +919,21 @@ pub fn read_bottom_dock_input(
                         }
                     }
                     if let Ok(s) = String::from_utf8(utf8_bytes) {
-                        if let Some(a) = sel_anchor.take() {
-                            let st = a.min(cursor_pos);
-                            let en = a.max(cursor_pos);
-                            if st < en {
-                                chars.drain(st..en);
-                                cursor_pos = st;
+                        if in_paste {
+                            paste_buf.push_str(&s);
+                        } else {
+                            if let Some(a) = sel_anchor.take() {
+                                let st = a.min(cursor_pos);
+                                let en = a.max(cursor_pos);
+                                if st < en {
+                                    chars.drain(st..en);
+                                    cursor_pos = st;
+                                }
                             }
-                        }
-                        for ch in s.chars() {
-                            chars.insert(cursor_pos, ch);
-                            cursor_pos += 1;
+                            for ch in s.chars() {
+                                chars.insert(cursor_pos, ch);
+                                cursor_pos += 1;
+                            }
                         }
                     }
                 }
@@ -730,6 +967,7 @@ impl LiveSpinner {
         let initial_label = label.to_string();
 
         SPINNER_PAUSED.store(false, Ordering::SeqCst);
+        super::SPINNER_PAUSE_ACK.store(false, Ordering::SeqCst);
         let status_hdr_init = get_sticky_dock_status();
         if let Ok(mut state) = SPINNER_SCREEN.lock() {
             state.active = true;
@@ -749,14 +987,30 @@ impl LiveSpinner {
                 state.steer_mode = Some(load_user_config().busy_input_mode != "queue");
             }
             let (_, cols) = term_size();
-            rebuild_spinner_dock_lines(&mut state, &status_hdr_init, cols);
-            let dock_up = state.dock_lines.len().saturating_sub(1).max(1);
-            print!(
-                "\x1b[?2004h\x1b[?2026h\x1b[?25l\x1b[?7l{}\x1b[{}A\r\x1b[?7h\x1b[?2026l",
-                state.dock_lines.join("\n"),
-                dock_up
-            );
-            let _ = io::stdout().flush();
+            if super::fullscreen::is_fullscreen_active() {
+                super::fullscreen::scroll_to_bottom();
+                let elapsed = state
+                    .started_at
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                super::fullscreen::render_live_spinner_fullscreen(
+                    &state.label,
+                    elapsed,
+                    &state.typing_buf,
+                    state.typing_cursor,
+                    crate::queued_message_count(),
+                    state.steer_mode,
+                );
+            } else {
+                rebuild_spinner_dock_lines(&mut state, &status_hdr_init, cols);
+                let dock_up = state.dock_lines.len().saturating_sub(1).max(1);
+                print!(
+                    "\x1b[?2004h\x1b[?2026h\x1b[?25l\x1b[?7l{}\x1b[{}A\r\x1b[?7h\x1b[?2026l",
+                    state.dock_lines.join("\n"),
+                    dock_up
+                );
+                let _ = io::stdout().flush();
+            }
         }
 
         let handle = thread::spawn(move || {
@@ -777,11 +1031,13 @@ impl LiveSpinner {
                             tcsetattr(0, TCSANOW, &orig_termios);
                         }
                     }
+                    super::SPINNER_PAUSE_ACK.store(true, Ordering::SeqCst);
                     while SPINNER_PAUSED.load(Ordering::Relaxed)
                         && !flag_clone.load(Ordering::Relaxed)
                     {
-                        thread::sleep(Duration::from_millis(50));
+                        thread::sleep(Duration::from_millis(20));
                     }
+                    super::SPINNER_PAUSE_ACK.store(false, Ordering::SeqCst);
                     if flag_clone.load(Ordering::Relaxed) {
                         break;
                     }
@@ -825,6 +1081,37 @@ impl LiveSpinner {
                                     let b = kbuf[bi];
                                     if b == 27 {
                                         let rem = &kbuf[bi..n];
+                                        if let Some((consumed, wheel_delta)) =
+                                            super::fullscreen::parse_sgr_mouse_wheel(rem)
+                                        {
+                                            bi += consumed;
+                                            if super::fullscreen::is_fullscreen_active() {
+                                                if wheel_delta < 0 {
+                                                    super::fullscreen::scroll_up(
+                                                        (-wheel_delta) as usize,
+                                                    );
+                                                } else if wheel_delta > 0 {
+                                                    super::fullscreen::scroll_down(
+                                                        wheel_delta as usize,
+                                                    );
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        if rem.starts_with(b"\x1b[5~") {
+                                            bi += 4;
+                                            if super::fullscreen::is_fullscreen_active() {
+                                                super::fullscreen::scroll_page_up();
+                                            }
+                                            continue;
+                                        }
+                                        if rem.starts_with(b"\x1b[6~") {
+                                            bi += 4;
+                                            if super::fullscreen::is_fullscreen_active() {
+                                                super::fullscreen::scroll_page_down();
+                                            }
+                                            continue;
+                                        }
                                         if rem.starts_with(b"\x1b[200~")
                                             || rem.starts_with(b"\x1b[201~")
                                         {
@@ -1382,30 +1669,46 @@ impl LiveSpinner {
                             .map(|t| t.elapsed() < Duration::from_millis(55))
                             .unwrap_or(false);
                         if !recently_rendered {
-                            rebuild_spinner_dock_lines(&mut state, &status_hdr, cols);
-                            let dock_up = state.dock_lines.len().saturating_sub(1).max(1);
-                            let mut out = String::from("\x1b[?2026h\x1b[?25l\x1b[?7l\r\x1b[J");
-                            let up_rows = if !state.partial_line.is_empty() {
-                                let (preview, _) = truncate_ansi_to_width(
-                                    &state.partial_line,
-                                    max_w.saturating_sub(2),
+                            if super::fullscreen::is_fullscreen_active() {
+                                let elapsed = state
+                                    .started_at
+                                    .map(|t| t.elapsed().as_secs_f64())
+                                    .unwrap_or(0.0);
+                                super::fullscreen::render_live_spinner_fullscreen(
+                                    &state.label,
+                                    elapsed,
+                                    &state.typing_buf,
+                                    state.typing_cursor,
+                                    crate::queued_message_count(),
+                                    state.steer_mode,
                                 );
-                                out.push_str(&preview);
-                                out.push_str("\x1b[0m\n");
-                                state.partial_shown = true;
-                                dock_up + 1
+                                state.last_render_at = Some(Instant::now());
                             } else {
-                                state.partial_shown = false;
-                                dock_up
-                            };
-                            out.push_str(&format!(
-                                "{}\x1b[{}A\r\x1b[?7h\x1b[?2026l",
-                                state.dock_lines.join("\n"),
-                                up_rows
-                            ));
-                            print!("{}", out);
-                            let _ = io::stdout().flush();
-                            state.last_render_at = Some(Instant::now());
+                                rebuild_spinner_dock_lines(&mut state, &status_hdr, cols);
+                                let dock_up = state.dock_lines.len().saturating_sub(1).max(1);
+                                let mut out = String::from("\x1b[?2026h\x1b[?25l\x1b[?7l\r\x1b[J");
+                                let up_rows = if !state.partial_line.is_empty() {
+                                    let (preview, _) = truncate_ansi_to_width(
+                                        &state.partial_line,
+                                        max_w.saturating_sub(2),
+                                    );
+                                    out.push_str(&preview);
+                                    out.push_str("\x1b[0m\n");
+                                    state.partial_shown = true;
+                                    dock_up + 1
+                                } else {
+                                    state.partial_shown = false;
+                                    dock_up
+                                };
+                                out.push_str(&format!(
+                                    "{}\x1b[{}A\r\x1b[?7h\x1b[?2026l",
+                                    state.dock_lines.join("\n"),
+                                    up_rows
+                                ));
+                                print!("{}", out);
+                                let _ = io::stdout().flush();
+                                state.last_render_at = Some(Instant::now());
+                            }
                         }
                     }
                 }
@@ -1431,7 +1734,15 @@ impl LiveSpinner {
                     };
                 }
                 close_thinking_box_locked(&mut state);
-                if state.active && !state.paused {
+                if super::fullscreen::is_fullscreen_active() {
+                    if !state.partial_line.is_empty() {
+                        let tail = std::mem::take(&mut state.partial_line);
+                        super::fullscreen::push_live_stream(&tail);
+                        super::fullscreen::push_live_stream("\n");
+                        partial_screen_reset(&mut state);
+                    }
+                    state.partial_shown = false;
+                } else if state.active && !state.paused {
                     let mut out = String::from("\x1b[?2026h\x1b[?7l\r\x1b[J");
                     if !state.partial_line.is_empty() {
                         out.push_str("\x1b[?7h");

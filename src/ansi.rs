@@ -27,12 +27,15 @@ pub fn char_display_width(ch: char) -> usize {
         return 0;
     }
     // Common single-cell UI dingbats inside 0x2600..=0x27BF (rendered 1-col in terminals).
-    if matches!(u, 0x2713..=0x2718 | 0x276E | 0x276F) {
+    if matches!(
+        u,
+        0x2605 | 0x2606 | 0x2713..=0x2718 | 0x2726 | 0x2727 | 0x276E | 0x276F
+    ) {
         return 1;
     }
     if (0x1F300..=0x1FAFF).contains(&u)
         || (0x2600..=0x27BF).contains(&u)
-        || (0x2300..=0x23FF).contains(&u)
+        || matches!(u, 0x231A..=0x231B | 0x23E9..=0x23F3 | 0x23F8..=0x23FA)
         || (0x2B00..=0x2BFF).contains(&u)
         || (0x1100..=0x115F).contains(&u)
         || (0x2E80..=0x9FFF).contains(&u)
@@ -83,22 +86,117 @@ pub(crate) fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) 
     }
 }
 
-/// Wraps `display` in an arbitrary OSC 8 hyperlink (`\x1b]8;;<url>\x07<display>\x1b]8;;\x07`).
-pub fn osc8_link(url: &str, display: &str) -> String {
-    let clean = url.trim();
-    if clean.is_empty() || clean.contains('\x1b') || clean.contains('\x07') {
-        return display.to_string();
+/// Percent-encodes a filesystem path for use inside a `file://` URI (RFC 8089 / RFC 3986).
+///
+/// Unreserved ASCII characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) and `/` stay literal;
+/// spaces, `#`, `?`, `%`, brackets, and non-ASCII UTF-8 bytes are percent-encoded so terminals
+/// (iTerm2, WezTerm, Ghostty, Terminal.app) never truncate or mis-open paths with spaces or Unicode.
+pub fn percent_encode_file_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
     }
-    format!("\x1b]8;;{}\x07{}\x1b]8;;\x07", clean, display)
+    out
 }
 
-/// Wraps `display` in an OSC 8 terminal hyperlink (`file:///abs/path#L<line>`) when `path`
-/// resolves to a local path. Because `skip_escape` and `truncate_ansi_to_width` treat OSC
-/// sequences as zero-width, wrapping does not alter layout math.
-pub fn osc8_file_link(path: &str, line: Option<usize>, display: &str) -> String {
-    let clean = path.trim();
-    if clean.is_empty() || clean.contains("://") || clean.contains('\x1b') {
-        return display.to_string();
+/// Lexically resolves `.` and `..` path components without hitting the filesystem.
+fn normalize_path_lexical(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Extracts `(clean_path, optional_start_line)` from path references such as:
+/// - `src/main.rs:42`
+/// - `src/main.rs:42-80`
+/// - `src/main.rs:42:10`
+/// - `src/main.rs:42,90-100`
+/// - `src/main.rs#L42` / `src/main.rs#L42-L80`
+pub fn parse_file_path_and_line(raw: &str) -> (&str, Option<usize>) {
+    let s = raw.trim();
+    if let Some((base, frag)) = s.rsplit_once("#L") {
+        let digits: String = frag.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !base.is_empty() && !digits.is_empty() {
+            if let Ok(line) = digits.parse::<usize>() {
+                if line > 0 {
+                    return (base, Some(line));
+                }
+            }
+        }
+    }
+    // Check `:line`, `:line:col`, `:start-end`, `:start-end,more`
+    if let Some(colon) = s.rfind(':') {
+        let base = &s[..colon];
+        let suffix = &s[colon + 1..];
+        if !base.is_empty() && !suffix.is_empty() {
+            // Handle `path:line:col` where both trailing segments are digits.
+            if suffix.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some(prev_colon) = base.rfind(':') {
+                    let prev_seg = &base[prev_colon + 1..];
+                    if !base[..prev_colon].is_empty()
+                        && !prev_seg.is_empty()
+                        && prev_seg.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        if let Ok(line) = prev_seg.parse::<usize>() {
+                            if line > 0 {
+                                return (&base[..prev_colon], Some(line));
+                            }
+                        }
+                    }
+                }
+            }
+            let first_seg = suffix.split(',').next().unwrap_or("");
+            let (s_part, e_part) = first_seg.split_once('-').unwrap_or((first_seg, first_seg));
+            if !s_part.is_empty()
+                && s_part.bytes().all(|b| b.is_ascii_digit())
+                && (e_part.is_empty() || e_part.bytes().all(|b| b.is_ascii_digit()))
+            {
+                if let Ok(line) = s_part.parse::<usize>() {
+                    if line > 0 {
+                        return (base, Some(line));
+                    }
+                }
+            }
+        }
+    }
+    (s, None)
+}
+
+/// Resolves a local file path (expanding `~/` and normalizing `.`/`..`) into a percent-encoded
+/// `file:///...` URI (with optional `#L<line>` fragment).
+pub fn file_path_to_uri(path: &str, line: Option<usize>) -> Option<String> {
+    let clean_raw = path.trim();
+    if clean_raw.is_empty()
+        || clean_raw.contains("://")
+        || clean_raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let (clean, parsed_line) = parse_file_path_and_line(clean_raw);
+    if clean.is_empty() {
+        return None;
     }
     let abs = if clean.starts_with('/') {
         std::path::PathBuf::from(clean)
@@ -107,20 +205,153 @@ pub fn osc8_file_link(path: &str, line: Option<usize>, display: &str) -> String 
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("/"))
             .join(rest)
+    } else if clean == "~" {
+        std::env::var("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("/"))
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join(clean)
     };
+    let norm = normalize_path_lexical(&abs);
+    let encoded = percent_encode_file_path(&norm.to_string_lossy());
     let frag = line
+        .or(parsed_line)
         .filter(|&l| l > 0)
         .map(|l| format!("#L{}", l))
         .unwrap_or_default();
+    Some(format!("file://{}{}", encoded, frag))
+}
+
+/// Resolves an arbitrary markdown link target (either `http(s)://`/`file://`/`mailto:` or a
+/// local relative/absolute file path) into a validated OSC 8 target URI.
+pub fn resolve_osc8_target(target: &str) -> Option<String> {
+    let clean = target.trim();
+    if clean.is_empty() || clean.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("mailto:")
+    {
+        // Reject whitespace in external URLs (encode spaces defensively).
+        if clean.contains(' ') {
+            Some(clean.replace(' ', "%20"))
+        } else {
+            Some(clean.to_string())
+        }
+    } else if clean.contains("://") || clean.starts_with('#') {
+        None
+    } else {
+        file_path_to_uri(clean, None)
+    }
+}
+
+/// Wraps `display` in an arbitrary OSC 8 hyperlink (`\x1b]8;;<url>\x07<display>\x1b]8;;\x07`).
+pub fn osc8_link(url: &str, display: &str) -> String {
+    let clean = url.trim();
+    if clean.is_empty() || clean.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return display.to_string();
+    }
+    let lower = clean.to_ascii_lowercase();
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("mailto:"))
+    {
+        return display.to_string();
+    }
+    format!("\x1b]8;;{}\x07{}\x1b]8;;\x07", clean, display)
+}
+
+/// Returns the active `(osc8_open_seq, sgr_restore_seq)` left open at the end of `s`.
+///
+/// Used when word-wrapping a styled or hyperlinked terminal line so the upper line can cleanly
+/// close any open OSC 8 hyperlink (`\x1b]8;;\x07`) before `\x1b[0m\n` and the continuation line
+/// can reopen the exact same hyperlink and SGR styling after its indent prefix.
+pub fn trailing_ansi_state(s: &str) -> (Option<String>, String) {
+    let mut osc8_open: Option<String> = None;
+    let mut sgr_buf = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                let mut params = String::new();
+                let mut final_c = '\0';
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        final_c = c;
+                        break;
+                    }
+                    params.push(c);
+                }
+                if final_c == 'm' {
+                    if params.is_empty() || params == "0" {
+                        sgr_buf.clear();
+                    } else {
+                        sgr_buf.push_str("\x1b[");
+                        sgr_buf.push_str(&params);
+                        sgr_buf.push('m');
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                let mut body = String::new();
+                while let Some(c) = chars.next() {
+                    if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                    body.push(c);
+                }
+                if let Some(rest) = body.strip_prefix("8;") {
+                    if let Some((_, uri)) = rest.split_once(';') {
+                        if uri.is_empty() {
+                            osc8_open = None;
+                        } else {
+                            osc8_open = Some(format!("\x1b]{}\x07", body));
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    (osc8_open, sgr_buf)
+}
+
+/// Wraps `display` in an OSC 8 terminal hyperlink (`file:///abs/path#L<line>`) when `path`
+/// resolves to a local path. Because `skip_escape` and `truncate_ansi_to_width` treat OSC
+/// sequences as zero-width, wrapping does not alter layout math.
+pub fn osc8_file_link(path: &str, line: Option<usize>, display: &str) -> String {
+    let Some(uri) = file_path_to_uri(path, line) else {
+        return display.to_string();
+    };
+    format!("\x1b]8;;{}\x07{}\x1b]8;;\x07", uri, display)
+}
+
+/// Renders a clickable, underlined-cyan OSC 8 link and restores `restore_style` afterward.
+pub fn osc8_styled_link(target: &str, display: &str, restore_style: &str) -> String {
+    let Some(uri) = resolve_osc8_target(target) else {
+        return display.to_string();
+    };
     format!(
-        "\x1b]8;;file://{}{}\x07{}\x1b]8;;\x07",
-        abs.display(),
-        frag,
-        display
+        "\x1b]8;;{}\x07\x1b[4;36m{}\x1b[24;39m\x1b]8;;\x07{}",
+        uri, display, restore_style
     )
 }
 
@@ -163,8 +394,10 @@ pub fn truncate_ansi_to_width(s: &str, max_cols: usize) -> (String, usize) {
                         }
                         osc_body.push(c);
                     }
-                    if osc_body.starts_with("8;;") {
-                        in_osc8 = osc_body.len() > 3;
+                    if let Some(rest) = osc_body.strip_prefix("8;") {
+                        if let Some((_, uri)) = rest.split_once(';') {
+                            in_osc8 = !uri.is_empty();
+                        }
                     }
                 } else if let Some(c) = chars.next() {
                     out.push(c);
@@ -585,5 +818,47 @@ mod tests {
         let total = 2 + 1 + 1;
         assert_eq!(g.up_to_start, total - 1);
         assert_eq!(g.lines_below_cursor, 1);
+    }
+
+    #[test]
+    fn osc8_file_link_percent_encodes_spaces_and_extracts_line_ranges() {
+        let linked = osc8_file_link("/tmp/my project/src/main.rs:42-80", None, "main.rs:42-80");
+        assert!(linked.starts_with("\x1b]8;;file:///tmp/my%20project/src/main.rs#L42\x07"));
+        assert!(linked.ends_with("\x1b]8;;\x07"));
+
+        let norm = osc8_file_link("/tmp/a/../b/./file #1.rs:15:3", None, "file");
+        assert!(norm.starts_with("\x1b]8;;file:///tmp/b/file%20%231.rs#L15\x07"));
+    }
+
+    #[test]
+    fn osc8_link_rejects_unsafe_schemes_and_control_chars() {
+        assert_eq!(osc8_link("javascript:alert(1)", "click"), "click");
+        assert_eq!(osc8_link("https://example.com\x07bad", "click"), "click");
+        let ok = osc8_link("https://spavn.dev/docs", "docs");
+        assert_eq!(ok, "\x1b]8;;https://spavn.dev/docs\x07docs\x1b]8;;\x07");
+    }
+
+    #[test]
+    fn truncate_closes_osc8_with_id_params() {
+        let s = "\x1b]8;id=42;https://spavn.dev\x07hello world\x1b]8;;\x07";
+        let (out, w) = truncate_ansi_to_width(s, 5);
+        assert_eq!(w, 5);
+        assert!(
+            out.contains("\x1b]8;;\x07"),
+            "open OSC 8 must be closed on truncation"
+        );
+    }
+
+    #[test]
+    fn trailing_ansi_state_tracks_open_osc8_and_sgr_across_wraps() {
+        let mid = "\x1b]8;;https://spavn.dev/docs\x07\x1b[4;36mClick here";
+        let (osc, sgr) = trailing_ansi_state(mid);
+        assert_eq!(osc.as_deref(), Some("\x1b]8;;https://spavn.dev/docs\x07"));
+        assert_eq!(sgr, "\x1b[4;36m");
+
+        let closed = format!("{}\x1b[0m\x1b]8;;\x07 done", mid);
+        let (osc2, sgr2) = trailing_ansi_state(&closed);
+        assert_eq!(osc2, None);
+        assert_eq!(sgr2, "");
     }
 }

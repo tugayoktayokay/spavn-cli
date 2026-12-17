@@ -55,7 +55,7 @@ pub fn selection_range(anchor: Option<usize>, cursor: usize) -> Option<(usize, u
 
 /// Deletes the selection when one exists, otherwise the word before the cursor.
 ///
-/// Returns the new cursor position. An inline image token is deleted atomically.
+/// Returns the new cursor position. An inline image or paste chip token is deleted atomically.
 pub fn delete_word_backward(chars: &mut Vec<char>, cursor: usize) -> usize {
     let cursor = cursor.min(chars.len());
     if let Some((start, end)) = image_token_span_before_cursor(chars, cursor) {
@@ -67,6 +67,61 @@ pub fn delete_word_backward(chars: &mut Vec<char>, cursor: usize) -> usize {
         chars.drain(start..cursor);
     }
     start
+}
+
+/// Minimum line count to collapse a bracketed paste into an atomic `[📋 #N · M lines]` chip.
+pub const PASTE_CHIP_MIN_LINES: usize = 4;
+/// Minimum character count to collapse a bracketed paste into an atomic chip.
+pub const PASTE_CHIP_MIN_CHARS: usize = 240;
+
+/// Stores large bracketed-paste payloads so the prompt dock displays a compact atomic chip
+/// (`[📋 #1 · 12 satır]`) while expanding back to the verbatim pasted text on submit.
+#[derive(Debug, Default, Clone)]
+pub struct PasteStore {
+    entries: Vec<(String, String)>,
+}
+
+impl PasteStore {
+    /// Registers `raw` if it exceeds the chip threshold, returning either the atomic chip token
+    /// or the normalized inline text (short pastes stay inline).
+    pub fn commit(&mut self, raw: &str) -> String {
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.is_empty() {
+            return String::new();
+        }
+        let line_count = normalized.lines().count().max(1);
+        let char_count = normalized.chars().count();
+        if line_count >= PASTE_CHIP_MIN_LINES || char_count >= PASTE_CHIP_MIN_CHARS {
+            let id = self.entries.len() + 1;
+            let unit = crate::config::tr_en("satır", "lines");
+            let token = format!("[📋 #{} · {} {}]", id, line_count, unit);
+            self.entries.push((token.clone(), normalized));
+            token
+        } else {
+            // Keep short single/two-line pastes inline; collapse embedded newlines to spaces
+            // so the compact single-row dock doesn't accidentally submit early.
+            normalized.replace('\n', " ")
+        }
+    }
+
+    /// Expands all stored `[📋 #N · ...]` chips back to their original multi-line payloads.
+    pub fn expand(&self, input: &str) -> String {
+        if self.entries.is_empty() || !input.contains("[📋 ") {
+            return input.to_string();
+        }
+        let mut out = input.to_string();
+        for (token, payload) in &self.entries {
+            if out.contains(token.as_str()) {
+                out = out.replace(token.as_str(), payload);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -169,5 +224,28 @@ mod tests {
         let p = delete_word_backward(&mut buf, len);
         assert_eq!(p, 6);
         assert_eq!(buf.iter().collect::<String>(), "foo   ");
+    }
+
+    #[test]
+    fn paste_store_collapses_large_pastes_into_atomic_chips_and_expands_verbatim() {
+        let mut store = PasteStore::default();
+        assert_eq!(store.commit("short\nline"), "short line");
+        assert!(store.is_empty());
+
+        let big = "line 1\nline 2\nline 3\nline 4\nline 5";
+        let chip = store.commit(big);
+        assert!(chip.starts_with("[📋 #1 · 5 "), "chip: {chip}");
+        assert!(chip.ends_with(']'), "chip: {chip}");
+
+        let prompt = format!("fix this:\n{} please", chip);
+        let expanded = store.expand(&prompt);
+        assert!(expanded.contains(big), "expanded: {expanded}");
+        assert!(!expanded.contains("[📋 "), "chip must expand cleanly");
+
+        let mut buf = v(&format!("see {}", chip));
+        let end = buf.len();
+        let next = delete_word_backward(&mut buf, end);
+        assert_eq!(next, 4);
+        assert_eq!(buf.iter().collect::<String>(), "see ");
     }
 }

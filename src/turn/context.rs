@@ -405,7 +405,7 @@ pub(super) fn prepare_context_window(
         view_tok = hud::estimate_messages_tokens(&view_messages);
         if !quiet {
             let saved_pct = (raw_before_tok.saturating_sub(view_tok) * 100) / raw_before_tok.max(1);
-            println!(
+            hud::emit_line(&format!(
                 "\n{}╰─ ⚡ {}: {} → {} (%{} {}){}",
                 GREEN,
                 tr_en(
@@ -417,7 +417,7 @@ pub(super) fn prepare_context_window(
                 saved_pct,
                 tr_en("tasarruf", "saved"),
                 RESET
-            );
+            ));
         }
     }
 

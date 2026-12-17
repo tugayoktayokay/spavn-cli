@@ -1,0 +1,2327 @@
+//! Full-Screen Alternate-Screen TUI Compositor & Viewport Engine.
+//!
+//! Renders SPAVN as a cohesive, tear-free full-screen terminal application:
+//! - Fixed TrueColor Top Command Bar (brand, project/git branch, model, mode/phase, scroll pill)
+//! - Responsive Scrollable Main Viewport (centered Bento Welcome when empty, dynamically
+//!   re-wrapped conversation + live streaming/toolcard transcript when active, scrollbar)
+//! - Collapsible Right Telemetry Sidebar (`Ctrl+B`, auto-shown when `cols >= 98`)
+//! - Floating Bottom Composer with `@`/`/` overlay popup and synchronized cursor placement
+//!
+//! Uses DEC synchronized output (`\x1b[?2026h` / `\x1b[?2026l`) and row-level diffing so only
+//! changed rows are emitted on each frame (60fps smooth, zero flicker).
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::io::{self, Write};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::ansi::{
+    trailing_ansi_state, truncate_ansi_to_width, visible_width, BOLD, RESET,
+};
+use crate::hud::frame::{ALT_ENTER, ALT_LEAVE, SYNC_END, SYNC_START};
+use crate::hud::theme::{clean_badge_label, render_user_message_block, theme};
+use crate::hud::{
+    format_token_short, strip_internal_tags_for_display, term_size, MAX_CONTEXT_TOKENS,
+    USED_CONTEXT_TOKENS,
+};
+use crate::markdown::MarkdownStreamRenderer;
+use crate::router::{ChatMessage, ModelEndpoint};
+use crate::spavn_engine::AgentPhase;
+use crate::tools::AccessMode;
+
+/// Enable SGR mouse tracking (wheel scroll) in full-screen mode.
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
+const PASTE_ON: &str = "\x1b[?2004h";
+const PASTE_OFF: &str = "\x1b[?2004l";
+
+/// Minimum terminal width to auto-display the right telemetry sidebar.
+pub const SIDEBAR_MIN_COLS: usize = 98;
+/// Fixed width of the right telemetry sidebar when open.
+pub const SIDEBAR_WIDTH: usize = 32;
+
+static FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// OMP-first default: full-width single-column chat with the bottom status footer;
+/// press `Ctrl+B` (or click `▢` in the top bar) whenever you want the telemetry sidebar.
+static SIDEBAR_USER_ENABLED: AtomicBool = AtomicBool::new(false);
+static SCROLL_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static MAX_SCROLL_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static LAST_BODY_HEIGHT: AtomicUsize = AtomicUsize::new(20);
+
+/// Context snapshot shared with `LiveSpinner` so streaming frames paint the exact same
+/// Top Bar + Sidebar + Chat + Composer layout without needing extra parameters.
+#[derive(Clone, Default)]
+pub struct FullScreenMeta {
+    pub model_key: String,
+    pub access_badge: String,
+    pub phase_badge: String,
+    pub default_host: String,
+    pub quota_badge: String,
+    pub cwd: String,
+    pub session_name: String,
+    pub message_count: usize,
+    pub turn_count: usize,
+    pub last_messages: Vec<ChatMessage>,
+}
+
+static META_STORE: LazyLock<Mutex<FullScreenMeta>> =
+    LazyLock::new(|| Mutex::new(FullScreenMeta::default()));
+
+/// Live streaming / toolcard / system lines accumulated during the active turn.
+#[derive(Default)]
+struct LiveTranscript {
+    lines: Vec<String>,
+    partial: String,
+    notices: Vec<String>,
+}
+
+static LIVE_TRANSCRIPT: LazyLock<Mutex<LiveTranscript>> =
+    LazyLock::new(|| Mutex::new(LiveTranscript::default()));
+
+/// Full-screen row-diff buffer so unchanged rows emit zero bytes.
+#[derive(Default)]
+struct ScreenDiff {
+    rows: usize,
+    cols: usize,
+    prev_lines: Vec<String>,
+}
+
+static SCREEN_DIFF: LazyLock<Mutex<ScreenDiff>> =
+    LazyLock::new(|| Mutex::new(ScreenDiff::default()));
+
+/// Cached git status (`branch`, `dirty_count`) refreshed at most every 5 seconds.
+static GIT_INFO_CACHE: LazyLock<Mutex<Option<(String, Instant, String, usize)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Cached git diff numstat `(short_path, added, deleted)` refreshed at most every 5 seconds.
+static GIT_DIFF_CACHE: LazyLock<Mutex<Option<(String, Instant, Vec<(String, usize, usize)>)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Rolling speed samples `(tok_per_sec, ttft_ms)` for the live sidebar sparkline.
+static SPEED_HISTORY: LazyLock<Mutex<Vec<(f64, u128)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Active floating toast notifications `(text, created_at)` shown top-right for 4.5s.
+static TOAST_QUEUE: LazyLock<Mutex<Vec<(String, Instant)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Memoized rendered & wrapped markdown lines keyed by `(content_hash, content_w, theme_slot)`.
+static MD_RENDER_CACHE: LazyLock<Mutex<HashMap<(u64, usize, u8), Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Records a completed turn's throughput for the live sidebar sparkline.
+pub fn record_turn_speed(tok_per_sec: f64, ttft_ms: u128) {
+    if !tok_per_sec.is_finite() || tok_per_sec <= 0.0 {
+        return;
+    }
+    if let Ok(mut hist) = SPEED_HISTORY.lock() {
+        hist.push((tok_per_sec, ttft_ms));
+        if hist.len() > 14 {
+            let drop_n = hist.len() - 14;
+            hist.drain(0..drop_n);
+        }
+    }
+}
+
+/// Shows a transient floating toast notification in the top-right of the viewport (4.5s TTL).
+pub fn push_toast(text: &str) {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut q) = TOAST_QUEUE.lock() {
+        q.push((clean.to_string(), Instant::now()));
+        if q.len() > 3 {
+            let drop_n = q.len() - 3;
+            q.drain(0..drop_n);
+        }
+    }
+}
+
+fn agent_display_name() -> String {
+    let cfg = crate::config::load_user_config();
+    if let Some(name) = cfg.agent_name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "spavn".to_string()
+}
+
+/// Renders a compact Unicode block sparkline (`▁▂▃▄▅▆▇█`) from positive throughput samples.
+pub fn render_sparkline(samples: &[f64]) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if samples.is_empty() {
+        return String::new();
+    }
+    let min_v = samples.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_v = samples.iter().copied().fold(0.0_f64, f64::max);
+    let span = (max_v - min_v).max(1.0);
+    samples
+        .iter()
+        .map(|&v| {
+            let norm = ((v - min_v) / span).clamp(0.0, 1.0);
+            let idx = (norm * 7.0).round() as usize;
+            BARS[idx.min(7)]
+        })
+        .collect()
+}
+
+/// Returns whether full-screen TUI mode is preferred by env/TTY settings.
+pub fn wants_fullscreen_tui() -> bool {
+    if !crate::hud::stdin_is_tty() {
+        return false;
+    }
+    if let Ok(v) = std::env::var("SPAVN_TUI_MODE") {
+        let low = v.trim().to_ascii_lowercase();
+        if low == "inline" || low == "classic" || low == "off" || low == "0" {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns whether the full-screen alternate-screen compositor is currently active.
+pub fn is_fullscreen_active() -> bool {
+    FULLSCREEN_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Toggles the right telemetry sidebar (`Ctrl+B`) and returns the new visibility flag.
+pub fn toggle_sidebar() -> bool {
+    let prev = SIDEBAR_USER_ENABLED.fetch_xor(true, Ordering::SeqCst);
+    invalidate_screen_diff();
+    !prev
+}
+
+pub fn is_sidebar_enabled() -> bool {
+    SIDEBAR_USER_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn scroll_up(lines: usize) {
+    let max = MAX_SCROLL_OFFSET.load(Ordering::Relaxed);
+    let cur = SCROLL_OFFSET.load(Ordering::Relaxed);
+    let next = cur.saturating_add(lines).min(max);
+    SCROLL_OFFSET.store(next, Ordering::Relaxed);
+}
+
+pub fn scroll_down(lines: usize) {
+    let cur = SCROLL_OFFSET.load(Ordering::Relaxed);
+    SCROLL_OFFSET.store(cur.saturating_sub(lines), Ordering::Relaxed);
+}
+
+pub fn scroll_to_bottom() {
+    SCROLL_OFFSET.store(0, Ordering::Relaxed);
+}
+
+pub fn scroll_to_top() {
+    let max = MAX_SCROLL_OFFSET.load(Ordering::Relaxed);
+    SCROLL_OFFSET.store(max, Ordering::Relaxed);
+}
+
+pub fn scroll_page_up() {
+    let page = LAST_BODY_HEIGHT.load(Ordering::Relaxed).saturating_sub(2).max(4);
+    scroll_up(page);
+}
+
+pub fn scroll_page_down() {
+    let page = LAST_BODY_HEIGHT.load(Ordering::Relaxed).saturating_sub(2).max(4);
+    scroll_down(page);
+}
+
+pub fn current_scroll_offset() -> usize {
+    SCROLL_OFFSET.load(Ordering::Relaxed)
+}
+
+/// Forces the next frame to repaint every row cleanly (e.g. after theme switch or modal exit).
+pub fn invalidate_screen_diff() {
+    if let Ok(mut d) = SCREEN_DIFF.lock() {
+        d.prev_lines.clear();
+        d.rows = 0;
+        d.cols = 0;
+    }
+}
+
+/// Temporarily disables SGR mouse/paste reporting while a modal or picker owns stdin so
+/// pointer motion/wheel events never echo as `^[[<...` or trigger spurious Esc cancellations.
+pub(crate) fn suspend_mouse_tracking() {
+    if is_fullscreen_active() {
+        print!("{}{}", MOUSE_OFF, PASTE_OFF);
+        let _ = io::stdout().flush();
+    }
+}
+
+/// Restores SGR mouse/paste reporting after a Full-Screen modal or picker exits.
+pub(crate) fn resume_mouse_tracking() {
+    if is_fullscreen_active() {
+        print!("{}{}", MOUSE_ON, PASTE_ON);
+        let _ = io::stdout().flush();
+    }
+}
+
+/// Enters the full-screen alternate screen buffer with SGR mouse scroll & bracketed paste.
+pub fn enter_fullscreen() {
+    if FULLSCREEN_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    invalidate_screen_diff();
+    print!("{}{}{}\x1b[r\x1b[2J\x1b[3J\x1b[H", ALT_ENTER, MOUSE_ON, PASTE_ON);
+    let _ = io::stdout().flush();
+}
+
+/// Leaves the full-screen alternate screen buffer and restores terminal modes.
+pub fn leave_fullscreen() {
+    if !FULLSCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    invalidate_screen_diff();
+    print!(
+        "{}{}{}\x1b[r\x1b[?2026l\x1b[?7h\x1b[?25h{}",
+        MOUSE_OFF, PASTE_OFF, RESET, ALT_LEAVE
+    );
+    let _ = io::stdout().flush();
+}
+
+/// RAII guard guaranteeing the terminal leaves full-screen mode on normal return or panic.
+pub struct FullScreenGuard {
+    owned: bool,
+}
+
+impl FullScreenGuard {
+    pub fn enter_if_enabled() -> Self {
+        if wants_fullscreen_tui() {
+            enter_fullscreen();
+            Self { owned: true }
+        } else {
+            Self { owned: false }
+        }
+    }
+}
+
+impl Drop for FullScreenGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            leave_fullscreen();
+        }
+    }
+}
+
+/// Updates shared session metadata used by Top Bar, Sidebar, and LiveSpinner frames.
+#[allow(clippy::too_many_arguments)]
+pub fn update_meta(
+    endpoint: &ModelEndpoint,
+    access: AccessMode,
+    phase: &AgentPhase,
+    default_host: &str,
+    quota_badge: &str,
+    cwd: &str,
+    session_name: &str,
+    messages: &[ChatMessage],
+) {
+    if let Ok(mut m) = META_STORE.lock() {
+        m.model_key = endpoint.key.clone();
+        m.access_badge = clean_badge_label(access.badge());
+        m.phase_badge = clean_badge_label(phase.badge());
+        m.default_host = default_host.to_string();
+        m.quota_badge = quota_badge.to_string();
+        m.cwd = cwd.to_string();
+        m.session_name = session_name.to_string();
+        m.message_count = messages.len().saturating_sub(1);
+        m.turn_count = messages.iter().skip(1).filter(|x| x.role == "user").count();
+        // Keep last 40 messages for responsive viewport rendering without cloning huge histories.
+        let skip = messages.len().saturating_sub(40);
+        m.last_messages = messages[skip..].to_vec();
+    }
+}
+
+/// Appends streaming text (assistant markdown, thinking box, tool cards) to the live transcript.
+pub fn push_live_stream(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Ok(mut tr) = LIVE_TRANSCRIPT.lock() {
+        for ch in text.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' {
+                let line = std::mem::take(&mut tr.partial);
+                tr.lines.push(line);
+                if tr.lines.len() > 1200 {
+                    let drop_n = tr.lines.len() - 900;
+                    tr.lines.drain(0..drop_n);
+                }
+            } else {
+                tr.partial.push(ch);
+            }
+        }
+    }
+}
+
+/// Clears the transient live stream buffer (called once the completed assistant turn is committed
+/// into `messages` so there is no duplicate rendering).
+pub fn clear_live_stream() {
+    if let Ok(mut tr) = LIVE_TRANSCRIPT.lock() {
+        tr.lines.clear();
+        tr.partial.clear();
+    }
+}
+
+/// Adds a system/slash-command notice visible in the main viewport (and as a floating toast
+/// when short single-line feedback like theme/copy confirmations).
+pub fn push_notice(text: &str) {
+    let trimmed = text.trim();
+    if !trimmed.contains('\n') && visible_width(trimmed) <= 64 {
+        push_toast(trimmed);
+        return;
+    }
+    if let Ok(mut tr) = LIVE_TRANSCRIPT.lock() {
+        for line in text.lines() {
+            tr.notices.push(line.to_string());
+        }
+        if tr.notices.len() > 80 {
+            let drop_n = tr.notices.len() - 60;
+            tr.notices.drain(0..drop_n);
+        }
+    }
+}
+
+pub fn clear_notices() {
+    if let Ok(mut tr) = LIVE_TRANSCRIPT.lock() {
+        tr.notices.clear();
+    }
+}
+
+/// Parsed SGR mouse event (`\x1b[<btn;col;rowM` or `m`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SgrMouseEvent {
+    /// Scroll wheel delta in lines (negative = up, positive = down).
+    Wheel(i32),
+    /// Left mouse button press at 1-based `(col, row)`.
+    LeftClick { col: usize, row: usize },
+    /// Other mouse events (release, drag, move) consumed silently.
+    Other,
+}
+
+/// Parses an SGR mouse sequence (`\x1b[<btn;col;rowM` or `m`) at the start of `rem`.
+pub fn parse_sgr_mouse_event(rem: &[u8]) -> Option<(usize, SgrMouseEvent)> {
+    if !rem.starts_with(b"\x1b[<") {
+        return None;
+    }
+    let mut i = 3usize;
+    while i < rem.len() && i < 32 {
+        let b = rem[i];
+        if b == b'M' || b == b'm' {
+            let body = std::str::from_utf8(&rem[3..i]).ok()?;
+            let mut parts = body.split(';');
+            let btn: u32 = parts.next()?.parse().ok()?;
+            let col: usize = parts.next()?.parse().ok()?;
+            let row: usize = parts.next()?.parse().ok()?;
+            let consumed = i + 1;
+            let base_btn = btn & !28;
+            let ev = match (base_btn, b) {
+                (64, _) => SgrMouseEvent::Wheel(-3),
+                (65, _) => SgrMouseEvent::Wheel(3),
+                (0, b'M') => SgrMouseEvent::LeftClick { col, row },
+                _ => SgrMouseEvent::Other,
+            };
+            return Some((consumed, ev));
+        }
+        if !(b.is_ascii_digit() || b == b';') {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses an SGR mouse wheel sequence (`\x1b[<btn;col;rowM` or `m`) at the start of `rem`.
+/// Returns `Some((consumed_bytes, delta_lines))` where negative = scroll up, positive = scroll down.
+pub fn parse_sgr_mouse_wheel(rem: &[u8]) -> Option<(usize, i32)> {
+    parse_sgr_mouse_event(rem).map(|(consumed, ev)| match ev {
+        SgrMouseEvent::Wheel(d) => (consumed, d),
+        _ => (consumed, 0),
+    })
+}
+
+fn cached_git_diff_files(cwd: &str) -> Vec<(String, usize, usize)> {
+    if cwd.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(guard) = GIT_DIFF_CACHE.lock() {
+        if let Some((c, ts, files)) = &*guard {
+            if c == cwd && ts.elapsed() < Duration::from_secs(5) {
+                return files.clone();
+            }
+        }
+    }
+    let files = Command::new("git")
+        .args(["-C", cwd, "diff", "--numstat", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split('\t');
+                    let add: usize = parts.next()?.parse().unwrap_or(0);
+                    let del: usize = parts.next()?.parse().unwrap_or(0);
+                    let path = parts.next()?.trim();
+                    if path.is_empty() {
+                        return None;
+                    }
+                    let short = std::path::Path::new(path)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.to_string());
+                    Some((short, add, del))
+                })
+                .take(5)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if let Ok(mut guard) = GIT_DIFF_CACHE.lock() {
+        *guard = Some((cwd.to_string(), Instant::now(), files.clone()));
+    }
+    files
+}
+
+fn cached_git_info(cwd: &str) -> (String, usize) {
+    if cwd.is_empty() {
+        return (String::new(), 0);
+    }
+    if let Ok(guard) = GIT_INFO_CACHE.lock() {
+        if let Some((c, ts, br, dirty)) = &*guard {
+            if c == cwd && ts.elapsed() < Duration::from_secs(5) {
+                return (br.clone(), *dirty);
+            }
+        }
+    }
+    let branch = Command::new("git")
+        .args(["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let dirty = if branch.is_empty() {
+        0
+    } else {
+        Command::new("git")
+            .args(["-C", cwd, "status", "--porcelain"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    if let Ok(mut guard) = GIT_INFO_CACHE.lock() {
+        *guard = Some((cwd.to_string(), Instant::now(), branch.clone(), dirty));
+    }
+    (branch, dirty)
+}
+
+/// Applies a TrueColor horizontal gradient across `text` using the active theme's brand RGB pair.
+fn gradient_text(text: &str) -> String {
+    let t = theme();
+    if t.is_no_color() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let (r0, g0, b0) = t.brand_rgb;
+    let (r1, g1, b1) = t.brand_end_rgb;
+    let denom = chars.len().saturating_sub(1).max(1) as f32;
+    let mut out = String::with_capacity(text.len() * 20);
+    for (i, ch) in chars.iter().enumerate() {
+        let f = i as f32 / denom;
+        let r = (r0 as f32 + (r1 as f32 - r0 as f32) * f).round() as u8;
+        let g = (g0 as f32 + (g1 as f32 - g0 as f32) * f).round() as u8;
+        let b = (b0 as f32 + (b1 as f32 - b0 as f32) * f).round() as u8;
+        out.push_str(&t.rgb_fg(r, g, b));
+        out.push(*ch);
+    }
+    out
+}
+
+/// Pads or truncates an ANSI-styled line to exact visible width `width`, preserving optional `bg`.
+fn fit_width(line: &str, width: usize, bg: &str) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let (clipped, vw) = truncate_ansi_to_width(line, width);
+    let pad = width.saturating_sub(vw);
+    if bg.is_empty() {
+        format!("{}{}{}", clipped, RESET, " ".repeat(pad))
+    } else {
+        // Re-apply bg after any mid-line reset so surfaces stay solid across the row.
+        let patched = clipped.replace("\x1b[0m", &format!("\x1b[0m{}", bg));
+        format!("{}{}{}{}", bg, patched, " ".repeat(pad), RESET)
+    }
+}
+
+/// Same as `fit_width`, plus emits `\x1b[K` with `bg` active at the end of the line so
+/// terminal-rendered right edges stay 100% flush even if a font renders a glyph 1 cell narrower.
+fn fit_width_eol(line: &str, width: usize, bg: &str) -> String {
+    if bg.is_empty() {
+        return fit_width(line, width, "");
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let (clipped, vw) = truncate_ansi_to_width(line, width);
+    let pad = width.saturating_sub(vw);
+    let patched = clipped.replace("\x1b[0m", &format!("\x1b[0m{}", bg));
+    format!("{}{}{}\x1b[K{}", bg, patched, " ".repeat(pad), RESET)
+}
+
+/// Wraps a single ANSI-styled line into one or more lines of at most `max_w` display columns,
+/// preferring word boundaries (spaces) and preserving active SGR/OSC8 state across wrap lines.
+pub fn wrap_ansi_line(line: &str, max_w: usize) -> Vec<String> {
+    let max_w = max_w.max(8);
+    if visible_width(line) <= max_w {
+        return vec![line.to_string()];
+    }
+    // OMP-style hanging indent: detect leading bullet/list/quote prefix so wrapped continuation
+    // lines align cleanly under the text instead of hugging column 0.
+    let hang_indent_w = {
+        let stripped = crate::hud::toolcard::sanitize(line);
+        let lead_spaces = stripped.chars().take_while(|&c| c == ' ').count();
+        let rest = &stripped[lead_spaces..];
+        if rest.starts_with("• ") || rest.starts_with("- ") || rest.starts_with("* ") {
+            (lead_spaces + 2).min(max_w / 3)
+        } else if let Some(dot_pos) = rest.find(". ") {
+            if dot_pos > 0 && dot_pos <= 3 && rest[..dot_pos].chars().all(|c| c.is_ascii_digit()) {
+                (lead_spaces + dot_pos + 2).min(max_w / 3)
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    };
+    let hang_pad = " ".repeat(hang_indent_w);
+    let mut result: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    let mut active_sgr = String::new();
+    // Tracks the last visible space inside `cur`: `(byte_idx_of_space, visible_width_before_space)`.
+    let mut last_space: Option<(usize, usize)> = None;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            let start = i;
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(b'@'..=b'~').contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            let seq = &line[start..i];
+            cur.push_str(seq);
+            if seq == "\x1b[0m" || seq == "\x1b[m" {
+                active_sgr.clear();
+            } else if seq.starts_with("\x1b[") && seq.ends_with('m') {
+                active_sgr.push_str(seq);
+            }
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        let ch_w = crate::ansi::char_display_width(ch);
+        if cur_w + ch_w > max_w && cur_w > 0 {
+            if ch == ' ' {
+                // Break cleanly right at this space without carrying it to the next line.
+                let (osc, sgr) = trailing_ansi_state(&cur);
+                if osc.is_some() {
+                    cur.push_str("\x1b]8;;\x07");
+                }
+                cur.push_str(RESET);
+                result.push(std::mem::take(&mut cur));
+                if let Some(o) = &osc {
+                    cur.push_str(o);
+                }
+                if !sgr.is_empty() {
+                    cur.push_str(&sgr);
+                } else if !active_sgr.is_empty() {
+                    cur.push_str(&active_sgr);
+                }
+                if hang_indent_w > 0 {
+                    cur.push_str(&hang_pad);
+                }
+                cur_w = hang_indent_w;
+                last_space = None;
+                i += ch_len;
+                continue;
+            }
+            if let Some((sp_byte, sp_w)) = last_space {
+                if sp_w >= max_w / 4 {
+                    let head = cur[..sp_byte].to_string();
+                    let carry = cur[sp_byte + 1..].to_string();
+                    let (osc, sgr) = trailing_ansi_state(&head);
+                    let mut closed_head = head;
+                    if osc.is_some() {
+                        closed_head.push_str("\x1b]8;;\x07");
+                    }
+                    closed_head.push_str(RESET);
+                    result.push(closed_head);
+
+                    let mut next_cur = String::new();
+                    if let Some(o) = &osc {
+                        next_cur.push_str(o);
+                    }
+                    if !sgr.is_empty() {
+                        next_cur.push_str(&sgr);
+                    } else if !active_sgr.is_empty() {
+                        next_cur.push_str(&active_sgr);
+                    }
+                    if hang_indent_w > 0 {
+                        next_cur.push_str(&hang_pad);
+                    }
+                    next_cur.push_str(&carry);
+                    cur_w = hang_indent_w + visible_width(&carry);
+                    cur = next_cur;
+                    last_space = None;
+                    if cur_w + ch_w <= max_w {
+                        cur.push(ch);
+                        cur_w += ch_w;
+                        i += ch_len;
+                        continue;
+                    }
+                }
+            }
+            let (osc, sgr) = trailing_ansi_state(&cur);
+            if osc.is_some() {
+                cur.push_str("\x1b]8;;\x07");
+            }
+            cur.push_str(RESET);
+            result.push(std::mem::take(&mut cur));
+            if let Some(o) = &osc {
+                cur.push_str(o);
+            }
+            if !sgr.is_empty() {
+                cur.push_str(&sgr);
+            } else if !active_sgr.is_empty() {
+                cur.push_str(&active_sgr);
+            }
+            if hang_indent_w > 0 {
+                cur.push_str(&hang_pad);
+            }
+            cur_w = hang_indent_w;
+            last_space = None;
+        }
+        if ch == ' ' {
+            last_space = Some((cur.len(), cur_w));
+        }
+        cur.push(ch);
+        cur_w += ch_w;
+        i += ch_len;
+    }
+    if !cur.is_empty() || result.is_empty() {
+        result.push(cur);
+    }
+    result
+}
+
+/// Builds the 2-row fixed Top Command Bar.
+fn build_top_bar(meta: &FullScreenMeta, cols: usize, scroll_off: usize, sidebar_open: bool) -> Vec<String> {
+    let t = theme();
+    let (branch, dirty) = cached_git_info(&meta.cwd);
+    let dir_name = std::path::Path::new(&meta.cwd)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "~".to_string());
+
+    let brand = format!("{}{}{}", BOLD, gradient_text("◆ SPAVN"), RESET);
+    let project_seg = if branch.is_empty() {
+        format!(" {}{}{}", t.muted, dir_name, RESET)
+    } else if dirty > 0 {
+        format!(
+            " {}{}{} {}⎇ {}{} {}*{} {}",
+            t.text, dir_name, RESET, t.accent_soft, branch, RESET, t.warning, dirty, RESET
+        )
+    } else {
+        format!(
+            " {}{}{} {}⎇ {}{}",
+            t.text, dir_name, RESET, t.accent_soft, branch, RESET
+        )
+    };
+
+    let left = format!(" {} {}│{}", brand.trim(), t.subtle, project_seg);
+
+    // Top bar shows ONLY identity (brand + workspace/git) and active model + sidebar toggle.
+    // All live telemetry (mode, phase, context usage, speed, tasks, hotkeys) lives exclusively
+    // in the single bottom OMP status footer — zero duplication across the screen.
+    let max_model_w = if cols >= 90 { 32 } else { 20 };
+    let model_short = if meta.model_key.len() > max_model_w {
+        format!("{}…", &meta.model_key[..max_model_w.saturating_sub(1)])
+    } else {
+        meta.model_key.clone()
+    };
+    let sb_hint = if sidebar_open { "◧" } else { "▢" };
+    let right = format!(
+        "{} {}{} {}│ {}{} {} ",
+        t.pill_bg, t.accent, model_short, t.subtle, t.muted, sb_hint, RESET
+    );
+
+    let left_w = visible_width(&left);
+    let right_w = visible_width(&right);
+    let row1 = if left_w + right_w + 2 <= cols {
+        let gap = cols - left_w - right_w;
+        fit_width_eol(&format!("{}{}{}", left, " ".repeat(gap), right), cols, t.header_bg)
+    } else {
+        let avail_left = cols.saturating_sub(right_w + 1);
+        let (l_clip, l_w) = truncate_ansi_to_width(&left, avail_left);
+        let gap = cols.saturating_sub(l_w + right_w);
+        fit_width_eol(&format!("{}{}{}", l_clip, " ".repeat(gap), right), cols, t.header_bg)
+    };
+
+    let row2 = if scroll_off > 0 {
+        let pill = format!(
+            " {}↑ +{} satır yukarıda · End: en alta in{} ",
+            t.warning, scroll_off, RESET
+        );
+        let pw = visible_width(&pill);
+        let rule_w = cols.saturating_sub(pw + 2);
+        format!(
+            "{}{}{}{}{}──{}",
+            t.border,
+            "─".repeat(rule_w),
+            RESET,
+            pill,
+            t.border,
+            RESET
+        )
+    } else {
+        format!("{}{}{}", t.border, "─".repeat(cols), RESET)
+    };
+
+    vec![row1, row2]
+}
+
+/// Compact 1-row telemetry strip shown automatically beneath the Top Bar whenever the right
+/// sidebar is hidden (`cols < SIDEBAR_MIN_COLS` or toggled off with `Ctrl+B`), preserving
+/// token counts, host, active tasks progress, and mode·phase on small screens.
+#[cfg(test)]
+pub(crate) fn build_compact_telemetry_bar(meta: &FullScreenMeta, cols: usize) -> String {
+    let t = theme();
+    let used = USED_CONTEXT_TOKENS.load(Ordering::Relaxed);
+    let max = MAX_CONTEXT_TOKENS.load(Ordering::Relaxed).max(1);
+    let sep = format!(" {}·{} ", t.subtle, RESET);
+
+    let mut segs: Vec<String> = Vec::new();
+    segs.push(format!(
+        "{}{}/{}{}",
+        t.text,
+        format_token_short(used),
+        format_token_short(max),
+        RESET
+    ));
+    if !meta.default_host.is_empty() {
+        segs.push(format!(
+            "{}host:{} {}{}{}",
+            t.muted, RESET, t.accent, meta.default_host, RESET
+        ));
+    }
+    let tasks = crate::list_live_tasks();
+    if !tasks.is_empty() {
+        let done_n = tasks
+            .iter()
+            .filter(|x| x.status == crate::LiveTaskStatus::Done)
+            .count();
+        segs.push(format!(
+            "{}▸ {}/{} görev{}",
+            t.success,
+            done_n,
+            tasks.len(),
+            RESET
+        ));
+    }
+    if cols < 90 && !meta.access_badge.is_empty() {
+        segs.push(format!(
+            "{}{}{}·{}{}{}",
+            t.muted, meta.access_badge, t.subtle, t.accent_soft, meta.phase_badge, RESET
+        ));
+    }
+    if !meta.quota_badge.trim().is_empty() && cols >= 64 {
+        let q_clean = crate::hud::toolcard::sanitize(&meta.quota_badge);
+        let q_trim = q_clean.trim();
+        let is_generic_fallback = q_trim.contains("BYOK")
+            || q_trim.contains("Yerel Hazır")
+            || q_trim.contains("Local Ready");
+        if !is_generic_fallback {
+            let (q_clip, _) = crate::ansi::truncate_ansi_to_width_ellipsis(q_trim, 26);
+            segs.push(format!("{}{}{}", t.muted, q_clip, RESET));
+        }
+    }
+    if cols >= 58 {
+        if let Ok(hist) = SPEED_HISTORY.lock() {
+            if !hist.is_empty() {
+                let speeds: Vec<f64> = hist.iter().map(|(s, _)| *s).collect();
+                let last_s = speeds.last().copied().unwrap_or(0.0);
+                let spark = render_sparkline(&speeds[speeds.len().saturating_sub(6)..]);
+                segs.push(format!(
+                    "{}{}{} {}{:.0} t/s{}",
+                    t.accent, spark, RESET, t.muted, last_s, RESET
+                ));
+            }
+        }
+    }
+
+    let joined = format!(" {}", segs.join(&sep));
+    fit_width(&joined, cols, t.sidebar_bg)
+}
+
+/// Builds a TrueColor horizontal progress bar (`width` cells).
+fn progress_bar(pct: f64, width: usize) -> String {
+    let t = theme();
+    let clamped = pct.clamp(0.0, 100.0);
+    let filled = ((clamped / 100.0) * width as f64).round() as usize;
+    let filled = filled.min(width);
+    let empty = width.saturating_sub(filled);
+    let bar_col = if clamped >= 85.0 {
+        t.error
+    } else if clamped >= 65.0 {
+        t.warning
+    } else {
+        t.accent
+    };
+    format!(
+        "{}{}{}{}{}",
+        bar_col,
+        "━".repeat(filled),
+        t.border,
+        "─".repeat(empty),
+        RESET
+    )
+}
+
+/// Builds the collapsible right telemetry sidebar (`SIDEBAR_WIDTH` columns × `body_rows` rows).
+fn build_sidebar(meta: &FullScreenMeta, body_rows: usize, width: usize) -> Vec<String> {
+    let t = theme();
+    let inner = width.saturating_sub(2).max(10);
+    let mut lines: Vec<String> = Vec::with_capacity(body_rows);
+
+    let push_section = |out: &mut Vec<String>, title: &str| {
+        out.push(format!(
+            " {}{}{}{} {}",
+            BOLD,
+            t.accent_soft,
+            title,
+            RESET,
+            format!("{}{}{}", t.border, "─".repeat(inner.saturating_sub(title.len() + 2)), RESET)
+        ));
+    };
+
+    // 1. CONTEXT & TELEMETRY
+    lines.push(String::new());
+    push_section(&mut lines, "CONTEXT");
+    let used = USED_CONTEXT_TOKENS.load(Ordering::Relaxed);
+    let max = MAX_CONTEXT_TOKENS.load(Ordering::Relaxed).max(1);
+    let pct = (used as f64 / max as f64) * 100.0;
+    let bar_w = inner.saturating_sub(7).max(8);
+    lines.push(format!(
+        " {} {}{:>3.0}%{}",
+        progress_bar(pct, bar_w),
+        t.text,
+        pct.clamp(0.0, 100.0),
+        RESET
+    ));
+    lines.push(format!(
+        " {}Tokens:{} {}{} / {}{}",
+        t.muted,
+        RESET,
+        t.text,
+        format_token_short(used),
+        format_token_short(max),
+        RESET
+    ));
+    lines.push(format!(
+        " {}Host:{}   {}{}{}",
+        t.muted, RESET, t.accent, meta.default_host, RESET
+    ));
+    if !meta.quota_badge.trim().is_empty() {
+        let q_clean = crate::hud::toolcard::sanitize(&meta.quota_badge);
+        let q_trim = q_clean.trim();
+        let is_generic_fallback = q_trim.contains("BYOK")
+            || q_trim.contains("Yerel Hazır")
+            || q_trim.contains("Local Ready");
+        if !is_generic_fallback {
+            let (q_clip, _) =
+                crate::ansi::truncate_ansi_to_width_ellipsis(q_trim, inner.saturating_sub(1));
+            lines.push(format!(" {}{}{}", t.muted, q_clip, RESET));
+        }
+    }
+    if let Ok(hist) = SPEED_HISTORY.lock() {
+        if !hist.is_empty() {
+            let speeds: Vec<f64> = hist.iter().map(|(s, _)| *s).collect();
+            let last_s = speeds.last().copied().unwrap_or(0.0);
+            let spark = render_sparkline(&speeds);
+            lines.push(format!(
+                " {}Hız:{}    {}{}{} {}{:.0} t/s{}",
+                t.muted, RESET, t.accent, spark, RESET, t.text, last_s, RESET
+            ));
+        }
+    }
+
+    // 2. LIVE TASKS (TODO)
+    lines.push(String::new());
+    push_section(&mut lines, "TASKS");
+    let tasks = crate::list_live_tasks();
+    if tasks.is_empty() {
+        lines.push(format!(" {}○ Aktif görev yok{}", t.subtle, RESET));
+    } else {
+        let done_n = tasks
+            .iter()
+            .filter(|x| x.status == crate::LiveTaskStatus::Done)
+            .count();
+        lines.push(format!(
+            " {}İlerleme:{} {}{}/{}{}",
+            t.muted,
+            RESET,
+            t.success,
+            done_n,
+            tasks.len(),
+            RESET
+        ));
+        for task in tasks.iter().take(6) {
+            let (glyph, col) = match task.status {
+                crate::LiveTaskStatus::Done => ("✓", t.success),
+                crate::LiveTaskStatus::InProgress => ("▸", t.accent),
+                crate::LiveTaskStatus::Pending => ("○", t.subtle),
+            };
+            let (title_clip, _) = truncate_ansi_to_width(&task.title, inner.saturating_sub(4));
+            lines.push(format!(" {}{}{} {}{}{}", col, glyph, RESET, t.text, title_clip, RESET));
+        }
+    }
+
+    // 3. WORKSPACE & SESSION
+    lines.push(String::new());
+    push_section(&mut lines, "SESSION");
+    let (branch, dirty) = cached_git_info(&meta.cwd);
+    if !branch.is_empty() {
+        let dirty_tag = if dirty > 0 {
+            format!(" {}({} mod){}", t.warning, dirty, RESET)
+        } else {
+            format!(" {}✓{}", t.success, RESET)
+        };
+        lines.push(format!(
+            " {}Git:{}    {}{}{}{}",
+            t.muted, RESET, t.accent_soft, branch, RESET, dirty_tag
+        ));
+    }
+    lines.push(format!(
+        " {}Tur:{}    {}{}{} · {} msg",
+        t.muted, RESET, t.text, meta.turn_count, RESET, meta.message_count
+    ));
+    lines.push(format!(
+        " {}Tema:{}   {}{}{}",
+        t.muted,
+        RESET,
+        t.accent,
+        t.variant.as_str(),
+        RESET
+    ));
+
+    // 3b. LIVE GIT CHANGES RADAR (when modified files exist and vertical space permits)
+    let diff_files = cached_git_diff_files(&meta.cwd);
+    if !diff_files.is_empty() && body_rows > lines.len() + diff_files.len().min(4) + 3 {
+        lines.push(String::new());
+        push_section(&mut lines, "CHANGES");
+        for (fname, add, del) in diff_files.iter().take(4) {
+            let stat = format!(" {}+{} {}-{}{}", t.success, add, t.error, del, RESET);
+            let stat_w = visible_width(&stat);
+            let name_avail = inner.saturating_sub(stat_w + 3).max(6);
+            let (name_clip, _) = truncate_ansi_to_width(fname, name_avail);
+            lines.push(format!(
+                " {}M{} {}{}{}{}",
+                t.warning, RESET, t.text, name_clip, RESET, stat
+            ));
+        }
+    }
+
+    // 4. KEYBINDINGS
+    if body_rows > lines.len() + 7 {
+        lines.push(String::new());
+        push_section(&mut lines, "KEYS");
+        let keys = [
+            ("Ctrl+K", "Komut paleti"),
+            ("Ctrl+B", "Yan panel"),
+            ("Ctrl+T", "Kart özet"),
+            ("PgUp/Dn", "Kaydır"),
+            ("⇧Tab", "Mod değiştir"),
+            ("⌥+Seç", "Metin kopyala"),
+        ];
+        for (k, desc) in keys {
+            lines.push(format!(
+                " {}{:<8}{} {}{}{}",
+                t.accent, k, RESET, t.muted, desc, RESET
+            ));
+        }
+    }
+
+    // Pad or trim to exact `body_rows` with solid sidebar surface flushed to EOL (`\x1b[K`).
+    let mut fitted = Vec::with_capacity(body_rows);
+    for r in 0..body_rows {
+        let raw = lines.get(r).map(String::as_str).unwrap_or("");
+        fitted.push(fit_width_eol(raw, width, t.sidebar_bg));
+    }
+    fitted
+}
+
+/// Builds the centered, responsive Bento Welcome Canvas when the session has no chat turns yet.
+fn build_welcome_canvas(meta: &FullScreenMeta, main_w: usize, body_rows: usize) -> Vec<String> {
+    let t = theme();
+    let mut content: Vec<String> = Vec::new();
+
+    // Minimalist geometric header
+    let title = format!("{}◆  S P A V N{}", BOLD, RESET);
+    let title_colored = format!("{}{}", BOLD, gradient_text("◆  S P A V N"));
+    let subtitle = format!(
+        "{}Terminal-Native Autonomous Coding Agent  ·  v{}{}",
+        t.muted,
+        env!("CARGO_PKG_VERSION"),
+        RESET
+    );
+
+    let center = |s: &str, w: usize| -> String {
+        let vw = visible_width(s);
+        let pad = w.saturating_sub(vw) / 2;
+        format!("{}{}", " ".repeat(pad), s)
+    };
+
+    content.push(center(&format!("{}{}", title_colored, RESET), main_w));
+    let _ = title;
+    content.push(center(&subtitle, main_w));
+    content.push(String::new());
+
+    let (branch, dirty) = cached_git_info(&meta.cwd);
+    let git_val = if branch.is_empty() {
+        "—".to_string()
+    } else if dirty > 0 {
+        format!("{} (*{})", branch, dirty)
+    } else {
+        format!("{} (temiz)", branch)
+    };
+
+    // Two-column Bento cards when wide enough, single column when narrow.
+    if main_w >= 68 {
+        let card_w = ((main_w.saturating_sub(6)) / 2).clamp(28, 42);
+        let total_w = card_w * 2 + 2;
+        let left_pad = " ".repeat(main_w.saturating_sub(total_w) / 2);
+
+        let left_card = render_bento_card(
+            "AKTİF ORTAM",
+            &[
+                ("Model", meta.model_key.as_str(), t.accent),
+                ("Mod", meta.access_badge.as_str(), t.success),
+                ("Faz", meta.phase_badge.as_str(), t.accent_soft),
+                ("Git", git_val.as_str(), t.text),
+                ("Tema", t.variant.as_str(), t.warning),
+            ],
+            card_w,
+        );
+        let right_card = render_bento_card(
+            "HIZLI BAŞLANGIÇ",
+            &[
+                ("/model", "Model ve sağlayıcı değiştir", t.accent),
+                ("/theme", "obsidian · tokyo · catppuccin · vesper", t.accent_soft),
+                ("/resume", "Önceki oturuma devam et", t.text),
+                ("@dosya", "Dosyayı bağlama ekle", t.text),
+                ("Ctrl+B", "Sağ telemetri panelini aç/kapa", t.muted),
+            ],
+            card_w,
+        );
+
+        let rows_n = left_card.len().max(right_card.len());
+        for i in 0..rows_n {
+            let l = left_card.get(i).map(String::as_str).unwrap_or("");
+            let r = right_card.get(i).map(String::as_str).unwrap_or("");
+            content.push(format!("{}{}  {}", left_pad, l, r));
+        }
+    } else {
+        let card_w = main_w.saturating_sub(4).max(24);
+        let left_pad = " ".repeat(main_w.saturating_sub(card_w) / 2);
+        let card = render_bento_card(
+            "AKTİF ORTAM",
+            &[
+                ("Model", meta.model_key.as_str(), t.accent),
+                ("Mod", meta.access_badge.as_str(), t.success),
+                ("Git", git_val.as_str(), t.text),
+                ("Tema", t.variant.as_str(), t.warning),
+            ],
+            card_w,
+        );
+        for row in card {
+            content.push(format!("{}{}", left_pad, row));
+        }
+    }
+
+    content.push(String::new());
+    content.push(center(
+        &format!(
+            "{}Bir görev yazın veya {}/{} ile komut paletini açın{}",
+            t.subtle, t.accent, t.subtle, RESET
+        ),
+        main_w,
+    ));
+
+    // Vertically center inside `body_rows`.
+    let top_pad = body_rows.saturating_sub(content.len()) / 2;
+    let mut out = Vec::with_capacity(body_rows);
+    for _ in 0..top_pad {
+        out.push(fit_width("", main_w, ""));
+    }
+    for row in content {
+        if out.len() >= body_rows {
+            break;
+        }
+        out.push(fit_width(&row, main_w, ""));
+    }
+    while out.len() < body_rows {
+        out.push(fit_width("", main_w, ""));
+    }
+    out
+}
+
+fn render_bento_card(title: &str, rows: &[(&str, &str, &str)], width: usize) -> Vec<String> {
+    let t = theme();
+    let inner = width.saturating_sub(2).max(12);
+    let mut out = Vec::with_capacity(rows.len() + 3);
+    let hdr = format!(" {} ", title);
+    let fill = inner.saturating_sub(visible_width(&hdr) + 1);
+    out.push(format!(
+        "{}╭─{}{}{}{}{}╮{}",
+        t.border,
+        BOLD,
+        t.accent_soft,
+        hdr,
+        RESET,
+        format!("{}{}", t.border, "─".repeat(fill)),
+        RESET
+    ));
+    for (k, v, col) in rows {
+        let k_part = format!(" {}{:<8}{} ", t.muted, k, RESET);
+        let v_avail = inner.saturating_sub(11).max(4);
+        let (v_clip, v_w) = truncate_ansi_to_width(v, v_avail);
+        let pad = inner.saturating_sub(10 + v_w);
+        out.push(format!(
+            "{}│{}{}{}{}{}{}{}│{}",
+            t.border,
+            RESET,
+            k_part,
+            col,
+            v_clip,
+            RESET,
+            " ".repeat(pad),
+            t.border,
+            RESET
+        ));
+    }
+    out.push(format!("{}╰{}╯{}", t.border, "─".repeat(inner), RESET));
+    out
+}
+
+/// OMP-inspired 1-row Status Footer rendered directly beneath the bottom composer at all
+/// viewport widths. Single source of truth for live telemetry: mode·phase, host, active tasks,
+/// speed sparkline, context tokens/%, and key hints (never duplicated in the Top Bar or Composer).
+fn build_omp_status_footer(meta: &FullScreenMeta, cols: usize, sidebar_open: bool) -> String {
+    let t = theme();
+    let sep = format!(" {}│{} ", t.subtle, RESET);
+    let mut left_parts: Vec<String> = Vec::new();
+    left_parts.push(format!(
+        "{}{}{} {}·{} {}{}{}",
+        t.text,
+        meta.access_badge,
+        RESET,
+        t.subtle,
+        RESET,
+        t.accent_soft,
+        meta.phase_badge,
+        RESET
+    ));
+    if !meta.default_host.is_empty() && meta.default_host != "local" {
+        left_parts.push(format!("{}@{}{}", t.accent, meta.default_host, RESET));
+    }
+    let tasks = crate::list_live_tasks();
+    if !tasks.is_empty() {
+        let done_n = tasks
+            .iter()
+            .filter(|x| x.status == crate::LiveTaskStatus::Done)
+            .count();
+        left_parts.push(format!(
+            "{}▸ {}/{} görev{}",
+            t.success,
+            done_n,
+            tasks.len(),
+            RESET
+        ));
+    }
+
+    let used = USED_CONTEXT_TOKENS.load(Ordering::Relaxed);
+    let max = MAX_CONTEXT_TOKENS.load(Ordering::Relaxed).max(1);
+    let pct = ((used as f64 / max as f64) * 100.0).round().clamp(0.0, 100.0) as usize;
+    let pct_col = if pct >= 85 {
+        t.error
+    } else if pct >= 65 {
+        t.warning
+    } else {
+        t.success
+    };
+
+    let mut right_parts: Vec<String> = Vec::new();
+    if cols >= 72 {
+        if let Ok(hist) = SPEED_HISTORY.lock() {
+            if !hist.is_empty() {
+                let speeds: Vec<f64> = hist.iter().map(|(s, _)| *s).collect();
+                let last_s = speeds.last().copied().unwrap_or(0.0);
+                let spark = render_sparkline(&speeds[speeds.len().saturating_sub(6)..]);
+                right_parts.push(format!(
+                    "{}{}{} {}{:.0} t/s{}",
+                    t.accent, spark, RESET, t.muted, last_s, RESET
+                ));
+            }
+        }
+    }
+    right_parts.push(format!(
+        "{}{}/{}{} {}{}%{}",
+        t.muted,
+        format_token_short(used),
+        format_token_short(max),
+        RESET,
+        pct_col,
+        pct,
+        RESET
+    ));
+    let sb_hint = if sidebar_open { "Ctrl+B ◧" } else { "Ctrl+B ▢" };
+    if cols >= 96 {
+        right_parts.push(format!(
+            "{}⇧Tab mod · Ctrl+K palet · {}{}",
+            t.subtle, sb_hint, RESET
+        ));
+    } else if cols >= 64 {
+        right_parts.push(format!("{}Ctrl+K · {}{}", t.subtle, sb_hint, RESET));
+    }
+
+    let left = format!(" {}", left_parts.join(&sep));
+    let right = format!("{} ", right_parts.join(&sep));
+    let lw = visible_width(&left);
+    let rw = visible_width(&right);
+    if lw + rw + 2 <= cols {
+        let gap = cols - lw - rw;
+        fit_width_eol(&format!("{}{}{}", left, " ".repeat(gap), right), cols, t.header_bg)
+    } else {
+        let avail = cols.saturating_sub(rw + 1);
+        let (l_clip, l_w) = truncate_ansi_to_width(&left, avail);
+        let gap = cols.saturating_sub(l_w + rw);
+        fit_width_eol(&format!("{}{}{}", l_clip, " ".repeat(gap), right), cols, t.header_bg)
+    }
+}
+
+/// OMP-style headless user message bubble: full-width subtle `user_bg` surface with 1-row
+/// vertical breathing room and clean horizontal padding — the fill itself identifies the user.
+fn render_omp_user_bubble(text: &str, width: usize) -> Vec<String> {
+    let t = theme();
+    let w = width.max(20);
+    let inner = w.saturating_sub(4).max(12);
+    let mut out = Vec::new();
+    // Top breathing row inside the subtle surface
+    out.push(fit_width("", w, t.user_bg));
+    for raw_line in text.lines() {
+        for wrapped in wrap_ansi_line(raw_line, inner) {
+            let line = format!("  {}{}", t.text, wrapped);
+            out.push(fit_width(&line, w, t.user_bg));
+        }
+    }
+    // Bottom breathing row inside the subtle surface
+    out.push(fit_width("", w, t.user_bg));
+    out
+}
+
+fn supports_iterm2_inline_images() -> bool {
+    let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default();
+    term_prog == "iTerm.app" || term_prog == "WezTerm" || lc_term == "iTerm2"
+}
+
+/// OMP-style reserved-row inline image block for iTerm2/WezTerm (OSC 1337):
+/// reserves `rows - 1` blank non-plain rows and emits the image from the bottom row via
+/// `DECSC (\x1b7) + CUU (\x1b[{rows-1}A) + OSC 1337 + DECRC (\x1b8)` so row-diffing never
+/// overwrites the graphic.
+fn build_inline_image_rows(img: &crate::router::DraggedImage, max_w: usize) -> Vec<String> {
+    let img_rows: usize = 12;
+    let img_cols: usize = max_w.saturating_sub(4).clamp(24, 54);
+    let mut rows = Vec::with_capacity(img_rows);
+    for _ in 0..(img_rows - 1) {
+        rows.push("\x1b[0m".to_string());
+    }
+    rows.push(format!(
+        "\x1b7\x1b[{}A  \x1b]1337;File=inline=1;width={};height={};preserveAspectRatio=1:{}\x07\x1b8",
+        img_rows - 1,
+        img_cols,
+        img_rows,
+        img.base64
+    ));
+    rows
+}
+
+/// Builds the dynamically wrapped, scrollable transcript lines for the main viewport.
+fn build_chat_lines(messages: &[ChatMessage], main_w: usize) -> Vec<String> {
+    let t = theme();
+    let content_w = main_w.saturating_sub(2).max(16);
+    let mut raw_lines: Vec<String> = Vec::new();
+    let allow_inline_imgs = supports_iterm2_inline_images();
+    // Budget cap (OMP-style): render inline graphics only for the most recent 4 user messages
+    // containing images so memory & frame bytes stay bounded.
+    let img_msg_cutoff = messages.len().saturating_sub(8);
+
+    for (msg_idx, m) in messages.iter().enumerate() {
+        if m.role == "system" {
+            continue;
+        }
+        let Some(raw_content) = &m.content else {
+            continue;
+        };
+        if m.role == "user" {
+            if raw_content.starts_with("[SPAVN VERIFICATION GATE]")
+                || raw_content.starts_with("[SPAVN Auto-Compact")
+                || raw_content.starts_with("[SPAVN Semantic Context Handoff")
+                || raw_content.starts_with("[LIVE USER STEERING")
+                || raw_content.starts_with("[SPAVN FOCUS GATE")
+                || raw_content.starts_with("[Self-Correction")
+            {
+                continue;
+            }
+            let clean = strip_internal_tags_for_display(raw_content);
+            if clean.is_empty() {
+                continue;
+            }
+            let _ = render_user_message_block;
+            raw_lines.extend(render_omp_user_bubble(&clean, main_w));
+            if allow_inline_imgs && msg_idx >= img_msg_cutoff && clean.contains("🖼️") {
+                for img in crate::router::extract_dragged_images_info(raw_content) {
+                    raw_lines.extend(build_inline_image_rows(&img, main_w));
+                }
+            }
+            raw_lines.push(String::new());
+        } else if m.role == "assistant" {
+            let clean = raw_content.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let agent_name = agent_display_name();
+            raw_lines.push(format!(
+                "  {}✦{} {}{}{}{}",
+                t.accent, RESET, BOLD, t.text, agent_name, RESET
+            ));
+            let mut hasher = DefaultHasher::new();
+            clean.hash(&mut hasher);
+            let cache_key = (hasher.finish(), content_w, t.variant as u8);
+            let cached_wrapped = MD_RENDER_CACHE
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&cache_key).cloned());
+            let wrapped_lines = if let Some(hit) = cached_wrapped {
+                hit
+            } else {
+                let rendered = MarkdownStreamRenderer::render_to_string_for_width(
+                    clean,
+                    content_w.saturating_sub(2),
+                );
+                let mut built = Vec::new();
+                for line in rendered.lines() {
+                    for w in wrap_ansi_line(line, content_w) {
+                        built.push(format!("  {}", w));
+                    }
+                }
+                if let Ok(mut c) = MD_RENDER_CACHE.lock() {
+                    if c.len() >= 128 {
+                        c.clear();
+                    }
+                    c.insert(cache_key, built.clone());
+                }
+                built
+            };
+            raw_lines.extend(wrapped_lines);
+            raw_lines.push(String::new());
+        }
+    }
+
+    // Append active streaming/toolcard/notice lines.
+    if let Ok(tr) = LIVE_TRANSCRIPT.lock() {
+        for notice in &tr.notices {
+            for w in wrap_ansi_line(notice, content_w) {
+                raw_lines.push(format!("  {}", w));
+            }
+        }
+        for line in &tr.lines {
+            for w in wrap_ansi_line(line, content_w) {
+                raw_lines.push(w);
+            }
+        }
+        if !tr.partial.is_empty() {
+            for w in wrap_ansi_line(&tr.partial, content_w) {
+                raw_lines.push(w);
+            }
+        }
+    }
+
+    raw_lines
+}
+
+/// Builds the Floating Suggestion Popup (`/` or `@`) shown above the composer.
+fn build_suggestion_popup(
+    suggestions: &[(String, String)],
+    selected: Option<usize>,
+    cols: usize,
+) -> Vec<String> {
+    if suggestions.is_empty() {
+        return Vec::new();
+    }
+    let t = theme();
+    let max_items = suggestions.len().min(5);
+    let box_w = cols.saturating_sub(4).clamp(24, 78);
+    let inner = box_w.saturating_sub(2);
+    let mut out = Vec::with_capacity(max_items + 2);
+
+    let title = " Öneriler (↑↓ seç · Tab/Enter uygula) ";
+    let fill = inner.saturating_sub(visible_width(title) + 1);
+    out.push(format!(
+        "  {}╭─{}{}{}{}{}╮{}",
+        t.border_focus,
+        t.accent,
+        title,
+        RESET,
+        t.border_focus,
+        "─".repeat(fill),
+        RESET
+    ));
+
+    let sel = selected.unwrap_or(0);
+    let win_start = if sel >= max_items {
+        sel + 1 - max_items
+    } else {
+        0
+    };
+
+    for (offset, (cmd, desc)) in suggestions
+        .iter()
+        .skip(win_start)
+        .take(max_items)
+        .enumerate()
+    {
+        let is_sel = win_start + offset == sel;
+        let bg = if is_sel { t.surface_subtle } else { "" };
+        let marker = if is_sel {
+            format!("{}▸{}", t.accent, RESET)
+        } else {
+            " ".to_string()
+        };
+        let cmd_style = if is_sel {
+            format!("{}{}", BOLD, t.accent)
+        } else {
+            t.text.to_string()
+        };
+        let row_body = format!(
+            " {} {}{:<18}{} {}{}{}",
+            marker, cmd_style, cmd, RESET, t.muted, desc, RESET
+        );
+        let fitted = fit_width(&row_body, inner, bg);
+        out.push(format!(
+            "  {}│{}{}{}│{}",
+            t.border_focus, RESET, fitted, t.border_focus, RESET
+        ));
+    }
+
+    out.push(format!(
+        "  {}╰{}╯{}",
+        t.border_focus,
+        "─".repeat(inner),
+        RESET
+    ));
+    out
+}
+
+/// Parameters for rendering the bottom Floating Composer.
+pub struct ComposerView<'a> {
+    pub chars: &'a [char],
+    pub cursor_pos: usize,
+    pub selection: Option<(usize, usize)>,
+    pub suggestions: &'a [(String, String)],
+    pub suggestion_idx: Option<usize>,
+    pub busy_label: Option<&'a str>,
+    pub busy_elapsed_secs: Option<f64>,
+    pub queued_count: usize,
+    /// When busy and the user is typing: `Some(true)` = STEER, `Some(false)` = QUEUE.
+    pub steer_mode: Option<bool>,
+}
+
+/// Renders the entire Full-Screen App frame (Top Bar + Body/Sidebar + Floating Composer)
+/// using row-level differential updates inside a single DEC synchronized block.
+pub fn render_fullscreen_frame(
+    meta: &FullScreenMeta,
+    composer: &ComposerView<'_>,
+) {
+    if !is_fullscreen_active() {
+        return;
+    }
+    let (rows, cols) = term_size();
+    let rows = rows.max(12);
+    let cols = cols.max(30);
+    let t = theme();
+
+    let sidebar_open = is_sidebar_enabled() && cols >= SIDEBAR_MIN_COLS;
+    let sidebar_w = if sidebar_open { SIDEBAR_WIDTH } else { 0 };
+    let main_w = if sidebar_open {
+        cols.saturating_sub(sidebar_w + 1).max(24)
+    } else {
+        cols
+    };
+
+    // Build composer + OMP 1-row status footer first so we know exact height reserved at bottom.
+    let popup_lines = build_suggestion_popup(composer.suggestions, composer.suggestion_idx, cols);
+    let (composer_lines, cursor_rel_row, cursor_col) = build_composer(meta, composer, cols);
+    let footer_line = build_omp_status_footer(meta, cols, sidebar_open);
+    let bottom_h = popup_lines.len() + composer_lines.len() + 1;
+    let top_h = 2usize;
+    let body_rows = rows.saturating_sub(top_h + bottom_h).max(3);
+    LAST_BODY_HEIGHT.store(body_rows, Ordering::Relaxed);
+
+    // Build main viewport content (either Bento Welcome or scrollable responsive transcript).
+    let has_chat = meta
+        .last_messages
+        .iter()
+        .any(|m| m.role == "user" || m.role == "assistant")
+        || LIVE_TRANSCRIPT
+            .lock()
+            .map(|tr| !tr.lines.is_empty() || !tr.partial.is_empty() || !tr.notices.is_empty())
+            .unwrap_or(false);
+
+    let main_lines: Vec<String> = if !has_chat {
+        MAX_SCROLL_OFFSET.store(0, Ordering::Relaxed);
+        SCROLL_OFFSET.store(0, Ordering::Relaxed);
+        build_welcome_canvas(meta, main_w, body_rows)
+    } else {
+        let all_lines = build_chat_lines(&meta.last_messages, main_w.saturating_sub(1));
+        let total = all_lines.len();
+        let max_off = total.saturating_sub(body_rows);
+        MAX_SCROLL_OFFSET.store(max_off, Ordering::Relaxed);
+        let mut off = SCROLL_OFFSET.load(Ordering::Relaxed);
+        if off > max_off {
+            off = max_off;
+            SCROLL_OFFSET.store(off, Ordering::Relaxed);
+        }
+        let end = total.saturating_sub(off);
+        let start = end.saturating_sub(body_rows);
+        let slice = &all_lines[start..end];
+
+        // Optional 1-column scrollbar on the right edge of the main pane when scrollable.
+        let show_bar = total > body_rows;
+        let thumb_h = if show_bar {
+            ((body_rows * body_rows) / total.max(1)).clamp(1, body_rows)
+        } else {
+            0
+        };
+        let thumb_top = if show_bar && max_off > 0 {
+            let frac = (max_off - off) as f64 / max_off as f64;
+            (frac * (body_rows.saturating_sub(thumb_h)) as f64).round() as usize
+        } else {
+            0
+        };
+
+        let text_w = if show_bar {
+            main_w.saturating_sub(1)
+        } else {
+            main_w
+        };
+        let mut out = Vec::with_capacity(body_rows);
+        // Align short chats to the top for natural reading flow.
+        for r in 0..body_rows {
+            let line = slice.get(r).map(String::as_str).unwrap_or("");
+            let fitted = fit_width(line, text_w, "");
+            if show_bar {
+                let bar_ch = if r >= thumb_top && r < thumb_top + thumb_h {
+                    format!("{}┃{}", t.accent_soft, RESET)
+                } else {
+                    format!("{}│{}", t.subtle, RESET)
+                };
+                out.push(format!("{}\x1b[{}G{}", fitted, main_w, bar_ch));
+            } else {
+                out.push(fitted);
+            }
+        }
+        out
+    };
+
+    let scroll_off = SCROLL_OFFSET.load(Ordering::Relaxed);
+    let top_lines = build_top_bar(meta, cols, scroll_off, sidebar_open);
+
+    // Composite final `rows` lines.
+    let mut frame: Vec<String> = Vec::with_capacity(rows);
+    for l in top_lines {
+        frame.push(l);
+    }
+
+    if sidebar_open {
+        let sb_lines = build_sidebar(meta, body_rows, sidebar_w);
+        let div_col = main_w + 1;
+        for r in 0..body_rows {
+            let l = main_lines.get(r).map(String::as_str).unwrap_or("");
+            let s = sb_lines.get(r).map(String::as_str).unwrap_or("");
+            frame.push(format!("{}\x1b[{}G{}│{}{}", l, div_col, t.border, RESET, s));
+        }
+    } else {
+        for l in main_lines {
+            frame.push(l);
+        }
+    }
+
+    for l in popup_lines {
+        frame.push(fit_width(&l, cols, ""));
+    }
+    let composer_start_row = frame.len();
+    for l in composer_lines {
+        frame.push(l);
+    }
+    frame.push(footer_line);
+
+    // Clamp or pad to exact `rows`.
+    frame.truncate(rows);
+    while frame.len() < rows {
+        frame.push(fit_width("", cols, ""));
+    }
+
+    // Overlay any active floating toast notification in the top-right corner below Top Bar.
+    overlay_toast_on_frame(&mut frame, cols, top_h);
+
+    // Emit row-level differential frame inside DEC synchronized output.
+    let cursor_abs_row = (composer_start_row + cursor_rel_row + 1).min(rows);
+    let cursor_abs_col = cursor_col.clamp(1, cols);
+    emit_diff_frame(&frame, rows, cols, cursor_abs_row, cursor_abs_col, true);
+}
+
+fn overlay_toast_on_frame(frame: &mut [String], cols: usize, top_h: usize) {
+    let active_msg = if let Ok(mut q) = TOAST_QUEUE.lock() {
+        q.retain(|(_, ts)| ts.elapsed() < Duration::from_millis(4500));
+        q.last().map(|(m, _)| m.clone())
+    } else {
+        None
+    };
+    let Some(msg) = active_msg else {
+        return;
+    };
+    if frame.len() <= top_h + 2 || cols < 36 {
+        return;
+    }
+    let t = theme();
+    let max_toast_w = (cols / 2).clamp(24, 52);
+    let inner = max_toast_w.saturating_sub(4);
+    let (clipped, vw) = truncate_ansi_to_width(&msg, inner);
+    let box_w = vw + 4;
+    let toast_row = format!(
+        "{}╭{}╮{}",
+        t.accent,
+        "─".repeat(box_w.saturating_sub(2)),
+        RESET
+    );
+    let toast_body = format!(
+        "{}│{} {}{}{} {}│{}",
+        t.accent, RESET, t.text, clipped, RESET, t.accent, RESET
+    );
+    let toast_bot = format!(
+        "{}╰{}╯{}",
+        t.accent,
+        "─".repeat(box_w.saturating_sub(2)),
+        RESET
+    );
+    let left_keep = cols.saturating_sub(box_w + 1);
+    for (offset, piece) in [toast_row, toast_body, toast_bot].into_iter().enumerate() {
+        let row_idx = top_h + offset;
+        if row_idx < frame.len() {
+            let (l_clip, l_w) = truncate_ansi_to_width(&frame[row_idx], left_keep);
+            let pad = left_keep.saturating_sub(l_w);
+            frame[row_idx] = format!("{}{}{}{} ", l_clip, RESET, " ".repeat(pad), piece);
+        }
+    }
+}
+
+fn build_composer(
+    meta: &FullScreenMeta,
+    c: &ComposerView<'_>,
+    cols: usize,
+) -> (Vec<String>, usize, usize) {
+    let t = theme();
+    let box_w = cols.saturating_sub(2).max(20);
+    let inner = box_w.saturating_sub(2);
+    let border_col = if c.busy_label.is_some() && !c.chars.is_empty() {
+        match c.steer_mode {
+            Some(true) => t.warning,
+            Some(false) => t.accent,
+            None => t.accent_soft,
+        }
+    } else if c.busy_label.is_some() {
+        t.accent_soft
+    } else {
+        t.border_focus
+    };
+
+    // Top border with live status, Steer/Queue intervention pill, or prompt label.
+    let top_title = if let Some(lbl) = c.busy_label {
+        const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let idx = ((c.busy_elapsed_secs.unwrap_or(0.0) * 10.0) as usize) % FRAMES.len();
+        let secs = c.busy_elapsed_secs.unwrap_or(0.0);
+        if !c.chars.is_empty() {
+            match c.steer_mode {
+                Some(true) => format!(
+                    " {}⚡ STEER{} {}· Anında araya gir (Enter: gönder · Tab: QUEUE){} ",
+                    t.warning, RESET, t.muted, RESET
+                ),
+                Some(false) => format!(
+                    " {}📥 QUEUE{} {}· Sıraya al (Enter: ekle · Tab: STEER){} ",
+                    t.accent, RESET, t.muted, RESET
+                ),
+                None => format!(
+                    " {}{} {}{} {}({:.1}s · Esc: durdur){} ",
+                    t.accent, FRAMES[idx], lbl, RESET, t.muted, secs, RESET
+                ),
+            }
+        } else {
+            format!(
+                " {}{} {}{} {}({:.1}s · Esc: durdur){} ",
+                t.accent, FRAMES[idx], lbl, RESET, t.muted, secs, RESET
+            )
+        }
+    } else if c.queued_count > 0 {
+        format!(
+            " {}❯{} {}Sırada {} mesaj{} ",
+            t.accent, RESET, t.warning, c.queued_count, RESET
+        )
+    } else {
+        format!(" {}❯{} {}Mesaj yazın{} ", t.accent, RESET, t.muted, RESET)
+    };
+    let max_title_w = inner.saturating_sub(2).max(6);
+    let (top_title_fit, top_title_w) = truncate_ansi_to_width(&top_title, max_title_w);
+    let top_fill = inner.saturating_sub(top_title_w + 1);
+    let top_border = format!(
+        " {}╭─{}{}{}{}{}╮{}",
+        border_col,
+        top_title_fit,
+        RESET,
+        border_col,
+        "─".repeat(top_fill),
+        "",
+        RESET
+    );
+
+    // Input content line(s) — up to 3 visible wrapped lines.
+    let prompt_pfx = format!(" {}❯{} ", t.accent, RESET);
+    let pfx_w = 3usize;
+    let text_avail = inner.saturating_sub(pfx_w + 1).max(8);
+
+    let (input_rows, cur_row, cur_col_in_text) = if c.chars.is_empty() {
+        let placeholder = if c.busy_label.is_some() {
+            format!("{}Yazarak yönlendirebilirsiniz...{}", t.subtle, RESET)
+        } else {
+            format!("{}Görev, /komut veya @dosya...{}", t.subtle, RESET)
+        };
+        (vec![format!("{}{}", prompt_pfx, placeholder)], 0usize, 0usize)
+    } else {
+        let mut lines_out: Vec<String> = Vec::new();
+        let mut cur_line = String::new();
+        let mut cur_w = 0usize;
+        let mut cursor_r = 0usize;
+        let mut cursor_x = 0usize;
+        for (i, &ch) in c.chars.iter().enumerate() {
+            if i == c.cursor_pos {
+                cursor_r = lines_out.len();
+                cursor_x = cur_w;
+            }
+            if ch == '\n' {
+                lines_out.push(std::mem::take(&mut cur_line));
+                cur_w = 0;
+                continue;
+            }
+            let cw = crate::ansi::char_display_width(ch);
+            if cur_w + cw > text_avail && cur_w > 0 {
+                lines_out.push(std::mem::take(&mut cur_line));
+                cur_w = 0;
+            }
+            let in_sel = c.selection.is_some_and(|(s, e)| i >= s && i < e);
+            if in_sel {
+                cur_line.push_str(t.surface_subtle);
+                cur_line.push(ch);
+                cur_line.push_str(RESET);
+                cur_line.push_str(t.composer_bg);
+            } else {
+                cur_line.push(ch);
+            }
+            cur_w += cw;
+        }
+        if c.cursor_pos >= c.chars.len() {
+            cursor_r = lines_out.len();
+            cursor_x = cur_w;
+        }
+        lines_out.push(cur_line);
+
+        // Keep at most 3 rows around the cursor so the composer stays compact.
+        let total = lines_out.len();
+        let start = if total <= 3 {
+            0
+        } else if cursor_r + 1 >= total {
+            total - 3
+        } else {
+            cursor_r.saturating_sub(1).min(total - 3)
+        };
+        let mut rendered = Vec::new();
+        for (idx, l) in lines_out.iter().enumerate().skip(start).take(3) {
+            let pfx = if idx == 0 {
+                prompt_pfx.as_str()
+            } else {
+                "   "
+            };
+            rendered.push(format!("{}{}{}{}", pfx, t.text, l, RESET));
+        }
+        (rendered, cursor_r.saturating_sub(start), cursor_x)
+    };
+
+    let mut out = Vec::with_capacity(input_rows.len() + 3);
+    out.push(fit_width(&top_border, cols, ""));
+    for r in &input_rows {
+        let inner_fit = fit_width(r, inner, t.composer_bg);
+        out.push(fit_width(
+            &format!(" {}│{}{}{}│{}", border_col, RESET, inner_fit, border_col, RESET),
+            cols,
+            "",
+        ));
+    }
+
+    // Clean, minimal bottom border — all telemetry and key hints live exclusively in the
+    // 1-row OMP status footer directly below so nothing is ever duplicated.
+    let _ = meta;
+    let bot_border = format!(" {}╰{}╯{}", border_col, "─".repeat(inner), RESET);
+    out.push(fit_width(&bot_border, cols, ""));
+
+    // Cursor sits inside `input_rows` (offset +1 for top_border), column = 1(" ") + 1("│") + pfx_w + cur_col_in_text + 1 (1-based)
+    let cursor_rel_row = 1 + cur_row;
+    let cursor_col = 2 + pfx_w + cur_col_in_text + 1;
+    (out, cursor_rel_row, cursor_col)
+}
+
+fn emit_diff_frame(
+    frame: &[String],
+    rows: usize,
+    cols: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+    show_cursor: bool,
+) {
+    let mut out = String::with_capacity(rows * 64);
+    out.push_str(SYNC_START);
+    out.push_str("\x1b[?25l\x1b[?7l");
+
+    let full_repaint = if let Ok(mut diff) = SCREEN_DIFF.lock() {
+        let resized = diff.rows != rows || diff.cols != cols || diff.prev_lines.len() != frame.len();
+        if resized {
+            out.push_str("\x1b[r\x1b[2J\x1b[3J\x1b[H");
+            for (r, line) in frame.iter().enumerate() {
+                out.push_str(&format!("\x1b[{};1H{}\x1b[0m\x1b[K", r + 1, line));
+            }
+            diff.rows = rows;
+            diff.cols = cols;
+            diff.prev_lines = frame.to_vec();
+            true
+        } else {
+            for (r, line) in frame.iter().enumerate() {
+                if diff.prev_lines[r] != *line {
+                    out.push_str(&format!("\x1b[{};1H{}\x1b[0m\x1b[K", r + 1, line));
+                    diff.prev_lines[r] = line.clone();
+                }
+            }
+            false
+        }
+    } else {
+        for (r, line) in frame.iter().enumerate() {
+            out.push_str(&format!("\x1b[{};1H{}\x1b[0m\x1b[K", r + 1, line));
+        }
+        true
+    };
+    let _ = full_repaint;
+
+    out.push_str("\x1b[?7h");
+    if show_cursor {
+        out.push_str(&format!("\x1b[{};{}H\x1b[?25h", cursor_row, cursor_col));
+    }
+    out.push_str(SYNC_END);
+    print!("{}", out);
+    let _ = io::stdout().flush();
+}
+
+/// Renders a live streaming frame from `LiveSpinner` using the cached `FullScreenMeta`.
+pub fn render_live_spinner_fullscreen(
+    label: &str,
+    elapsed_secs: f64,
+    draft_chars: &[char],
+    draft_cursor: usize,
+    queued_count: usize,
+    steer_mode: Option<bool>,
+) {
+    if !is_fullscreen_active() {
+        return;
+    }
+    let meta = META_STORE
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let composer = ComposerView {
+        chars: draft_chars,
+        cursor_pos: draft_cursor,
+        selection: None,
+        suggestions: &[],
+        suggestion_idx: None,
+        busy_label: Some(label),
+        busy_elapsed_secs: Some(elapsed_secs),
+        queued_count,
+        steer_mode,
+    };
+    render_fullscreen_frame(&meta, &composer);
+}
+
+/// Immediately repaints the full-screen viewport after non-spinner live output (e.g. tool cards
+/// emitted between spinner phases) so the bottom composer never disappears or gets overwritten.
+pub fn repaint_live_stream() {
+    if !is_fullscreen_active() {
+        return;
+    }
+    let (label, elapsed, draft_chars, draft_cursor, steer_mode) =
+        if let Ok(state) = crate::hud::SPINNER_SCREEN.lock() {
+            let lbl = if state.label.is_empty() {
+                "Çalışıyor".to_string()
+            } else {
+                state.label.clone()
+            };
+            let el = state
+                .started_at
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0);
+            (
+                lbl,
+                el,
+                state.typing_buf.clone(),
+                state.typing_cursor,
+                state.steer_mode,
+            )
+        } else {
+            ("Çalışıyor".to_string(), 0.0, Vec::new(), 0, None)
+        };
+    render_live_spinner_fullscreen(
+        &label,
+        elapsed,
+        &draft_chars,
+        draft_cursor,
+        crate::queued_message_count(),
+        steer_mode,
+    );
+}
+
+/// Renders a centered floating Approval Gate modal in Full-Screen mode and reads a single
+/// keypress (`e`/`y` = approve, `s` = sovereign, `h`/`n`/Esc/Enter/Ctrl+C = deny) without
+/// scrolling or corrupting the alternate screen buffer.
+pub fn ask_approval_modal(
+    action_title: &str,
+    detail: &str,
+    access_short_badge: &str,
+) -> Option<char> {
+    if !is_fullscreen_active() {
+        return None;
+    }
+    use std::io::Read;
+    let t = theme();
+    let (rows, cols) = term_size();
+    let modal_w = cols.saturating_sub(6).clamp(38, 76);
+    let inner = modal_w.saturating_sub(2);
+
+    let mut body: Vec<String> = Vec::new();
+    let (title_clip, _) = truncate_ansi_to_width(action_title, inner.saturating_sub(2));
+    body.push(format!(" {}{}{}{}", BOLD, t.text, title_clip, RESET));
+    body.push(String::new());
+    for line in detail.lines().take(6) {
+        let (l_clip, _) = truncate_ansi_to_width(line, inner.saturating_sub(2));
+        body.push(format!(" {}{}{}", t.muted, l_clip, RESET));
+    }
+    body.push(String::new());
+    let hint = crate::config::tr_en(
+        "[E] Evet  ·  [H] Hayır (Esc/Enter)  ·  [S] Sovereign",
+        "[Y] Yes  ·  [N] No (Esc/Enter)  ·  [S] Sovereign",
+    );
+    let (hint_clip, _) = truncate_ansi_to_width(hint, inner.saturating_sub(2));
+    body.push(format!(" {}{}{}{}", BOLD, t.warning, hint_clip, RESET));
+
+    let modal_h = body.len() + 2;
+    let top_row = rows.saturating_sub(modal_h) / 2 + 1;
+    let left_col = cols.saturating_sub(modal_w) / 2 + 1;
+
+    let clean_access = clean_badge_label(access_short_badge);
+    let hdr_txt = format!(
+        " ◆ {} ({}) ",
+        crate::config::tr_en("SPAVN ERİŞİM KAPISI", "SPAVN ACCESS GATE"),
+        clean_access
+    );
+    let (hdr_clip, hdr_w) = truncate_ansi_to_width(&hdr_txt, inner.saturating_sub(2));
+    let hdr_fill = inner.saturating_sub(hdr_w + 1);
+    suspend_mouse_tracking();
+    let mut out = String::from(SYNC_START);
+    out.push_str("\x1b[?25l\x1b[?7l");
+    out.push_str(&format!(
+        "\x1b[{};{}H{}╭─{}{}{}{}{}╮{}",
+        top_row,
+        left_col,
+        t.warning,
+        BOLD,
+        hdr_clip,
+        RESET,
+        t.warning,
+        "─".repeat(hdr_fill),
+        RESET
+    ));
+    for (idx, line) in body.iter().enumerate() {
+        let fitted = fit_width(line, inner, t.composer_bg);
+        out.push_str(&format!(
+            "\x1b[{};{}H{}│{}{}{}│{}",
+            top_row + 1 + idx,
+            left_col,
+            t.warning,
+            RESET,
+            fitted,
+            t.warning,
+            RESET
+        ));
+    }
+    out.push_str(&format!(
+        "\x1b[{};{}H{}╰{}╯{}\x1b[?7h{}",
+        top_row + 1 + body.len(),
+        left_col,
+        t.warning,
+        "─".repeat(inner),
+        RESET,
+        SYNC_END
+    ));
+    print!("{}", out);
+    let _ = io::stdout().flush();
+
+    let mut orig = crate::hud::dock::empty_termios();
+    let has_tty = unsafe { crate::hud::dock::tcgetattr(0, &mut orig) == 0 };
+    let _guard = has_tty.then(|| crate::hud::dock::TermiosGuard(orig));
+    if has_tty {
+        crate::hud::dock::enter_raw_mode(&orig, 1);
+    }
+    let mut buf = [0u8; 32];
+    let choice = loop {
+        match io::stdin().read(&mut buf) {
+            Ok(0) | Err(_) => break 'h',
+            Ok(n) => {
+                // Ignore multi-byte escape sequences (e.g. residual SGR mouse or arrow keys)
+                // so a stray mouse wheel tick never silently denies an approval prompt.
+                if n > 1 && buf[0] == 27 {
+                    continue;
+                }
+                match buf[0] {
+                    b'e' | b'E' | b'y' | b'Y' => break 'e',
+                    b's' | b'S' => break 's',
+                    b'h' | b'H' | b'n' | b'N' | b'\r' | b'\n' | 27 | 3 => break 'h',
+                    _ => continue,
+                }
+            }
+        }
+    };
+    drop(_guard);
+    resume_mouse_tracking();
+    invalidate_screen_diff();
+    repaint_live_stream();
+    Some(choice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sgr_mouse_wheel_up_and_down() {
+        assert_eq!(parse_sgr_mouse_wheel(b"\x1b[<64;42;12M"), Some((12, -3)));
+        assert_eq!(parse_sgr_mouse_wheel(b"\x1b[<65;10;5M"), Some((11, 3)));
+        assert_eq!(parse_sgr_mouse_wheel(b"\x1b[<0;10;5M"), Some((10, 0)));
+        assert_eq!(parse_sgr_mouse_wheel(b"\x1b[A"), None);
+    }
+
+    #[test]
+    fn wrap_ansi_line_preserves_color_and_bounds_width() {
+        let styled = "\x1b[38;2;110;212;255mhello world from spavn fullscreen tui\x1b[0m";
+        let wrapped = wrap_ansi_line(styled, 16);
+        assert!(wrapped.len() >= 3);
+        for line in &wrapped {
+            assert!(
+                visible_width(line) <= 16,
+                "wrapped line exceeded width: {:?}",
+                line
+            );
+        }
+        assert!(wrapped[1].contains("\x1b[38;2;110;212;255m"));
+    }
+
+    #[test]
+    fn welcome_canvas_fits_exact_viewport_dimensions() {
+        let meta = FullScreenMeta {
+            model_key: "gemini-4-neon-medium".into(),
+            access_badge: "AUTO".into(),
+            phase_badge: "CODE".into(),
+            default_host: "local".into(),
+            cwd: "/tmp/demo".into(),
+            ..Default::default()
+        };
+        let wide = build_welcome_canvas(&meta, 100, 24);
+        assert_eq!(wide.len(), 24);
+        let narrow = build_welcome_canvas(&meta, 50, 18);
+        assert_eq!(narrow.len(), 18);
+    }
+
+    #[test]
+    fn sidebar_fits_exact_body_rows_and_width() {
+        let meta = FullScreenMeta {
+            model_key: "test-model".into(),
+            access_badge: "AUTO".into(),
+            phase_badge: "CODE".into(),
+            default_host: "local".into(),
+            ..Default::default()
+        };
+        let sb = build_sidebar(&meta, 20, SIDEBAR_WIDTH);
+        assert_eq!(sb.len(), 20);
+        for row in &sb {
+            assert_eq!(visible_width(row), SIDEBAR_WIDTH);
+        }
+    }
+
+    #[test]
+    fn top_bar_fits_exact_columns() {
+        let meta = FullScreenMeta {
+            model_key: "gemini-4-neon-medium".into(),
+            access_badge: "AUTO".into(),
+            phase_badge: "CODE".into(),
+            cwd: "/tmp/spavn-cli".into(),
+            ..Default::default()
+        };
+        let top = build_top_bar(&meta, 110, 0, true);
+        assert_eq!(top.len(), 2);
+        assert_eq!(visible_width(&top[0]), 110);
+        assert_eq!(visible_width(&top[1]), 110);
+    }
+
+    #[test]
+    fn parse_sgr_mouse_event_detects_left_click_and_wheel() {
+        assert_eq!(
+            parse_sgr_mouse_event(b"\x1b[<0;108;1M"),
+            Some((11, SgrMouseEvent::LeftClick { col: 108, row: 1 }))
+        );
+        assert_eq!(
+            parse_sgr_mouse_event(b"\x1b[<0;108;1m"),
+            Some((11, SgrMouseEvent::Other))
+        );
+        assert_eq!(
+            parse_sgr_mouse_event(b"\x1b[<64;10;5M"),
+            Some((11, SgrMouseEvent::Wheel(-3)))
+        );
+    }
+
+    #[test]
+    fn sparkline_renders_bounded_unicode_bars() {
+        let s = render_sparkline(&[10.0, 25.0, 50.0, 40.0, 80.0]);
+        assert_eq!(s.chars().count(), 5);
+        assert_eq!(s.chars().next(), Some('▁'));
+        assert_eq!(s.chars().last(), Some('█'));
+        assert!(render_sparkline(&[]).is_empty());
+    }
+
+    #[test]
+    fn compact_telemetry_bar_fits_narrow_widths() {
+        let meta = FullScreenMeta {
+            model_key: "gemini-4-neon-medium".into(),
+            access_badge: "AUTO".into(),
+            phase_badge: "CODE".into(),
+            default_host: "local".into(),
+            quota_badge: "quota 82%".into(),
+            ..Default::default()
+        };
+        for w in [50usize, 72, 92] {
+            let line = build_compact_telemetry_bar(&meta, w);
+            assert_eq!(visible_width(&line), w);
+        }
+    }
+
+    #[test]
+    fn composer_truncates_overlong_busy_label_and_shows_steer_pill() {
+        let meta = FullScreenMeta {
+            access_badge: "AUTO".into(),
+            phase_badge: "CODE".into(),
+            ..Default::default()
+        };
+        let draft: Vec<char> = "durdur şunu".chars().collect();
+        let view = ComposerView {
+            chars: &draft,
+            cursor_pos: draft.len(),
+            selection: None,
+            suggestions: &[],
+            suggestion_idx: None,
+            busy_label: Some("⚡ read /very/long/path/to/some/deeply/nested/file.rs · hazırlanıyor (999 B)"),
+            busy_elapsed_secs: Some(3.2),
+            queued_count: 0,
+            steer_mode: Some(true),
+        };
+        let (lines, _, _) = build_composer(&meta, &view, 70);
+        for l in &lines {
+            assert_eq!(visible_width(l), 70);
+        }
+        assert!(lines[0].contains("STEER"));
+    }
+
+    #[test]
+    fn wrap_ansi_line_breaks_at_word_boundaries() {
+        let s = "Merhaba Efendim paneli pırıl pırıl oturmuş durumda";
+        let wrapped = wrap_ansi_line(s, 22);
+        assert!(wrapped.len() >= 2);
+        for l in &wrapped {
+            assert!(visible_width(l) <= 22);
+        }
+        // Must not slice "paneli" mid-word.
+        let clean0 = crate::hud::toolcard::sanitize(&wrapped[0]);
+        assert!(!clean0.ends_with("pa"));
+        assert!(wrapped.iter().any(|l| l.contains("paneli")));
+    }
+}

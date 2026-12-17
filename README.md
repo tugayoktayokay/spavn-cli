@@ -10,10 +10,11 @@
   <a href="https://github.com/tugayoktayokay/spavn-cli/releases/latest">
     <img src="https://img.shields.io/github/v/release/tugayoktayokay/spavn-cli?style=for-the-badge&color=7c5cff&label=Release" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/Rust-1.80%2B-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.80+" />
+  <img src="https://img.shields.io/badge/Rust-1.81%2B-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.81+" />
+  <img src="https://img.shields.io/badge/TUI-Full--Screen%20TrueColor-8b5cf6?style=for-the-badge" alt="Full-Screen TrueColor TUI" />
   <img src="https://img.shields.io/badge/Startup-59ms-06b6d4?style=for-the-badge" alt="59ms Startup" />
   <a href="#development">
-    <img src="https://img.shields.io/badge/Tests-426%20passing-10b981?style=for-the-badge" alt="426 Passing Tests" />
+    <img src="https://img.shields.io/badge/Tests-712%20passing-10b981?style=for-the-badge" alt="712 Passing Tests" />
   </a>
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-334155?style=for-the-badge" alt="Platforms" />
   <a href="LICENSE">
@@ -22,11 +23,13 @@
 </p>
 
 <h3>
-  The terminal-native coding agent that ships as one Rust binary — zero async runtime, three direct crates, instant 59 ms startup.
+  The terminal-native coding agent that ships as one Rust binary — zero async runtime, 60fps TrueColor Full-Screen TUI, instant 59 ms startup.
 </h3>
 
 <p>
   <a href="#-install"><b>⚡ Quick Install</b></a>
+  &nbsp;·&nbsp;
+  <a href="#-full-screen-app-tui"><b>🖥️ Full-Screen TUI</b></a>
   &nbsp;·&nbsp;
   <a href="https://spavn.dev/docs/"><b>📖 Docs</b></a>
   &nbsp;·&nbsp;
@@ -55,7 +58,7 @@ $ spavn "refactor the spill module, then run the suite"
 
 <div align="center">
 
-**[Docs](https://spavn.dev/docs/)** · **[Screenshots](#-screenshots)** · **[Why](#-why-another-coding-agent)** · **[Harness Intelligence](#-autonomous-harness-intelligence)** · **[Install](#-install)** · **[First run](#-first-run)** · **[Tools](#-the-tool-surface)** · **[Desktop bridge](#-desktop-bridge-not-shipped-yet)** · **[Slash commands](#-slash-commands)** · **[Security](#-permissions-and-path-policy)** · **[Architecture](#-architecture)**
+**[Docs](https://spavn.dev/docs/)** · **[Full-Screen TUI](#-full-screen-app-tui)** · **[Screenshots](#-screenshots)** · **[Why](#-why-another-coding-agent)** · **[Harness Intelligence](#-autonomous-harness-intelligence)** · **[Install](#-install)** · **[First run](#-first-run)** · **[Tools](#-the-tool-surface)** · **[Slash commands](#-slash-commands)** · **[Security](#-permissions-and-path-policy)** · **[Architecture](#-architecture)**
 
 </div>
 
@@ -68,6 +71,7 @@ $ spavn "refactor the spill module, then run the suite"
 
 | Section | What is inside |
 | :--- | :--- |
+| [🖥️ Full-Screen App TUI](#-full-screen-app-tui) | Zero-flicker 60fps compositor, single-source OMP-style footer, `Ctrl+B` telemetry sidebar, `Ctrl+K` palette, centered modals, 6 TrueColor themes |
 | [🖼️ Screenshots](#-screenshots) | Live animated PTY GIFs (`read` → `edit` → `unittest`, `/` palette, `/model`, `/diff`), HUD dock, `/bench`, `/fleet` |
 | [🎯 Why another coding agent](#-why-another-coding-agent) | The four bets behind the design |
 | [🧠 Autonomous harness intelligence](#-autonomous-harness-intelligence) | Zero-Stop compiler gate, signature map, fuzzy self-heal edits, stale-file guard |
@@ -89,6 +93,53 @@ $ spavn "refactor the spill module, then run the suite"
 | [📄 License](#-license) | MIT |
 
 </details>
+
+---
+
+## 🖥️ Full-Screen App TUI
+
+SPAVN renders as a cohesive, tear-free full-screen terminal application powered by DEC synchronized output (`\x1b[?2026h/l`) and a row-level diff engine — only changed rows emit bytes, keeping streaming, scrolling, and tool cards smooth at 60fps with zero flicker.
+
+```text
+┌─ ◆ SPAVN │ spavn-cli ⎇ main *2 ─────────────────────────── gemini-4-neon-medium │ ▢ ─┐
+│                                                                                       │
+│   Full-width responsive transcript (edge-to-edge tables, minimal code blocks,         │
+│   word-wrap with hanging indent, headless user bubbles, cached markdown rendering)    │
+│                                                                                       │
+│   Press Ctrl+B (or click ▢) to toggle the right Telemetry Sidebar:                    │
+│     • CONTEXT progress bar + token count + live tok/s Sparkline (▁▂▃▅▇)              │
+│     • TASKS live progress · SESSION metadata · Git CHANGES radar (+add -del) · KEYS   │
+│                                                                                       │
+│ ╭─ ❯ Mesaj yazın (or live ⚡ STEER / 📥 QUEUE intervention while streaming) ────────╮ │
+│ │ ❯ Görev, /komut veya @dosya...                                                    │ │
+│ ╰───────────────────────────────────────────────────────────────────────────────────╯ │
+└─ AUTO · CODE │ ▸ 2/5 görev ───────── ▁▃▅▇ 143 t/s │ 113k/1M 11% │ ⇧Tab · Ctrl+K · ▢ ─┘
+```
+
+### Design highlights
+
+| Capability | Details |
+| :--- | :--- |
+| **Zero-Duplication Layout** | Identity (`◆ SPAVN`, workspace, git branch, active model) stays in the fixed Top Bar; all live telemetry (`mode · phase`, tasks, throughput sparkline, context tokens/%, key hints) lives exclusively in the single-row Status Footer below the composer. |
+| **Responsive Edge-to-Edge Content** | Single-column full-width transcript by default. Markdown tables expand proportionally to fill the pane width, code fences render with lightweight syntax highlighting, and wrapped lists preserve hanging indents without ever slicing words mid-word. |
+| **Collapsible Telemetry Sidebar (`Ctrl+B`)** | On-demand 32-column right rail featuring a TrueColor context bar, live `tok/s` Unicode sparkline (`▁▂▃▄▅▆▇█`), active task checklist, live `git diff --numstat` changes radar, and keybinding card — pinned with absolute column anchors so wide glyphs never shift borders. |
+| **Centered Floating Modals** | Sensitive command approvals (`TerminalApprover`) open a centered modal dialog with instant single-key actions (`E`/`Y` approve · `H`/`N`/`Esc` deny · `S` sovereign). `/model`, `/resume`, and `Ctrl+K` pickers float centered and restore the frame cleanly on exit. |
+| **Live `STEER` / `QUEUE` Composer** | Keep typing while the agent is working: the composer border shifts color and displays `⚡ STEER` (interrupt & redirect immediately) or `📥 QUEUE` (run after the current turn), toggleable with `Tab`. |
+| **Floating Toasts & Mouse Support** | Short confirmations (`Ctrl+T` compact mode, `/theme`, `/copy`) appear as 4.5s top-right floating toasts instead of cluttering the transcript. Supports SGR mouse wheel scrolling and click targets on the Top Bar (`◧/▢` sidebar toggle, scroll-to-bottom pill). |
+| **6 TrueColor Themes (`/theme`)** | `obsidian` (default), `tokyo`, `catppuccin`, `vesper`, `light`, and `minimal` — with automatic ANSI-256 and `NO_COLOR` fallbacks. Prefer classic scrollback? Set `SPAVN_TUI_MODE=inline`. |
+
+### Keyboard shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+K` | Open Global Command Palette (fuzzy search across all commands when input is empty) |
+| `Ctrl+B` | Toggle right Telemetry Sidebar (`CONTEXT`, `Sparkline`, `TASKS`, `CHANGES`, `KEYS`) |
+| `Ctrl+T` | Toggle compact / expanded tool cards |
+| `Shift+Tab` | Cycle access / phase mode |
+| `Tab` *(while busy)* | Switch mid-turn input between `⚡ STEER` and `📥 QUEUE` |
+| `PgUp` / `PgDn` / `Mouse Wheel` | Scroll transcript history (`End` or click scroll pill to jump to bottom) |
+| `Ctrl+Y` | Copy last clean assistant output to clipboard |
+| `Esc` | Interrupt active turn or dismiss modal / suggestion popup |
 
 ---
 
@@ -140,23 +191,20 @@ Keyboard-first menus render inline without leaving your scrollback or losing inp
 | **Session-scoped `/model`** | Switches between local GPUs (`llama-swap`, `llama.cpp`, Ollama) and **30 BYOK cloud providers**. Model changes stay isolated to the current terminal session, seed `~/.spavn/last_model` for the next new terminal, and write `config.json` atomically (`0600` temp + rename under lockfile). |
 | **Inline `/diff`** | Renders syntax-colored working-tree diffs directly inside the TUI so every agent edit can be audited in two keystrokes before committing. |
 
-### The dock, live
+### The status footer & sidebar, live
 
 <img src="https://raw.githubusercontent.com/tugayoktayokay/spavn-cli/main/assets/shots/spavn-hero-tui.png" alt="SPAVN TUI: dock, streaming answer, tool cards" width="100%">
 
-The bottom dock is a live status bar, not decoration:
+Every surface in the Full-Screen TUI has a single source of truth with zero duplicated status labels:
 
-| Segment | Reads | Source of truth |
+| Zone | Displays | Source of truth |
 | :--- | :--- | :--- |
-| `⚡ SPAVN` | Product mark | static |
-| `SPAVN` / `⌁` | Current model key | `default_model`, `/model` |
-| `🎯 AUTO` … `🧹 REFACTOR` | Active role | `role` prompt or `/role` |
-| `📐 PLAN` / `💻 CODE` | Active phase | `/plan`, `/code` |
-| `🔒` `⚡` `🔥` | Access mode | `/access` |
-| `🟢 ONLINE (38ms)` | Host reachability + RTT | `/host` probe |
-| token / context bar | Estimated context pressure | session accounting |
+| **Top Bar** | `◆ SPAVN`, workspace & git branch (`*dirty`), active model pill, `◧/▢` panel toggle | `cwd`, `git`, `default_model` / `/model` |
+| **Status Footer** | `AUTO · CODE`, `@host`, `▸ done/total` tasks, `▁▃▅▇ t/s` sparkline, `used/max %`, key hints | session accounting & turn telemetry |
+| **Telemetry Sidebar (`Ctrl+B`)** | Context progress bar, `tok/s` sparkline, task list, live `git diff` changes radar, keybindings | `USED_CONTEXT_TOKENS`, `todo`, `git diff --numstat` |
+| **Floating Composer** | Multi-line input with `/` & `@` overlay popup, live `⚡ STEER` / `📥 QUEUE` border pill | interactive input & turn state |
 
-Streaming answers render inline; tool calls collapse into **tool cards** with a one-line verdict (`✓ 312 ms`), so a 40-step session stays readable.
+Streaming answers render cleanly inside the viewport; tool calls collapse into **tool cards** with a one-line verdict (`✓ 312 ms`), so a 40-step session stays readable.
 
 ### `/model` — BYOK cloud plus local workstations
 
@@ -164,11 +212,11 @@ Streaming answers render inline; tool calls collapse into **tool cards** with a 
 
 One picker for four sources, resolved in this order: **local models → BYOK credits → provider catalog → free tier**. `byokCatalog: false` drops the built-in catalog entirely and runs the list from your own `providers`.
 
-### `/bench` and `/fleet`
+### Global Command Palette (`Ctrl+K`), `/bench` and `/fleet`
 
-<img src="https://raw.githubusercontent.com/tugayoktayokay/spavn-cli/main/assets/shots/spavn-bench-fleet.png" alt="SPAVN /bench tournament and /fleet host panel" width="100%">
+<img src="https://raw.githubusercontent.com/tugayoktayokay/spavn-cli/main/assets/shots/spavn-bench-fleet.png" alt="SPAVN v0.3.4 Global Command Palette (Ctrl+K) centered modal" width="100%">
 
-`/bench` runs the same prompt across every candidate model and prints PASS / FAIL per tool-call format — `JSON`, `⚠️ NO TOOL CALL`, `⚠️ MALFORMED`. A model that looks fine on paper fails exactly here. `/fleet` probes each host in `hosts[]` (`ssh -o ConnectTimeout=3` for remote targets) and prints reachability with round-trip latency (`🟢 ONLINE (38ms)`) plus the host's uptime line.
+Press `Ctrl+K` on an empty prompt to open the centered fuzzy command palette across all built-in actions. `/bench` runs the same prompt across every candidate model and prints PASS / FAIL per tool-call format — `JSON`, `⚠️ NO TOOL CALL`, `⚠️ MALFORMED`. `/fleet` probes each host in `hosts[]` (`ssh -o ConnectTimeout=3` for remote targets) and prints reachability with round-trip latency (`🟢 ONLINE (38ms)`) plus the host's uptime line.
 
 ---
 
@@ -421,6 +469,7 @@ Streamable-HTTP servers use `url` instead of `command`. Stdio servers get a scru
 | `/code` | `/act` | Unlock writes |
 | `/role` | — | `auto`, `coder`, `research`, `reviewer`, `security`, `test`, `docs`, `refactor` |
 | `/think` | — | Toggle reasoning stream |
+| `/theme` | — | Switch TrueColor TUI theme (`obsidian`, `tokyo`, `catppuccin`, `vesper`, `light`, `minimal`) |
 | `/recap` | — | Idle recap summary; `on` / `off` / `toggle` |
 | `/todo` | `/tasks` | Live task list; interactive ↑/↓ picker on `/todo done`, `clear` |
 | `/queue` | `/qlist`, `/qedit` | Inspect / edit queued prompts |
@@ -633,6 +682,8 @@ Fetched pages are cut at 10,000 characters for a cloud model — every extra tok
 | Variable | Effect |
 | :--- | :--- |
 | `SPAVN_MODEL` | Default model key. |
+| `SPAVN_TUI_MODE` | `fullscreen` (default) or `inline` / `classic` to disable the alternate-screen compositor. |
+| `SPAVN_THEME` | TrueColor palette (`obsidian`, `tokyo`, `catppuccin`, `vesper`, `light`, `minimal`). |
 | `SPAVN_LANG` | Initial UI language (`tr` / `en`). |
 | `SPAVN_HOME` | Config/state root instead of `~/.spavn`. |
 | `SPAVN_SHELL` | Shell used for `bash` tool invocations. |

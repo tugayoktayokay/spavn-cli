@@ -17,7 +17,7 @@
 //! ╰─ ✓ 39 lines · 14ms
 //! ```
 
-use crate::ansi::{DIM, GREEN, RED, RESET, YELLOW};
+use crate::ansi::{DIM, GREEN, RED, RESET};
 
 /// Body rows a card may spend before the middle is elided.
 pub const BODY_MAX_ROWS: usize = 8;
@@ -570,11 +570,67 @@ pub fn style_body_row(row: &str) -> String {
     }
 }
 
+/// Position of a tool card inside a single-tool or parallel multi-tool batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreePos {
+    Standalone,
+    First,
+    Middle,
+    Last,
+}
+
+impl TreePos {
+    pub fn from_batch(index: usize, total: usize) -> Self {
+        if total <= 1 {
+            Self::Standalone
+        } else if index == 0 {
+            Self::First
+        } else if index + 1 >= total {
+            Self::Last
+        } else {
+            Self::Middle
+        }
+    }
+}
+
+/// Subtle batch header printed once above a parallel multi-tool group.
+pub fn batch_header(total: usize) -> String {
+    let t = crate::hud::theme();
+    format!(
+        "{}╭─{} {}{} tools{}",
+        t.border, RESET, t.muted, total, RESET
+    )
+}
+
+/// Theme-aligned header prefix for a tool card, using tree branches (`├─` / `└─`) when grouped.
+pub fn header_prefix(tool_name: &str, pos: TreePos) -> String {
+    let t = crate::hud::theme();
+    let branch = match pos {
+        TreePos::Standalone => "╭─",
+        TreePos::First | TreePos::Middle => "├─",
+        TreePos::Last => "└─",
+    };
+    format!(
+        "{}{}{} {}▸{} \x1b[1m{}{}\x1b[0m {}",
+        t.border, branch, RESET, t.accent, RESET, t.text, tool_name, t.muted
+    )
+}
+
 /// Prefixes a row with the `│ ` rail, truncating it to `cols` printable cells first.
 pub fn rail_row(row: &str, cols: usize) -> String {
+    rail_row_in_tree(row, cols, TreePos::Standalone)
+}
+
+/// Prefixes a row with a tree-aware rail (`│  ` inside a parallel batch, `│ ` standalone).
+pub fn rail_row_in_tree(row: &str, cols: usize, pos: TreePos) -> String {
+    let t = crate::hud::theme();
     let styled = style_body_row(row);
-    let (trunc, _) = crate::ansi::truncate_ansi_to_width(&styled, cols.saturating_sub(4).max(8));
-    format!("{}│{} {}", DIM, RESET, trunc)
+    let (prefix, pad) = match pos {
+        TreePos::First | TreePos::Middle => (format!("{}│ │{} ", t.border, RESET), 6),
+        TreePos::Standalone | TreePos::Last => (format!("{}│{} ", t.border, RESET), 4),
+    };
+    let (trunc, _) = crate::ansi::truncate_ansi_to_width(&styled, cols.saturating_sub(pad).max(8));
+    format!("{}{}", prefix, trunc)
 }
 
 /// True for the `…`/`⋯` markers that stand in for rows a card could not show.
@@ -733,12 +789,38 @@ pub fn numbered_diff_rows_at(rows: &[String], cols: usize, hunk_starts: &[usize]
         .collect()
 }
 
+/// Formats wall-clock duration concisely (`14ms`, `1.4s`, `2m 05s`).
+pub fn format_duration_ms(millis: u128) -> String {
+    if millis < 1_000 {
+        format!("{}ms", millis)
+    } else if millis < 60_000 {
+        format!("{:.1}s", (millis as f64) / 1_000.0)
+    } else {
+        let total_s = millis / 1_000;
+        let mins = total_s / 60;
+        let secs = total_s % 60;
+        format!("{}m {:02}s", mins, secs)
+    }
+}
+
 /// Compact footer: status mark, line count, wall time and an optional note.
 pub fn footer_line(ok: bool, preview: &str, lines: usize, millis: u128) -> String {
+    footer_line_in_tree(ok, preview, lines, millis, TreePos::Standalone)
+}
+
+/// Tree-aware compact footer (`│ ╰─` for non-final parallel siblings, `╰─` for standalone/last).
+pub fn footer_line_in_tree(
+    ok: bool,
+    preview: &str,
+    lines: usize,
+    millis: u128,
+    pos: TreePos,
+) -> String {
+    let t = crate::hud::theme();
     let mark = if ok {
-        format!("{}✓{}", GREEN, YELLOW)
+        format!("{}✓{}", t.success, RESET)
     } else {
-        format!("{}✗{}", RED, YELLOW)
+        format!("{}✗{}", t.error, RESET)
     };
     let lines = lines.max(1);
     let count = if lines == 1 {
@@ -751,9 +833,20 @@ pub fn footer_line(ok: bool, preview: &str, lines: usize, millis: u128) -> Strin
     } else {
         format!("{} · {}", preview, count)
     };
+    let joint = match pos {
+        TreePos::First | TreePos::Middle => "│ ╰─",
+        TreePos::Standalone | TreePos::Last => "╰─",
+    };
     format!(
-        "{}╰─ {} {}{} · {}ms{}",
-        YELLOW, mark, DIM, body, millis, RESET
+        "{}{}{} {} {}{} · {}{}",
+        t.border,
+        joint,
+        RESET,
+        mark,
+        t.muted,
+        body,
+        format_duration_ms(millis),
+        RESET
     )
 }
 
@@ -857,7 +950,7 @@ mod tests {
         let long = "x".repeat(400);
         let line = rail_row(&long, 40);
         assert!(visible_width(&line) <= 40, "{}", visible_width(&line));
-        assert!(line.starts_with(&format!("{}│", DIM)));
+        assert!(line.starts_with(&format!("{}│", crate::hud::theme().border)));
     }
 
     #[test]
@@ -873,6 +966,9 @@ mod tests {
         let bad = footer_line(false, "", 1, 3);
         assert!(bad.contains('✗') && bad.contains("1 line"));
         assert!(!footer_line(false, "", 1, 3).contains("1 lines"));
+        assert_eq!(format_duration_ms(14), "14ms");
+        assert_eq!(format_duration_ms(1_460), "1.5s");
+        assert_eq!(format_duration_ms(125_000), "2m 05s");
     }
 
     #[test]
@@ -985,5 +1081,21 @@ mod tests {
             "truncated OSC 8 link must auto-close: {:?}",
             trunc
         );
+    }
+
+    #[test]
+    fn parallel_tool_tree_positions_and_connectors_render_cleanly() {
+        assert_eq!(TreePos::from_batch(0, 1), TreePos::Standalone);
+        assert_eq!(TreePos::from_batch(0, 3), TreePos::First);
+        assert_eq!(TreePos::from_batch(1, 3), TreePos::Middle);
+        assert_eq!(TreePos::from_batch(2, 3), TreePos::Last);
+
+        assert!(batch_header(3).contains("3 tools"));
+        assert!(header_prefix("read", TreePos::Standalone).contains("╭─"));
+        assert!(header_prefix("read", TreePos::First).contains("├─"));
+        assert!(header_prefix("read", TreePos::Last).contains("└─"));
+        assert!(rail_row_in_tree("hello", 40, TreePos::First).contains("│ │"));
+        assert!(footer_line_in_tree(true, "", 2, 12, TreePos::Middle).contains("│ ╰─"));
+        assert!(footer_line_in_tree(true, "", 2, 12, TreePos::Last).contains("╰─"));
     }
 }

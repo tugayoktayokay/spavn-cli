@@ -57,6 +57,27 @@ impl Approver for TerminalApprover {
         // The window may be behind another one while the gate waits: the title glyph is the only
         // cue that a decision is blocking the turn.
         crate::hud::set_title_state(crate::hud::TitleState::Attention);
+        if crate::hud::is_fullscreen_active() {
+            let safe_title = crate::tools::gate_safe(action_title);
+            let safe_detail = detail
+                .lines()
+                .take(6)
+                .map(crate::tools::gate_safe)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let choice = crate::hud::fullscreen::ask_approval_modal(
+                &safe_title,
+                &safe_detail,
+                access.short_badge(),
+            );
+            crate::hud::set_title_state(crate::hud::TitleState::Working);
+            crate::hud::resume_active_spinner();
+            return match choice {
+                Some('s') => ApprovalAnswer::Sovereign,
+                Some('e') => ApprovalAnswer::Approve,
+                _ => ApprovalAnswer::Deny,
+            };
+        }
         println!(
             "\n{}╭─ 🛡️  {} ({}){}",
             YELLOW,
@@ -115,7 +136,7 @@ impl Approver for TerminalApprover {
     }
 
     fn notice(&self, message: &str) {
-        println!("{}🔥 {}{}", GREEN, message, RESET);
+        crate::hud::emit_line(&format!("{}🔥 {}{}", GREEN, message, RESET));
     }
 }
 

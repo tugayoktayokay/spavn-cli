@@ -209,6 +209,7 @@ mod tests {
 
     #[test]
     fn checkpoint_and_rewind_restore_workspace() {
+        let _env_guard = crate::test_support::lock_env();
         let root = std::env::temp_dir().join(format!(
             "spavn-cp-{}-{}",
             std::process::id(),

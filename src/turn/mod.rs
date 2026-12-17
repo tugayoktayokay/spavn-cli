@@ -28,6 +28,18 @@ use spavn::{hud, tools};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
+/// Route every turn-loop `println!` through `hud::emit_line` so Full-Screen TUI mode
+/// captures tool cards and status notices cleanly into the live viewport without ever
+/// writing raw stdout lines over the floating bottom composer.
+macro_rules! println {
+    () => {
+        spavn::hud::emit_line("")
+    };
+    ($($arg:tt)*) => {
+        spavn::hud::emit_line(&format!($($arg)*))
+    };
+}
+
 pub(crate) const CYAN: &str = "\x1b[36m";
 pub(crate) const DIM: &str = "\x1b[2m";
 pub(crate) const BOLD: &str = "\x1b[1m";
@@ -966,7 +978,12 @@ pub(crate) fn run_agent_turn(
                 }
             }
             let mut loop_guard_stopped = false;
+            let total_tool_calls = tool_calls.len();
+            if !quiet && total_tool_calls > 1 {
+                println!("{}", hud::toolcard::batch_header(total_tool_calls));
+            }
             for (idx, tc) in tool_calls.into_iter().enumerate() {
+                let tree_pos = hud::toolcard::TreePos::from_batch(idx, total_tool_calls);
                 let tool_name = tc.function.name.trim().to_string();
                 let raw_args = &tc.function.arguments;
                 let call_sig = canonical_tool_call_sig(&tool_name, raw_args);
@@ -1186,7 +1203,7 @@ pub(crate) fn run_agent_turn(
                     let head_w = cols.saturating_sub(2).max(20);
                     // Cut the middle of the summary, not its tail: `cd <path> && <cmd>` is the
                     // common shape and the command at the end is the informative half.
-                    let prefix = format!("{}╭─ ⚡ {}{}{} {}", YELLOW, BOLD, tool_name, RESET, DIM);
+                    let prefix = hud::toolcard::header_prefix(&tool_name, tree_pos);
                     let budget = head_w.saturating_sub(visible_width(&prefix)).max(8);
                     let (shown, used) = truncate_ansi_to_width_middle(&summary, budget);
                     let shown = if ctx.default_host == "local"
@@ -1197,6 +1214,8 @@ pub(crate) fn run_agent_turn(
                                 .ok()
                                 .and_then(|v| {
                                     v.get("path")
+                                        .or_else(|| v.get("file_path"))
+                                        .or_else(|| v.get("file"))
                                         .and_then(|s| s.as_str())
                                         .map(|s| s.to_string())
                                 })
@@ -1513,7 +1532,7 @@ pub(crate) fn run_agent_turn(
                     // head+tail slice of the output for everything else.
                     let is_diff_body =
                         !is_err_tool && matches!(tool_name.as_str(), "edit" | "write");
-                    let body = if is_err_tool {
+                    let body = if is_err_tool || hud::compact_tool_cards() {
                         Vec::new()
                     } else if is_diff_body {
                         if !pre_change_rows.is_empty() {
@@ -1546,10 +1565,10 @@ pub(crate) fn run_agent_turn(
                         }
                     } else {
                         for row in &body {
-                            println!("{}", hud::toolcard::rail_row(row, full_w));
+                            println!("{}", hud::toolcard::rail_row_in_tree(row, full_w, tree_pos));
                         }
                     }
-                    let raw_footer = hud::toolcard::footer_line(
+                    let raw_footer = hud::toolcard::footer_line_in_tree(
                         !is_err_tool,
                         // Only echo the output when the body is empty: otherwise the preview
                         // would just repeat the first rail row the reader already sees.
@@ -1564,6 +1583,7 @@ pub(crate) fn run_agent_turn(
                             tool_output.lines().count()
                         },
                         tool_ms,
+                        tree_pos,
                     );
                     let (trunc_footer, _) = truncate_ansi_to_width(&raw_footer, full_w);
                     println!("{}", trunc_footer);
