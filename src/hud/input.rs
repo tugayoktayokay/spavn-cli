@@ -131,17 +131,27 @@ pub fn read_bottom_dock_input(
             }
         }
 
+        // OMP-style live auto-update state transition: repaint the welcome banner cleanly.
+        if crate::update::take_auto_update_dirty() {
+            needs_redraw = true;
+        }
+
         // A finished update check parks its notice here; the dock is erased first so the advice
         // lands on a clean line instead of inside the prompt box.
         if let Some(info) = crate::update::take_pending_notice() {
-            erase_inline_dock(prev_top_w, prev_cursor_col);
-            print!("\n\r");
-            prev_top_w = None;
-            prev_cursor_col = 1;
-            render_update_notice(&info);
-            print!("\n\n\n\x1b[999B");
-            let _ = io::stdout().flush();
-            needs_redraw = true;
+            if super::fullscreen::is_fullscreen_active() {
+                render_update_notice(&info);
+                needs_redraw = true;
+            } else {
+                erase_inline_dock(prev_top_w, prev_cursor_col);
+                print!("\n\r");
+                prev_top_w = None;
+                prev_cursor_col = 1;
+                render_update_notice(&info);
+                print!("\n\n\n\x1b[999B");
+                let _ = io::stdout().flush();
+                needs_redraw = true;
+            }
         }
 
         let mut buf: String = chars.iter().collect();

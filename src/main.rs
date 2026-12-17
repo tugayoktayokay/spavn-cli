@@ -302,9 +302,32 @@ fn main() {
                 return;
             }
             "update" | "upgrade" if i == 0 => {
-                // `load_user_config()` upgrade çekirdeğinde tetiklenip dili config.json'dan
-                // ezer; headless dalında dil OS'tan gelir, bu yüzden çıktıdan önce kesiyoruz.
-                let outcome = spavn::update::upgrade_installed_binary();
+                let mut force = false;
+                let mut check_only = false;
+                for flag in args.iter().skip(1) {
+                    match flag.as_str() {
+                        "-f" | "--force" => force = true,
+                        "-c" | "--check" => check_only = true,
+                        "-h" | "--help" => {
+                            println!(
+                                "Check for and install SPAVN updates\n\n\
+                                 USAGE\n  $ spavn update [FLAGS]\n\n\
+                                 FLAGS\n\
+                                   -c, --check    Check for updates without installing\n\
+                                   -f, --force    Force reinstall even if already up to date"
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                spavn::config::set_lang_en(spavn::config::detect_os_lang_en());
+                println!(
+                    "{}: {}",
+                    tr_en("Mevcut sürüm", "Current version"),
+                    env!("CARGO_PKG_VERSION")
+                );
+                let outcome = spavn::update::upgrade_installed_binary_with_opts(force, check_only);
                 spavn::config::set_lang_en(spavn::config::detect_os_lang_en());
                 match outcome {
                     spavn::update::UpgradeOutcome::UpToDate => println!(
@@ -315,6 +338,22 @@ fn main() {
                             "up to date — no newer release."
                         )
                     ),
+                    spavn::update::UpgradeOutcome::Available(info) => {
+                        println!(
+                            "{}: {}",
+                            tr_en("Yeni sürüm mevcut", "New version available"),
+                            info.latest
+                        );
+                        if !info.asset_ready && !spavn::update::is_externally_managed() {
+                            println!(
+                                "{}",
+                                tr_en(
+                                    "Not: Bu platformun hazır paketi henüz GitHub Release'e yüklenmedi (CI derlemesi sürüyor olabilir).",
+                                    "Note: Prebuilt binary for this platform is not uploaded yet (CI build may still be running)."
+                                )
+                            );
+                        }
+                    }
                     spavn::update::UpgradeOutcome::ManagedExternally(info) => {
                         println!(
                             "spavn v{} → v{} ({})",
@@ -331,16 +370,16 @@ fn main() {
                         println!(
                             "v{latest} {}. ({}/{})",
                             tr_en(
-                                "yayında ama bu platform için hazır ikili yok",
-                                "is out, but no prebuilt binary exists for this platform yet"
+                                "yayında ama bu platform için hazır ikili henüz yüklenmedi (CI derlemesi sürüyor olabilir)",
+                                "is out, but no prebuilt binary is uploaded for this platform yet (CI build may still be running)"
                             ),
                             std::env::consts::OS,
                             std::env::consts::ARCH,
                         );
                         println!(
-                            "{}: curl -fsSL https://raw.githubusercontent.com/{}/main/install.sh | sh",
-                            tr_en("Elle güncelle", "Update manually"),
-                            spavn::update::repo_slug().unwrap_or("tugayoktayokay/spavn-cli"),
+                            "{}: {}",
+                            tr_en("Kaynaktan/elle güncelle", "Update manually"),
+                            spavn::update::manual_install_command(),
                         );
                     }
                     spavn::update::UpgradeOutcome::Staged { latest, bin } => println!(

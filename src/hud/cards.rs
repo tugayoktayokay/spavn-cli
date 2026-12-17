@@ -436,10 +436,18 @@ pub fn render_resize_borrow_viewport(
 /// unconditionally. The wording carries the exact command for the channel this binary was
 /// installed from, so the user never has to look it up.
 pub fn render_update_notice(info: &crate::update::UpdateInfo) {
+    let hint = if info.command == "spavn update" {
+        "/update"
+    } else {
+        info.command.as_str()
+    };
     if crate::hud::is_fullscreen_active() {
         crate::hud::push_notice(&format!(
-            "↑ Yeni SPAVN sürümü mevcut: {} → {} ({})",
-            info.current, info.latest, info.command
+            "↑ {}: v{} → v{} ({})",
+            tr_en("Yeni SPAVN sürümü", "New SPAVN version"),
+            info.current,
+            info.latest,
+            hint
         ));
         return;
     }

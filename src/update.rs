@@ -18,7 +18,8 @@ use crate::config::{load_user_config, set_owner_only_mode, spavn_dir, tr_en};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,6 +27,156 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 const CACHE_FILE: &str = "update-check.json";
+const AUTO_UPDATE_STATE_FILE: &str = "auto-update.json";
+/// Finished auto-update attempt holds off retrying the same version for 6 hours (OMP parity).
+pub const RETRY_AFTER_SECS: u64 = 6 * 60 * 60;
+
+/// Live phase of the OMP-style background auto-updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoUpdatePhase {
+    Checking,
+    Downloading,
+    Installing,
+    Ready,
+    Failed,
+}
+
+/// Live indicator rendered next to the welcome banner's version (OMP `VersionUpdate` parity).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoUpdateBanner {
+    pub phase: AutoUpdatePhase,
+    pub version: String,
+    pub error: Option<String>,
+}
+
+/// Persistent status file (`~/.spavn/auto-update.json`) for retry hold-off and cross-launch state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoUpdateState {
+    phase: AutoUpdatePhase,
+    target: String,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    at: u64,
+}
+
+static LIVE_AUTO_UPDATE: Mutex<Option<AutoUpdateBanner>> = Mutex::new(None);
+static AUTO_UPDATE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Current background auto-update banner state for the welcome canvas.
+pub fn current_auto_update_banner() -> Option<AutoUpdateBanner> {
+    LIVE_AUTO_UPDATE.lock().ok()?.clone()
+}
+
+/// Returns true once whenever the background auto-updater transitions phase, so the input loop
+/// repaints the welcome banner live without polling disk.
+pub fn take_auto_update_dirty() -> bool {
+    AUTO_UPDATE_DIRTY.swap(false, AtomicOrdering::AcqRel)
+}
+
+fn set_auto_update_banner(banner: Option<AutoUpdateBanner>) {
+    if let Ok(mut slot) = LIVE_AUTO_UPDATE.lock() {
+        if *slot != banner {
+            *slot = banner;
+            AUTO_UPDATE_DIRTY.store(true, AtomicOrdering::Release);
+        }
+    }
+}
+
+fn auto_update_state_path() -> PathBuf {
+    spavn_dir().join(AUTO_UPDATE_STATE_FILE)
+}
+
+fn read_auto_update_state() -> Option<AutoUpdateState> {
+    let raw = fs::read_to_string(auto_update_state_path()).ok()?;
+    serde_json::from_str::<AutoUpdateState>(&raw).ok()
+}
+
+fn write_auto_update_state(state: &AutoUpdateState) {
+    let Ok(raw) = serde_json::to_string(state) else {
+        return;
+    };
+    let path = auto_update_state_path();
+    if fs::write(&path, raw).is_ok() {
+        set_owner_only_mode(&path, 0o600);
+    }
+}
+
+/// Whether the background auto-updater is allowed to attempt `target` now, given the last recorded
+/// state and current unix timestamp. Always retries on a newer version; holds off 6h on the same.
+fn should_attempt_auto_update(target: &str, last: Option<&AutoUpdateState>, now: u64) -> bool {
+    let Some(prev) = last else {
+        return true;
+    };
+    if compare_versions(target, &prev.target) != Ordering::Equal {
+        return true;
+    }
+    match prev.phase {
+        AutoUpdatePhase::Ready | AutoUpdatePhase::Failed => {
+            now.saturating_sub(prev.at) >= RETRY_AFTER_SECS
+        }
+        // Stale in-progress state from a crashed process older than 15 minutes may retry.
+        AutoUpdatePhase::Checking | AutoUpdatePhase::Downloading | AutoUpdatePhase::Installing => {
+            now.saturating_sub(prev.at) >= 15 * 60
+        }
+    }
+}
+
+/// True when OMP-style background self-update is enabled via config and env.
+pub fn is_auto_update_enabled() -> bool {
+    if !check_enabled() {
+        return false;
+    }
+    if std::env::var("SPAVN_AUTO_UPDATE").is_ok_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+    }) {
+        return false;
+    }
+    load_user_config().auto_update
+}
+
+fn is_dev_build_exe() -> bool {
+    std::env::current_exe()
+        .ok()
+        .map(|p| {
+            let norm = p.to_string_lossy().replace('\\', "/");
+            norm.contains("/target/debug/") || norm.contains("/target/release/")
+        })
+        .unwrap_or(false)
+}
+
+/// Extracts the semver token from `spavn --version` output (e.g. `spavn v0.3.5 (macos/aarch64)`).
+pub(crate) fn parse_version_output(stdout: &str) -> Option<String> {
+    for token in stdout.split_whitespace() {
+        let trimmed = token.trim_start_matches('v');
+        if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && trimmed.contains('.')
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Runs `<bin> --version` and parses the installed version string (OMP `verifyInstalledVersion`).
+pub fn verify_installed_version(bin: &Path) -> Option<String> {
+    let out = std::process::Command::new(bin)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_version_output(&stdout)
+}
 
 /// Notice produced by the background thread and not yet shown.
 ///
@@ -52,6 +203,9 @@ pub struct UpdateInfo {
     pub latest: String,
     pub url: String,
     pub command: String,
+    /// False when the GitHub release exists but this host's prebuilt tarball is not yet uploaded
+    /// (e.g. CI release workflow still building/queued).
+    pub asset_ready: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -587,6 +741,16 @@ pub fn install_target_binary() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// Manual installer fallback command (shown only when prebuilt asset is unavailable).
+pub fn manual_install_command() -> String {
+    match repo_slug() {
+        Some(slug) => {
+            format!("curl -fsSL https://raw.githubusercontent.com/{slug}/main/install.sh | sh")
+        }
+        None => "see your package manager for the upgrade command".to_string(),
+    }
+}
+
 /// [`upgrade_command`] for an explicit executable path, so the channel mapping is testable
 /// without moving the running binary into a Homebrew prefix.
 fn upgrade_command_for(exe_path: &str) -> String {
@@ -602,21 +766,33 @@ fn upgrade_command_for(exe_path: &str) -> String {
     if lower.contains("/.cargo/bin/") {
         return "cargo install spavn --locked --force".to_string();
     }
-    match repo_slug() {
-        Some(slug) => {
-            format!("curl -fsSL https://raw.githubusercontent.com/{slug}/main/install.sh | sh")
-        }
-        None => "see your package manager for the upgrade command".to_string(),
-    }
+    "spavn update".to_string()
 }
 
-fn build_info(latest: &str, url: &str) -> UpdateInfo {
+fn build_info(latest: &str, url: &str, asset_ready: bool) -> UpdateInfo {
     UpdateInfo {
         current: CURRENT.to_string(),
         latest: latest.to_string(),
         url: url.to_string(),
         command: upgrade_command(),
+        asset_ready,
     }
+}
+
+/// Checks whether the GitHub release JSON already contains this platform's prebuilt archive.
+/// Custom endpoints without an `assets` array default to `true` so they remain compatible.
+fn release_has_platform_asset(parsed: &serde_json::Value) -> bool {
+    let Some(assets) = parsed.get("assets").and_then(|v| v.as_array()) else {
+        return true;
+    };
+    let Some(target) = target_triple() else {
+        return false;
+    };
+    let expected = format!("spavn-{target}.tar.gz");
+    assets
+        .iter()
+        .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+        .any(|name| name == expected)
 }
 
 fn write_cache(latest: &str, url: &str) {
@@ -647,11 +823,32 @@ pub fn cached_notice() -> Option<UpdateInfo> {
     if !check_enabled() {
         return None;
     }
+    // If OMP-style background auto-update already staged a newer binary or is active,
+    // surface the compact banner next to the version instead of a noisy curl notice.
+    if let Some(state) = read_auto_update_state() {
+        if state.phase == AutoUpdatePhase::Ready {
+            let ready_ver = state
+                .version
+                .clone()
+                .unwrap_or_else(|| state.target.clone());
+            if is_newer(&ready_ver, CURRENT) {
+                set_auto_update_banner(Some(AutoUpdateBanner {
+                    phase: AutoUpdatePhase::Ready,
+                    version: ready_ver,
+                    error: None,
+                }));
+                return None;
+            }
+        }
+    }
+    if is_auto_update_enabled() && !is_externally_managed() && !is_dev_build_exe() {
+        return None;
+    }
     let cached = read_cache()?;
     if !is_newer(&cached.latest, CURRENT) {
         return None;
     }
-    Some(build_info(&cached.latest, &cached.url))
+    Some(build_info(&cached.latest, &cached.url, true))
 }
 
 /// True when the automatic check is switched off, either by config or by `SPAVN_UPDATE_CHECK`.
@@ -666,7 +863,13 @@ pub fn is_check_disabled() -> bool {
 ///
 /// `Err` carries a user-facing reason; a failed check is never fatal and never blocks a turn.
 pub fn check_now() -> Result<Option<UpdateInfo>, String> {
-    if !check_enabled() {
+    check_now_opts(false)
+}
+
+/// Fetches the latest published tag; when `force` is true, returns the release even if it matches
+/// `CURRENT` so `spavn update --force` can re-install cleanly (OMP parity).
+pub fn check_now_opts(force: bool) -> Result<Option<UpdateInfo>, String> {
+    if !check_enabled() && !force {
         return Ok(None);
     }
     let endpoint = release_endpoint()
@@ -694,12 +897,15 @@ pub fn check_now() -> Result<Option<UpdateInfo>, String> {
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    if !is_newer(&latest, CURRENT) {
+    let asset_ready = release_has_platform_asset(&parsed);
+    if !force && !is_newer(&latest, CURRENT) {
         write_cache(CURRENT, &url);
         return Ok(None);
     }
-    write_cache(&latest, &url);
-    Ok(Some(build_info(&latest, &url)))
+    if asset_ready || is_externally_managed() {
+        write_cache(&latest, &url);
+    }
+    Ok(Some(build_info(&latest, &url, asset_ready)))
 }
 
 /// True when a freshly found release still has to be announced.
@@ -724,10 +930,12 @@ fn should_skip_check(cached: Option<&CachedCheck>) -> bool {
 pub enum UpgradeOutcome {
     /// No newer release published.
     UpToDate,
+    /// `--check` mode found a newer release without installing it.
+    Available(UpdateInfo),
     /// Running from Homebrew or `cargo install`; caller should show `info.command` instead of
     /// writing a duplicate copy into `~/.local/bin`.
     ManagedExternally(UpdateInfo),
-    /// A newer release exists but ships no native asset for this platform.
+    /// A newer release exists but ships no native asset for this platform yet (or CI still building).
     NoAsset(String),
     /// Downloaded, SHA-256-verified, staged on a fresh inode and probe-verified at `bin`.
     Staged {
@@ -739,12 +947,13 @@ pub enum UpgradeOutcome {
 }
 
 /// Headless in-place upgrade shared by the `spavn update` subcommand and `/update`.
-///
-/// Checks the release endpoint (which also refreshes the banner cache), defers to the package
-/// manager for Homebrew/Cargo installs, and otherwise downloads + SHA-256-verifies the prebuilt
-/// native asset, stages it onto a fresh inode, probes it and refreshes the `spvn` alias.
 pub fn upgrade_installed_binary() -> UpgradeOutcome {
-    if is_check_disabled() {
+    upgrade_installed_binary_with_opts(false, false)
+}
+
+/// OMP-parity `spavn update` core supporting `--force` and `--check`.
+pub fn upgrade_installed_binary_with_opts(force: bool, check_only: bool) -> UpgradeOutcome {
+    if is_check_disabled() && !force {
         return UpgradeOutcome::CheckError(
             tr_en(
                 "Sürüm denetimi kapalı (updateCheck: false veya SPAVN_UPDATE_CHECK).",
@@ -753,13 +962,19 @@ pub fn upgrade_installed_binary() -> UpgradeOutcome {
             .to_string(),
         );
     }
-    let info = match check_now() {
+    let info = match check_now_opts(force) {
         Ok(Some(info)) => info,
         Ok(None) => return UpgradeOutcome::UpToDate,
         Err(e) => return UpgradeOutcome::CheckError(e),
     };
+    if check_only {
+        return UpgradeOutcome::Available(info);
+    }
     if is_externally_managed() {
         return UpgradeOutcome::ManagedExternally(info);
+    }
+    if !info.asset_ready {
+        return UpgradeOutcome::NoAsset(info.latest);
     }
     let bin_src = match fetch_verified_asset_binary() {
         Ok(path) => path,
@@ -781,32 +996,183 @@ pub fn upgrade_installed_binary() -> UpgradeOutcome {
         );
     }
     crate::slash_commands::link_alias(&target_bin);
+    let installed_ver =
+        verify_installed_version(&target_bin).unwrap_or_else(|| info.latest.clone());
+    write_auto_update_state(&AutoUpdateState {
+        phase: AutoUpdatePhase::Ready,
+        target: info.latest.clone(),
+        version: Some(installed_ver.clone()),
+        error: None,
+        at: now_unix(),
+    });
     UpgradeOutcome::Staged {
-        latest: info.latest,
+        latest: installed_ver,
         bin: target_bin,
     }
 }
 
-/// Refreshes the cache in a detached thread on every startup.
-///
-/// The thread is never joined and never prints: the notice surfaces through [`cached_notice`]
-/// on the next banner, so a slow network cannot delay the first prompt.
+/// Refreshes the cache and, when `autoUpdate` is enabled for a standalone install, downloads and
+/// stages the new release in the background (OMP `auto-update.ts` model) while updating the live
+/// welcome banner indicator.
 pub fn spawn_background_check() {
     if !check_enabled() {
         return;
     }
-    if should_skip_check(read_cache().as_ref()) {
+    let auto = is_auto_update_enabled() && !is_externally_managed() && !is_dev_build_exe();
+    if !auto && should_skip_check(read_cache().as_ref()) {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("spavn-update-check".to_string())
-        .spawn(|| {
-            // What the cache already knew before this check. The banner has just printed that.
+        .spawn(move || {
             let already_surfaced = read_cache().map(|c| c.latest);
-            if let Ok(Some(info)) = check_now() {
+            let Ok(Some(info)) = check_now() else {
+                return;
+            };
+            // Release tag pushed before CI finished uploading this platform's tarball: stay quiet.
+            if !info.asset_ready && !is_externally_managed() {
+                return;
+            }
+            if !auto {
                 if !should_park(already_surfaced.as_deref(), &info.latest) {
                     return;
                 }
+                if let Ok(mut slot) = PENDING_NOTICE.lock() {
+                    *slot = Some(info);
+                }
+                return;
+            }
+            let now = now_unix();
+            let last_state = read_auto_update_state();
+            if !should_attempt_auto_update(&info.latest, last_state.as_ref(), now) {
+                if let Some(prev) = last_state {
+                    let ver = prev.version.unwrap_or(prev.target);
+                    match prev.phase {
+                        AutoUpdatePhase::Ready if is_newer(&ver, CURRENT) => {
+                            set_auto_update_banner(Some(AutoUpdateBanner {
+                                phase: AutoUpdatePhase::Ready,
+                                version: ver,
+                                error: None,
+                            }));
+                        }
+                        AutoUpdatePhase::Failed => {
+                            set_auto_update_banner(Some(AutoUpdateBanner {
+                                phase: AutoUpdatePhase::Failed,
+                                version: ver,
+                                error: prev.error,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+
+            let target_ver = info.latest.clone();
+            set_auto_update_banner(Some(AutoUpdateBanner {
+                phase: AutoUpdatePhase::Downloading,
+                version: target_ver.clone(),
+                error: None,
+            }));
+            write_auto_update_state(&AutoUpdateState {
+                phase: AutoUpdatePhase::Downloading,
+                target: target_ver.clone(),
+                version: Some(target_ver.clone()),
+                error: None,
+                at: now_unix(),
+            });
+
+            let bin_src = match fetch_verified_asset_binary() {
+                Ok(p) => p,
+                Err(err) => {
+                    let msg = match err {
+                        AssetError::Unavailable => "asset unavailable".to_string(),
+                        AssetError::ChecksumMismatch(r) => r,
+                    };
+                    write_auto_update_state(&AutoUpdateState {
+                        phase: AutoUpdatePhase::Failed,
+                        target: target_ver.clone(),
+                        version: Some(target_ver.clone()),
+                        error: Some(msg.clone()),
+                        at: now_unix(),
+                    });
+                    set_auto_update_banner(Some(AutoUpdateBanner {
+                        phase: AutoUpdatePhase::Failed,
+                        version: target_ver,
+                        error: Some(msg),
+                    }));
+                    return;
+                }
+            };
+
+            set_auto_update_banner(Some(AutoUpdateBanner {
+                phase: AutoUpdatePhase::Installing,
+                version: target_ver.clone(),
+                error: None,
+            }));
+            write_auto_update_state(&AutoUpdateState {
+                phase: AutoUpdatePhase::Installing,
+                target: target_ver.clone(),
+                version: Some(target_ver.clone()),
+                error: None,
+                at: now_unix(),
+            });
+
+            let target_bin = install_target_binary();
+            let staged_ok = target_bin.parent().is_some_and(|p| p.exists())
+                && crate::slash_commands::stage_binary(&bin_src, &target_bin)
+                && crate::slash_commands::probe_binary(&target_bin);
+            let _ = std::fs::remove_file(&bin_src);
+
+            if !staged_ok {
+                let msg = "staging or probe failed".to_string();
+                write_auto_update_state(&AutoUpdateState {
+                    phase: AutoUpdatePhase::Failed,
+                    target: target_ver.clone(),
+                    version: Some(target_ver.clone()),
+                    error: Some(msg.clone()),
+                    at: now_unix(),
+                });
+                set_auto_update_banner(Some(AutoUpdateBanner {
+                    phase: AutoUpdatePhase::Failed,
+                    version: target_ver,
+                    error: Some(msg),
+                }));
+                if let Ok(mut slot) = PENDING_NOTICE.lock() {
+                    *slot = Some(info);
+                }
+                return;
+            }
+
+            crate::slash_commands::link_alias(&target_bin);
+            let actual = verify_installed_version(&target_bin);
+            if let Some(ver) = actual.filter(|v| is_newer(v, CURRENT)) {
+                write_auto_update_state(&AutoUpdateState {
+                    phase: AutoUpdatePhase::Ready,
+                    target: target_ver,
+                    version: Some(ver.clone()),
+                    error: None,
+                    at: now_unix(),
+                });
+                set_auto_update_banner(Some(AutoUpdateBanner {
+                    phase: AutoUpdatePhase::Ready,
+                    version: ver,
+                    error: None,
+                }));
+            } else {
+                let msg = "installed binary did not report a newer version".to_string();
+                write_auto_update_state(&AutoUpdateState {
+                    phase: AutoUpdatePhase::Failed,
+                    target: target_ver.clone(),
+                    version: Some(target_ver.clone()),
+                    error: Some(msg.clone()),
+                    at: now_unix(),
+                });
+                set_auto_update_banner(Some(AutoUpdateBanner {
+                    phase: AutoUpdatePhase::Failed,
+                    version: target_ver,
+                    error: Some(msg),
+                }));
                 if let Ok(mut slot) = PENDING_NOTICE.lock() {
                     *slot = Some(info);
                 }
@@ -903,7 +1269,8 @@ mod tests {
             "cargo install spavn --locked --force"
         );
         let bare = upgrade_command_for("/Users/me/.local/bin/spavn");
-        assert!(bare.contains("install.sh"), "{bare}");
+        assert_eq!(bare, "spavn update", "{bare}");
+        assert!(manual_install_command().contains("install.sh"));
     }
 
     #[test]
@@ -914,6 +1281,7 @@ mod tests {
             latest: "0.2.0".into(),
             url: String::new(),
             command: "brew upgrade spavn".into(),
+            asset_ready: true,
         });
         assert_eq!(
             take_pending_notice().map(|i| i.latest),
@@ -1090,5 +1458,65 @@ pkg/spavn
         let _ = std::fs::File::create(&flat_spavn);
         assert_eq!(find_binary(&dir), Some(flat_spavn));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_version_output_extracts_semver() {
+        assert_eq!(
+            parse_version_output("spavn v0.3.5 (macos/aarch64)\n"),
+            Some("0.3.5".to_string())
+        );
+        assert_eq!(
+            parse_version_output("spavn 1.2.3-rc1\n"),
+            Some("1.2.3-rc1".to_string())
+        );
+        assert_eq!(parse_version_output("not a version"), None);
+    }
+
+    #[test]
+    fn auto_update_retry_holdoff_matches_omp_contract() {
+        let now = 100_000;
+        let failed = AutoUpdateState {
+            phase: AutoUpdatePhase::Failed,
+            target: "0.3.5".into(),
+            version: Some("0.3.5".into()),
+            error: Some("network".into()),
+            at: now - 60,
+        };
+        assert!(!should_attempt_auto_update("0.3.5", Some(&failed), now));
+        assert!(should_attempt_auto_update("0.3.6", Some(&failed), now));
+        assert!(should_attempt_auto_update(
+            "0.3.5",
+            Some(&failed),
+            now + RETRY_AFTER_SECS
+        ));
+    }
+
+    #[test]
+    fn release_asset_readiness_detects_missing_platform_tarball() {
+        let no_assets_field = serde_json::json!({"tag_name": "v0.3.5"});
+        assert!(release_has_platform_asset(&no_assets_field));
+
+        let linux_only = serde_json::json!({
+            "tag_name": "v0.3.5",
+            "assets": [
+                {"name": "spavn-x86_64-unknown-linux-gnu.tar.gz"}
+            ]
+        });
+        if target_triple() == Some("x86_64-unknown-linux-gnu") {
+            assert!(release_has_platform_asset(&linux_only));
+        } else if target_triple().is_some() {
+            assert!(!release_has_platform_asset(&linux_only));
+        }
+
+        if let Some(triple) = target_triple() {
+            let with_host = serde_json::json!({
+                "tag_name": "v0.3.5",
+                "assets": [
+                    {"name": format!("spavn-{triple}.tar.gz")}
+                ]
+            });
+            assert!(release_has_platform_asset(&with_host));
+        }
     }
 }

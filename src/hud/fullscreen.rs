@@ -1134,11 +1134,36 @@ fn build_welcome_canvas(meta: &FullScreenMeta, main_w: usize, body_rows: usize) 
     // Minimalist geometric header
     let title = format!("{}◆  S P A V N{}", BOLD, RESET);
     let title_colored = format!("{}{}", BOLD, gradient_text("◆  S P A V N"));
+    let update_suffix = match crate::update::current_auto_update_banner() {
+        Some(b) => match b.phase {
+            crate::update::AutoUpdatePhase::Checking
+            | crate::update::AutoUpdatePhase::Downloading
+            | crate::update::AutoUpdatePhase::Installing => format!(
+                "  {}→ v{} ({}){}",
+                t.warning,
+                b.version,
+                crate::config::tr_en("güncelleniyor…", "updating…"),
+                RESET
+            ),
+            crate::update::AutoUpdatePhase::Ready => format!(
+                "  {}→ v{} ({}){}",
+                t.success,
+                b.version,
+                crate::config::tr_en("hazır · yeniden başlat", "ready · restart"),
+                RESET
+            ),
+            crate::update::AutoUpdatePhase::Failed => {
+                format!("  {}→ v{} (/update){}", t.error, b.version, RESET)
+            }
+        },
+        None => String::new(),
+    };
     let subtitle = format!(
-        "{}Terminal-Native Autonomous Coding Agent  ·  v{}{}",
+        "{}Terminal-Native Autonomous Coding Agent  ·  v{}{}{}",
         t.muted,
         env!("CARGO_PKG_VERSION"),
-        RESET
+        RESET,
+        update_suffix
     );
 
     let center = |s: &str, w: usize| -> String {

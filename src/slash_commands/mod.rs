@@ -549,30 +549,98 @@ fn cmd_update(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
     let ctx = &mut *c.ctx;
     let active_phase = &mut *c.active_phase;
     let session_file = &mut *c.session_file;
-    if input == "/update" || input == "/upgrade" || input == "/upd" {
-        if crate::update::is_check_disabled() {
-            println!(
-                "\n{}⚠️  {}{}",
+    let trimmed = input.trim();
+    let is_update_cmd = trimmed == "/update"
+        || trimmed == "/upgrade"
+        || trimmed == "/upd"
+        || trimmed.starts_with("/update ")
+        || trimmed.starts_with("/upgrade ")
+        || trimmed.starts_with("/upd ");
+    if is_update_cmd {
+        let mut force = false;
+        let mut check_only = false;
+        for flag in trimmed.split_whitespace().skip(1) {
+            match flag {
+                "-f" | "--force" => force = true,
+                "-c" | "--check" => check_only = true,
+                _ => {}
+            }
+        }
+        let emit_line = |msg: String| {
+            if crate::hud::is_fullscreen_active() {
+                crate::hud::push_notice(&msg);
+                crate::hud::fullscreen::repaint_live_stream();
+            } else {
+                println!("\n{}", msg);
+            }
+        };
+
+        if crate::update::is_check_disabled() && !force {
+            emit_line(format!(
+                "{}⚠️  {}{}",
                 YELLOW,
                 tr_en(
                     "Sürüm denetimi kapalı (`updateCheck: false` veya SPAVN_UPDATE_CHECK).",
                     "Update check is off (`updateCheck: false` or SPAVN_UPDATE_CHECK)."
                 ),
                 RESET
-            );
+            ));
             return Some(SlashOutcome::Handled);
         }
 
-        // In-place upgrade: ask the release endpoint what is newest (this also refreshes
-        // the cache the banner reads), and when a native prebuilt asset exists for this platform,
-        // download it, replace the installed binary on a fresh inode, verify it execs, then re-exec
-        // into it — no manual command. Falls back to status/advice for cargo/brew/custom installs.
-        match crate::update::check_now() {
+        // In-place upgrade (OMP-parity): checks latest release + platform asset readiness,
+        // downloads & SHA-256 verifies, stages on a fresh inode, verifies `--version`, and re-execs.
+        match crate::update::check_now_opts(force) {
             Ok(Some(info)) => {
+                if check_only {
+                    emit_line(format!(
+                        "{}↑ v{} → v{} ({}){}",
+                        YELLOW,
+                        info.current,
+                        info.latest,
+                        if info.asset_ready || crate::update::is_externally_managed() {
+                            tr_en("hazır · /update ile kur", "ready · run /update")
+                        } else {
+                            tr_en(
+                                "CI paketi henüz yüklenmedi",
+                                "platform asset not uploaded yet",
+                            )
+                        },
+                        RESET
+                    ));
+                    return Some(SlashOutcome::Handled);
+                }
                 if crate::update::is_externally_managed() {
                     render_update_notice(&info);
                     return Some(SlashOutcome::Handled);
                 }
+                if !info.asset_ready {
+                    let target = crate::update::target_triple().unwrap_or(std::env::consts::ARCH);
+                    emit_line(format!(
+                        "{}⏳ v{} {} ({}). {}{}",
+                        YELLOW,
+                        info.latest,
+                        tr_en(
+                            "yayında ama bu platformun paketi henüz GitHub Release'e yüklenmedi",
+                            "is tagged, but this platform's release asset is not uploaded yet",
+                        ),
+                        target,
+                        tr_en(
+                            "CI derlemesi sürüyor olabilir; birkaç dakika sonra tekrar /update deneyin.",
+                            "CI build may still be running; retry /update in a few minutes.",
+                        ),
+                        RESET
+                    ));
+                    return Some(SlashOutcome::Handled);
+                }
+                emit_line(format!(
+                    "{}⬇️  v{} → v{} {}...{}",
+                    GREEN,
+                    info.current,
+                    info.latest,
+                    tr_en("indiriliyor", "downloading"),
+                    RESET
+                ));
                 let bin_src = match crate::update::fetch_verified_asset_binary() {
                     Ok(path) => path,
                     Err(crate::update::AssetError::Unavailable) => {
@@ -580,21 +648,19 @@ fn cmd_update(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
                         return Some(SlashOutcome::Handled);
                     }
                     Err(crate::update::AssetError::ChecksumMismatch(reason)) => {
-                        eprintln!("\n{}✗ {}{}", RED, reason, RESET);
+                        emit_line(format!("{}✗ {}{}", RED, reason, RESET));
                         return Some(SlashOutcome::Handled);
                     }
                 };
                 let home_bin = crate::update::install_target_binary();
-                println!(
-                    "\n{}⬇️  v{} → v{} ...{}",
-                    GREEN, info.current, info.latest, RESET
-                );
                 let staged_ok = home_bin.parent().map(|p| p.exists()).unwrap_or(false)
                     && stage_binary(&bin_src, &home_bin)
                     && probe_binary(&home_bin);
                 let _ = std::fs::remove_file(&bin_src);
                 if staged_ok {
                     link_alias(&home_bin);
+                    let verified_ver = crate::update::verify_installed_version(&home_bin)
+                        .unwrap_or_else(|| info.latest.clone());
                     let access_str = match ctx.access {
                         AccessMode::Safe => "safe",
                         AccessMode::Auto => "auto",
@@ -613,9 +679,16 @@ fn cmd_update(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
                         "--host",
                         &ctx.default_host,
                     ];
+                    if crate::hud::is_fullscreen_active() {
+                        crate::hud::leave_fullscreen();
+                    }
                     println!(
-                        "\n{}🔄 [SPAVN Update]: v{} installed, restarting...{}",
-                        GREEN, info.latest, RESET
+                        "\n{}🔄 [SPAVN Update]: v{} {}, {}...{}",
+                        GREEN,
+                        verified_ver,
+                        tr_en("kuruldu", "installed"),
+                        tr_en("yeniden başlatılıyor", "restarting"),
+                        RESET
                     );
                     reset_scroll_region();
                     #[cfg(unix)]
@@ -635,7 +708,7 @@ fn cmd_update(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
                         }
                     }
                 } else {
-                    eprintln!(
+                    emit_line(format!(
                         "{}⚠️ {} {}{}",
                         YELLOW,
                         home_bin.display(),
@@ -644,19 +717,26 @@ fn cmd_update(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
                             "cannot exec, continuing on the current version."
                         ),
                         RESET
-                    );
+                    ));
                 }
                 return Some(SlashOutcome::Handled);
             }
-            Ok(None) => println!(
-                "\n{}✅ SPAVN v{} is up to date.{} ({}/{})",
+            Ok(None) => emit_line(format!(
+                "{}✅ SPAVN v{} {} ({}/{}){}",
                 GREEN,
                 env!("CARGO_PKG_VERSION"),
-                RESET,
+                tr_en("güncel.", "is up to date."),
                 std::env::consts::OS,
-                std::env::consts::ARCH
-            ),
-            Err(e) => println!("\n{}⚠️  Version check failed: {}{}", YELLOW, e, RESET),
+                std::env::consts::ARCH,
+                RESET
+            )),
+            Err(e) => emit_line(format!(
+                "{}⚠️  {}: {}{}",
+                YELLOW,
+                tr_en("Sürüm kontrolü başarısız", "Version check failed"),
+                e,
+                RESET
+            )),
         }
         return Some(SlashOutcome::Handled);
     }

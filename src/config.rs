@@ -555,6 +555,10 @@ pub struct SpavnUserConfig {
         alias = "update_check"
     )]
     pub update_check: bool,
+    /// Automatically download and stage newer prebuilt releases in the background on startup
+    /// (OMP-style). Disabled automatically for Homebrew/Cargo installs or when `SPAVN_AUTO_UPDATE=0`.
+    #[serde(default = "default_true", rename = "autoUpdate", alias = "auto_update")]
+    pub auto_update: bool,
     /// Hours between background release checks. Minimum 1.
     #[serde(
         default = "default_update_interval",
@@ -1436,6 +1440,7 @@ fn default_user_config() -> SpavnUserConfig {
         searxng_url: None,
         byok_catalog: true,
         update_check: true,
+        auto_update: true,
         update_check_interval_hours: default_update_interval(),
         update_check_url: None,
         quota_quick_script: None,
