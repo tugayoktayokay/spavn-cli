@@ -166,6 +166,10 @@ pub fn render_welcome_header(
     cwd: &str,
     session_name: &str,
 ) {
+    if crate::hud::is_fullscreen_active() {
+        crate::hud::fullscreen::invalidate_screen_diff();
+        return;
+    }
     let home = std::env::var("HOME").unwrap_or_default();
     let short_cwd = if !home.is_empty() && cwd.starts_with(&home) {
         let rest = &cwd[home.len()..];
@@ -281,6 +285,10 @@ pub fn redraw_full_viewport(
     session_name: &str,
     messages: &[crate::router::ChatMessage],
 ) {
+    if crate::hud::is_fullscreen_active() {
+        crate::hud::fullscreen::invalidate_screen_diff();
+        return;
+    }
     print!("\x1b[?2026h\x1b[?25l\x1b[?7l\x1b[2J\x1b[3J\x1b[H\x1b[?7h");
     render_welcome_header(endpoint, access, default_host, cwd, session_name);
     let visible_msgs: Vec<&crate::router::ChatMessage> = messages

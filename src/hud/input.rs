@@ -1787,6 +1787,7 @@ impl LiveSpinner {
                         partial_screen_reset(&mut state);
                     }
                     state.partial_shown = false;
+                    super::fullscreen::invalidate_screen_diff();
                 } else if state.active && !state.paused {
                     let mut out = String::from("\x1b[?2026h\x1b[?7l\r\x1b[J");
                     if !state.partial_line.is_empty() {
