@@ -995,7 +995,8 @@ impl LiveSpinner {
             }
             let (_, cols) = term_size();
             if super::fullscreen::is_fullscreen_active() {
-                super::fullscreen::scroll_to_bottom();
+                // Respect user's scroll position when reading earlier output during multi-step turns;
+                // only a brand-new submitted prompt jumps back to the bottom.
                 let elapsed = state
                     .started_at
                     .map(|t| t.elapsed().as_secs_f64())

@@ -49,6 +49,7 @@ static SIDEBAR_USER_ENABLED: AtomicBool = AtomicBool::new(false);
 static SCROLL_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static MAX_SCROLL_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static LAST_BODY_HEIGHT: AtomicUsize = AtomicUsize::new(20);
+static LAST_TOTAL_LINES: AtomicUsize = AtomicUsize::new(0);
 
 /// Context snapshot shared with `LiveSpinner` so streaming frames paint the exact same
 /// Top Bar + Sidebar + Chat + Composer layout without needing extra parameters.
@@ -1694,9 +1695,16 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
     } else {
         let all_lines = build_chat_lines(&meta.last_messages, main_w.saturating_sub(1));
         let total = all_lines.len();
+        let prev_total = LAST_TOTAL_LINES.swap(total, Ordering::Relaxed);
         let max_off = total.saturating_sub(body_rows);
         MAX_SCROLL_OFFSET.store(max_off, Ordering::Relaxed);
         let mut off = SCROLL_OFFSET.load(Ordering::Relaxed);
+        if off > 0 && prev_total > 0 && total > prev_total {
+            // Keep the viewport anchored to the lines the user scrolled up to read
+            // while new streaming output appends at the bottom.
+            off = off.saturating_add(total - prev_total);
+            SCROLL_OFFSET.store(off, Ordering::Relaxed);
+        }
         if off > max_off {
             off = max_off;
             SCROLL_OFFSET.store(off, Ordering::Relaxed);
