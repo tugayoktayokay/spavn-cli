@@ -365,7 +365,7 @@
 <header class="top">
   <div class="top-inner">
     <a class="brand" href="https://spavn.dev/"><span class="mark"><svg width="20" height="20" viewBox="0 0 256 256" fill="none" aria-hidden="true"><defs><linearGradient id="spavn-doc-base" x1="24" y1="24" x2="232" y2="232" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#B95CFF"/><stop offset="0.55" stop-color="#8B63FF"/><stop offset="1" stop-color="#6366FF"/></linearGradient><radialGradient id="spavn-doc-core" cx="128" cy="128" r="92" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#84F2FF" stop-opacity="0.95"/><stop offset="0.45" stop-color="#76C8FF" stop-opacity="0.55"/><stop offset="1" stop-color="#8B63FF" stop-opacity="0"/></radialGradient></defs><g fill="url(#spavn-doc-base)"><path d="M24 24H87L151 88L178 61H191V75L151 115L80 44H44V78L73 107L59 121L24 86Z"/><path d="M232 24V87L168 151L195 178V191H181L141 151L212 80V44H178L149 73L135 59L170 24Z"/><path d="M232 232H169L105 168L78 195H65V181L105 141L176 212H212V178L183 149L197 135L232 170Z"/><path d="M24 232V169L88 105L61 78V65H75L115 105L44 176V212H78L107 183L121 197L86 232Z"/></g><g fill="url(#spavn-doc-core)"><path d="M24 24H87L151 88L178 61H191V75L151 115L80 44H44V78L73 107L59 121L24 86Z"/><path d="M232 24V87L168 151L195 178V191H181L141 151L212 80V44H178L149 73L135 59L170 24Z"/><path d="M232 232H169L105 168L78 195H65V181L105 141L176 212H212V178L183 149L197 135L232 170Z"/><path d="M24 232V169L88 105L61 78V65H75L115 105L44 176V212H78L107 183L121 197L86 232Z"/></g><path d="M128 106C131 120 136 125 150 128C136 131 131 136 128 150C125 136 120 131 106 128C120 125 125 120 128 106Z" fill="#78EDFF"/></svg></span>SPAVN <small>docs</small></a>
-    <span class="pill">v0.2.21</span>
+    <span class="pill">v0.3.7</span>
     <span class="grow"></span>
     <div class="searchbox">
       <span class="lens" aria-hidden="true">⌕</span>
@@ -418,17 +418,17 @@
     <div class="hero">
       <h1>The complete SPAVN reference</h1>
       <p>
-        One Rust binary, no async runtime, three direct dependencies. Everything below is taken from
-        the shipped source: 11 builtin tools, 37 slash commands, every config key, and the six gates
+        One Rust binary, no async runtime, 60fps Full-Screen TrueColor App TUI, 59&nbsp;ms startup. Everything below is taken from
+        the shipped source: builtin tools, slash commands, OMP-style auto-updates, every config key, and the six gates
         that stand between a model and your filesystem. Press <kbd>/</kbd> or <kbd>⌘K</kbd> to search.
       </p>
       <div class="chips">
-        <span class="chip"><b>v0.2.21</b></span>
-        <span class="chip"><b>11</b> tools</span>
-        <span class="chip"><b>37</b> commands</span>
-        <span class="chip"><b>30</b> providers</span>
+        <span class="chip"><b>v0.3.7</b></span>
+        <span class="chip"><b>Full-Screen</b> TrueColor TUI</span>
+        <span class="chip"><b>716</b> passing tests</span>
+        <span class="chip"><b>30+</b> providers</span>
         <span class="chip"><b>6</b> gates</span>
-        <span class="chip"><b>3</b> direct deps</span>
+        <span class="chip"><b>59 ms</b> startup</span>
         <span class="chip">MIT</span>
       </div>
     </div>
@@ -456,8 +456,12 @@
         </table>
       </div>
 
-      <h3>Live terminal captures</h3>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:14px;margin:14px 0 22px">
+      <h3>Full-Screen TrueColor TUI &amp; live terminal captures</h3>
+      <figure style="margin:14px 0 14px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:10px">
+        <img src="/assets/shots/spavn-hero-tui.png" alt="SPAVN v0.3.7 Full-Screen TrueColor App TUI — welcome canvas, bento cards, OMP-style single-source footer, and live telemetry" width="1240" height="799" loading="eager" style="width:100%;height:auto;display:block;border-radius:8px" />
+        <figcaption style="margin-top:8px;font-size:12.5px;color:var(--muted)"><strong>Full-Screen TrueColor App TUI (v0.3.7)</strong> — zero-flicker 60fps compositor, Bento welcome canvas with live auto-update badge, <code>Ctrl+B</code> telemetry sidebar, <code>Ctrl+K</code> palette, centered modals, and 6 TrueColor themes.</figcaption>
+      </figure>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:14px;margin:0 0 14px">
         <figure style="margin:0;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:10px">
           <img src="/assets/shots/spavn-live-session.gif" alt="SPAVN live session: autonomous read, inline word-diff edit, and unit test verification" width="1240" height="799" loading="lazy" style="width:100%;height:auto;display:block;border-radius:8px" />
           <figcaption style="margin-top:8px;font-size:12.5px;color:var(--muted)">Autonomous bugfix turn: <code>read</code> → inline word-diff <code>edit</code> → <code>unittest</code> verification and pinned HUD dock.</figcaption>
@@ -465,6 +469,16 @@
         <figure style="margin:0;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:10px">
           <img src="/assets/shots/spavn-live-menus.gif" alt="SPAVN live menus: slash command palette, /model switcher, and /diff viewer" width="1240" height="799" loading="lazy" style="width:100%;height:auto;display:block;border-radius:8px" />
           <figcaption style="margin-top:8px;font-size:12.5px;color:var(--muted)">Interactive <code>/</code> command palette, session-scoped <code>/model</code> picker, and inline <code>/diff</code> inspection.</figcaption>
+        </figure>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:14px;margin:0 0 22px">
+        <figure style="margin:0;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:10px">
+          <img src="/assets/shots/spavn-models-fleet.png" alt="SPAVN /model provider hub and multi-host fleet status" width="1240" height="799" loading="lazy" style="width:100%;height:auto;display:block;border-radius:8px" />
+          <figcaption style="margin-top:8px;font-size:12.5px;color:var(--muted)">30+ cloud &amp; local provider hub (<code>/model</code>) with live discovery and multi-host fleet radar.</figcaption>
+        </figure>
+        <figure style="margin:0;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:10px">
+          <img src="/assets/shots/spavn-bench-fleet.png" alt="SPAVN /bench live model speed and latency benchmark" width="1240" height="799" loading="lazy" style="width:100%;height:auto;display:block;border-radius:8px" />
+          <figcaption style="margin-top:8px;font-size:12.5px;color:var(--muted)">Built-in <code>/bench</code> latency &amp; tok/s benchmark across local and cloud endpoints.</figcaption>
         </figure>
       </div>
 
@@ -489,13 +503,13 @@
       <div class="tw">
         <table>
           <tbody>
-            <tr><th>Version</th><td>0.2.21 · MIT</td></tr>
-            <tr><th>Binary footprint</th><td><code>5.2 MiB</code> uncompressed (<code>5,413,888 B</code> macOS arm64) · <code>2.4–2.7 MiB</code> compressed release archive · <code>~90 KiB</code> source crate</td></tr>
-            <tr><th>Rust</th><td>1.80+ (uses <code>LazyLock</code>) · 3 direct crates (<code>serde</code>, <code>serde_json</code>, <code>ureq</code>)</td></tr>
+            <tr><th>Version</th><td>0.3.7 · MIT</td></tr>
+            <tr><th>Binary footprint</th><td><code>~5.5 MiB</code> uncompressed · <code>~2.5 MiB</code> compressed release archive · 59 ms cold startup</td></tr>
+            <tr><th>Rust</th><td>1.81+ (uses <code>LazyLock</code>) · zero async runtime · 716 passing unit &amp; integration tests</td></tr>
             <tr><th>State</th><td><code>~/.spavn</code> · mode <code>0700</code>, secrets <code>0600</code></td></tr>
             <tr><th>External tools</th><td><code>ripgrep</code> for the <code>search</code> tool · <code>ssh</code> for remote hosts</td></tr>
             <tr><th>Bridge</th><td>Not shipped yet: the desktop bridge transport is compiled and unit-tested, but no flag starts it</td></tr>
-            <tr><th>TUI</th><td>Synchronous, alternate scroll region, no flicker, no cursor ghost</td></tr>
+            <tr><th>TUI</th><td>Full-Screen TrueColor 60fps compositor, centered modals, <code>Ctrl+B</code> sidebar, <code>Ctrl+K</code> palette, 6 themes (<code>/theme</code>)</td></tr>
           </tbody>
         </table>
       </div>
@@ -556,7 +570,7 @@ cargo install spavn                                             # once published
       </div>
 
       <h3>Verify a download</h3>
-      <div class="cb"><button class="copy" type="button">copy</button><pre><code>gh release download v0.2.21 --pattern '*aarch64-apple-darwin*'
+      <div class="cb"><button class="copy" type="button">copy</button><pre><code>gh release download v0.3.7 --pattern '*aarch64-apple-darwin*'
 shasum -a 256 -c ./*.sha256</code></pre></div>
     </section>
 
@@ -820,6 +834,7 @@ export SPAVN_LOCAL_BASE_URL=http://localhost:8080/v1</code></pre></div>
   "language": "en",
   "byokCatalog": true,
   "updateCheck": true,
+  "autoUpdate": true,
   "updateCheckIntervalHours": 24,
   "providers": [],
   "mcpServers": {},
@@ -836,7 +851,8 @@ export SPAVN_LOCAL_BASE_URL=http://localhost:8080/v1</code></pre></div>
             <tr><td><code>busy_input_mode</code></td><td><code>steer</code> interrupts mid-turn, <code>queue</code> defers</td></tr>
             <tr><td><code>language</code></td><td><code>tr</code> · <code>en</code> — default <code>en</code> (tr via <code>tr_*</code> locales or <code>SPAVN_LANG</code>)</td></tr>
             <tr><td><code>byokCatalog</code></td><td><code>true</code> merges the built-in catalog; <code>false</code> runs the list from <code>providers</code> only</td></tr>
-            <tr><td><code>updateCheck</code></td><td>One background release check per interval</td></tr>
+            <tr><td><code>updateCheck</code></td><td>Background release check at startup (default <code>true</code>)</td></tr>
+            <tr><td><code>autoUpdate</code></td><td>OMP-style background self-update for standalone installs (default <code>true</code>; 6h retry hold-off)</td></tr>
             <tr><td><code>updateCheckIntervalHours</code></td><td>Hours between checks, minimum 1, default 24</td></tr>
             <tr><td><code>updateCheckUrl</code></td><td>Endpoint answering with <code>tag_name</code>; unset derives from the packaged repo, empty disables</td></tr>
           </tbody>
@@ -924,6 +940,7 @@ export SPAVN_LOCAL_BASE_URL=http://localhost:8080/v1</code></pre></div>
             <tr><td><code>SPAVN_LOCAL_MODELS_URL</code> <code>SPAVN_LOCAL_BASE_URL</code></td><td>Override local discovery / local base URL</td></tr>
             <tr><td><code>SPAVN_WEB_SEARCH_URL</code></td><td>HTTP MCP endpoint for <code>web</code> when <code>webSearchUrl</code> is unset</td></tr>
             <tr><td><code>SPAVN_UPDATE_CHECK</code></td><td><code>0</code> disables the release check</td></tr>
+            <tr><td><code>SPAVN_AUTO_UPDATE</code></td><td><code>0</code> disables background auto-update while keeping version notices</td></tr>
             <tr><td><code>SPAVN_INSTALL_DIR</code> <code>SPAVN_LOCAL_BIN</code></td><td>Install script target directory / local binary to install</td></tr>
             <tr><td><code>OPENAI_API_KEY</code> <code>ANTHROPIC_API_KEY</code> <code>GEMINI_API_KEY</code> <code>GROQ_API_KEY</code> <code>DEEPSEEK_API_KEY</code> <code>XAI_API_KEY</code> <code>OPENROUTER_API_KEY</code></td><td>Provider credentials</td></tr>
           </tbody>
@@ -1081,29 +1098,38 @@ export SPAVN_LOCAL_BASE_URL=http://localhost:8080/v1</code></pre></div>
       <div class="kick">13 · Behaviour</div>
       <h2>Updates<a class="anchor" href="#update" aria-label="Link to Updates">#</a></h2>
       <p class="lead">
-        There is no auto-updater and no daemon. The binary compares its own version against the newest
-        published tag and tells you the command to run.
+        OMP-style background self-update for standalone installs — with SHA-256 verification, platform asset readiness
+        checks, fresh-inode staging, and a live version indicator right next to the welcome banner.
       </p>
 
       <ul>
-        <li><strong>Background check</strong> — once per <code>updateCheckIntervalHours</code> (default 24), a single GET. Nothing is downloaded and nothing is executed.</li>
-        <li><strong>Banner notice</strong> — when a newer release is known, the welcome output carries a box with both versions and the upgrade command.</li>
-        <li><strong>Mid-session notice</strong> — if the check finishes later, the notice is parked and printed once the prompt is idle. It is never shown twice.</li>
-        <li><strong><code>/update</code></strong> (or <code>spavn update</code>) — verify SHA-256 and upgrade in place for script installs, or print the package-manager command for Homebrew/Cargo.</li>
+        <li><strong>Background auto-update (<code>autoUpdate: true</code>)</strong> — on startup, standalone installs verify that this platform's release tarball is already uploaded, download &amp; SHA-256-verify it, stage it onto a fresh inode (ad-hoc signed on macOS as <code>dev.spavn.cli</code>), and confirm the new binary with <code>--version</code>.</li>
+        <li><strong>Live welcome banner indicator</strong> — shows <code>→ vX.Y.Z (updating…)</code> while downloading/staging and <code>→ vX.Y.Z (ready · restart)</code> once installed. Persistent state lives in <code>~/.spavn/auto-update.json</code> with a 6-hour retry hold-off per version.</li>
+        <li><strong>Package-manager safety</strong> — Homebrew and Cargo installs are never overwritten in place; SPAVN surfaces <code>brew upgrade spavn</code> or <code>cargo install spavn --locked --force</code> instead.</li>
+        <li><strong><code>/update</code> &amp; <code>spavn update</code></strong> — supports <code>-c/--check</code> (check without installing) and <code>-f/--force</code> (reinstall even when current). Inside fullscreen TUI, <code>/update</code> cleanly leaves alt-screen before re-execing with your active session preserved.</li>
       </ul>
 
-      <div class="cb"><button class="copy" type="button">copy</button><pre><code>/update
+      <div class="cb"><button class="copy" type="button">copy</button><pre><code># In-app slash command (preserves session and re-execs)
+/update
+/update --check
+/update --force
 
-# the command it chooses depends on how this binary was installed
+# Headless CLI (OMP-parity flags)
+spavn update
+spavn update --check
+spavn update --force
+
+# Package-manager installs print the matching upgrade command:
 #   brew  →  brew upgrade spavn
-#   cargo →  cargo install spavn --locked --force
-#   curl  →  curl -fsSL https://spavn.dev/install.sh | sh</code></pre></div>
+#   cargo →  cargo install spavn --locked --force</code></pre></div>
 
       <h3>Turning it off</h3>
       <div class="cb"><button class="copy" type="button">copy</button><pre><code>// ~/.spavn/config.json
-{ "updateCheck": false }
+{ "autoUpdate": false }        // keep version notices, skip background download
+{ "updateCheck": false }       // disable all network release checks
 
 # or per invocation
+SPAVN_AUTO_UPDATE=0 spavn
 SPAVN_UPDATE_CHECK=0 spavn</code></pre></div>
       <p>
         <code>/update</code> says the check is disabled rather than falsely reporting "up to date".

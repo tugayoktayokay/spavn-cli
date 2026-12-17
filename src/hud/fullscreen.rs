@@ -1855,6 +1855,35 @@ fn build_composer(
         t.border_focus
     };
 
+    let queued_total = c.queued_count;
+    let queued_items = if queued_total > 0 {
+        crate::list_queued_messages()
+    } else {
+        Vec::new()
+    };
+    let steer_total = crate::steer_message_count();
+    let queue_pill = match (steer_total > 0, queued_total > 0) {
+        (true, true) => format!(
+            " · {}⚡ Steer {}{} · {}📥 {} {}{}",
+            t.warning,
+            steer_total,
+            RESET,
+            t.success,
+            crate::config::tr_en("Sırada", "Queued"),
+            queued_total,
+            RESET
+        ),
+        (true, false) => format!(" · {}⚡ Steer {}{}", t.warning, steer_total, RESET),
+        (false, true) => format!(
+            " · {}📥 {} {}{}",
+            t.warning,
+            crate::config::tr_en("Sırada", "Queued"),
+            queued_total,
+            RESET
+        ),
+        (false, false) => String::new(),
+    };
+
     // Top border with live status, Steer/Queue intervention pill, or prompt label.
     let top_title = if let Some(lbl) = c.busy_label {
         const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -1863,28 +1892,28 @@ fn build_composer(
         if !c.chars.is_empty() {
             match c.steer_mode {
                 Some(true) => format!(
-                    " {}⚡ STEER{} {}· Anında araya gir (Enter: gönder · Tab: QUEUE){} ",
-                    t.warning, RESET, t.muted, RESET
+                    " {}⚡ STEER{} {}· Anında araya gir (Enter: gönder · Tab: QUEUE){}{} ",
+                    t.warning, RESET, t.muted, RESET, queue_pill
                 ),
                 Some(false) => format!(
-                    " {}📥 QUEUE{} {}· Sıraya al (Enter: ekle · Tab: STEER){} ",
-                    t.accent, RESET, t.muted, RESET
+                    " {}📥 QUEUE{} {}· Sıraya al (Enter: ekle · Tab: STEER){}{} ",
+                    t.accent, RESET, t.muted, RESET, queue_pill
                 ),
                 None => format!(
-                    " {}{} {}{} {}({:.1}s · Esc: durdur){} ",
-                    t.accent, FRAMES[idx], lbl, RESET, t.muted, secs, RESET
+                    " {}{} {}{} {}({:.1}s · Esc: durdur){}{} ",
+                    t.accent, FRAMES[idx], lbl, RESET, t.muted, secs, RESET, queue_pill
                 ),
             }
         } else {
             format!(
-                " {}{} {}{} {}({:.1}s · Esc: durdur){} ",
-                t.accent, FRAMES[idx], lbl, RESET, t.muted, secs, RESET
+                " {}{} {}{} {}({:.1}s · Esc: durdur){}{} ",
+                t.accent, FRAMES[idx], lbl, RESET, t.muted, secs, RESET, queue_pill
             )
         }
-    } else if c.queued_count > 0 {
+    } else if queued_total > 0 {
         format!(
-            " {}❯{} {}Sırada {} mesaj{} ",
-            t.accent, RESET, t.warning, c.queued_count, RESET
+            " {}❯{} {}📥 Sırada {} mesaj{} ",
+            t.accent, RESET, t.warning, queued_total, RESET
         )
     } else {
         format!(" {}❯{} {}Mesaj yazın{} ", t.accent, RESET, t.muted, RESET)
@@ -1974,7 +2003,50 @@ fn build_composer(
         (rendered, cursor_r.saturating_sub(start), cursor_x)
     };
 
-    let mut out = Vec::with_capacity(input_rows.len() + 3);
+    let mut out = Vec::with_capacity(input_rows.len() + 4);
+    let mut header_rows = 1usize; // top_border
+    if queued_total > 0 || steer_total > 0 {
+        let preview_raw = queued_items
+            .first()
+            .map(|s| s.replace(['\n', '\r'], " "))
+            .unwrap_or_default();
+        let hint = if queued_total > 1 {
+            crate::config::tr_en(
+                "↑ düzenle · /queue seç · Ctrl+X iptal",
+                "↑ edit · /queue pick · Ctrl+X cancel",
+            )
+        } else {
+            crate::config::tr_en("↑ düzenle · Ctrl+X iptal", "↑ edit · Ctrl+X cancel")
+        };
+        let prefix = if steer_total > 0 && queued_total == 0 {
+            format!(
+                "  {}⚡ {} ({}){}  {}· {}{}",
+                t.warning,
+                crate::config::tr_en("Steer beklemede", "Steer pending"),
+                steer_total,
+                RESET,
+                t.muted,
+                hint,
+                RESET
+            )
+        } else {
+            let label = format!(
+                "  {}📥 {} ({}):{} ",
+                t.warning,
+                crate::config::tr_en("Sırada", "Queued"),
+                queued_total,
+                RESET
+            );
+            let suffix = format!("  {}· {}{}", t.muted, hint, RESET);
+            let budget = cols
+                .saturating_sub(visible_width(&label) + visible_width(&suffix) + 2)
+                .max(8);
+            let (clipped, _) = crate::ansi::truncate_ansi_to_width_ellipsis(&preview_raw, budget);
+            format!("{}{}{}{}{}", label, t.text, clipped, RESET, suffix)
+        };
+        out.push(fit_width(&prefix, cols, ""));
+        header_rows += 1;
+    }
     out.push(fit_width(&top_border, cols, ""));
     for r in &input_rows {
         let inner_fit = fit_width(r, inner, t.composer_bg);
@@ -1994,8 +2066,8 @@ fn build_composer(
     let bot_border = format!(" {}╰{}╯{}", border_col, "─".repeat(inner), RESET);
     out.push(fit_width(&bot_border, cols, ""));
 
-    // Cursor sits inside `input_rows` (offset +1 for top_border), column = 1(" ") + 1("│") + pfx_w + cur_col_in_text + 1 (1-based)
-    let cursor_rel_row = 1 + cur_row;
+    // Cursor sits inside `input_rows` (offset +header_rows), column = 1(" ") + 1("│") + pfx_w + cur_col_in_text + 1 (1-based)
+    let cursor_rel_row = header_rows + cur_row;
     let cursor_col = 2 + pfx_w + cur_col_in_text + 1;
     (out, cursor_rel_row, cursor_col)
 }
@@ -2386,5 +2458,37 @@ mod tests {
         let clean0 = crate::hud::toolcard::sanitize(&wrapped[0]);
         assert!(!clean0.ends_with("pa"));
         assert!(wrapped.iter().any(|l| l.contains("paneli")));
+    }
+
+    #[test]
+    fn composer_shows_queue_badge_and_preview_while_busy() {
+        crate::clear_queued_messages();
+        crate::clear_steer_messages();
+        crate::push_queued_message("sonraki görev kontrolü".to_string());
+        let meta = FullScreenMeta {
+            model_key: "gemini".to_string(),
+            ..Default::default()
+        };
+        let empty: Vec<char> = Vec::new();
+        let view = ComposerView {
+            chars: &empty,
+            cursor_pos: 0,
+            selection: None,
+            suggestions: &[],
+            suggestion_idx: None,
+            busy_label: Some("Düşünce akışı"),
+            busy_elapsed_secs: Some(5.0),
+            queued_count: 1,
+            steer_mode: None,
+        };
+        let (lines, cur_row, _) = build_composer(&meta, &view, 90);
+        crate::clear_queued_messages();
+        for l in &lines {
+            assert_eq!(visible_width(l), 90);
+        }
+        // Row 0 is the queue preview strip above the composer top border; cursor shifts to row 2.
+        assert!(lines[0].contains("sonraki görev kontrolü"));
+        assert!(lines[1].contains("📥"));
+        assert_eq!(cur_row, 2);
     }
 }

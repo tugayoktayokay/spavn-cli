@@ -507,20 +507,20 @@ pub(crate) fn bar_for_pct(pct: f64) -> String {
 pub fn render_full_quota_card() {
     let cfg = load_user_config();
     let Some(ref script_raw) = cfg.quota_full_script else {
-        println!(
-            "\n{}ℹ️  External quota script is not defined (~/.spavn/config.json -> quota_full_script). For BYOK provider status, use the `/byok` command.{}",
+        crate::hud::emit_line(&format!(
+            "{}ℹ️  External quota script is not defined (~/.spavn/config.json -> quota_full_script). For BYOK provider status, use the `/byok` command.{}",
             YELLOW, RESET
-        );
+        ));
         return;
     };
     let script_path = expand_user_path(script_raw);
     if !script_path.exists() {
-        println!(
-            "\n{}Quota script not found: {}{}",
+        crate::hud::emit_line(&format!(
+            "{}Quota script not found: {}{}",
             YELLOW,
             script_path.display(),
             RESET
-        );
+        ));
         return;
     }
 
@@ -536,29 +536,36 @@ pub fn render_full_quota_card() {
     spin.stop();
 
     let Ok(o) = out else {
-        println!("{}Could not fetch quota info.{}", RED, RESET);
+        crate::hud::emit_line(&format!("{}Could not fetch quota info.{}", RED, RESET));
         return;
     };
     let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&o.stdout) else {
-        println!("{}Rate limit response could not be parsed.{}", RED, RESET);
+        crate::hud::emit_line(&format!(
+            "{}Rate limit response could not be parsed.{}",
+            RED, RESET
+        ));
         return;
     };
 
     let (_, cols) = term_size();
     let panel_w = cols.saturating_sub(2).clamp(32, 82);
     let top_dash = panel_w.saturating_sub(30);
-    println!(
-        "\n{}╭─ 🔋 SPAVN RATE LIMIT PANEL {}{}",
+    let mut lines_out = Vec::new();
+    lines_out.push(format!(
+        "{}╭─ 🔋 SPAVN RATE LIMIT PANEL {}{}",
         CYAN,
         "─".repeat(top_dash),
         RESET
-    );
+    ));
     if let Some(arr) = parsed.as_array() {
         for acc in arr {
             let email = acc.get("email").and_then(|v| v.as_str()).unwrap_or("?");
             let active = acc.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
             let badge = if active { "🟢 [ACTIVE]" } else { "⚪" };
-            println!("{}│{} {} {}{}{}", CYAN, RESET, badge, BOLD, email, RESET);
+            lines_out.push(format!(
+                "{}│{} {} {}{}{}",
+                CYAN, RESET, badge, BOLD, email, RESET
+            ));
             if let Some(groups) = acc.get("groups").and_then(|v| v.as_array()) {
                 for g in groups {
                     let gname = g.get("displayName").and_then(|v| v.as_str()).unwrap_or("");
@@ -569,7 +576,7 @@ pub fn render_full_quota_card() {
                                 .get("remainingPercent")
                                 .and_then(|v| v.as_f64())
                                 .unwrap_or(0.0);
-                            println!(
+                            lines_out.push(format!(
                                 "{}│{}    ├─ {:<18} {:<26} {} {:>5.1}%",
                                 CYAN,
                                 RESET,
@@ -577,19 +584,20 @@ pub fn render_full_quota_card() {
                                 bname,
                                 bar_for_pct(pct),
                                 pct
-                            );
+                            ));
                         }
                     }
                 }
             }
         }
     }
-    println!(
+    lines_out.push(format!(
         "{}╰{}{}",
         CYAN,
         "─".repeat(panel_w.saturating_sub(1)),
         RESET
-    );
+    ));
+    crate::hud::emit_line(&lines_out.join("\n"));
 }
 
 pub fn render_fleet_radar() {
@@ -640,12 +648,13 @@ pub fn render_fleet_radar() {
     let (_, cols) = term_size();
     let panel_w = cols.saturating_sub(2).clamp(36, 82);
     let top_dash = panel_w.saturating_sub(56);
-    println!(
-        "\n{}╭─ 🛰️  SPAVN HEDEF SUNUCU RADARI (~/.spavn/config.json) {}{}",
+    let mut lines_out = Vec::new();
+    lines_out.push(format!(
+        "{}╭─ 🛰️  SPAVN HEDEF SUNUCU RADARI (~/.spavn/config.json) {}{}",
         CYAN,
         "─".repeat(top_dash),
         RESET
-    );
+    ));
     for (label, ok, ms, up) in results {
         let status = if ok {
             format!("{}🟢 ONLINE ({:>3}ms){}", GREEN, ms, RESET)
@@ -657,14 +666,15 @@ pub fn render_fleet_radar() {
             CYAN, RESET, label, status, DIM, up, RESET
         );
         let (trunc, _) = truncate_ansi_to_width(&row, panel_w);
-        println!("{}", trunc);
+        lines_out.push(trunc);
     }
-    println!(
+    lines_out.push(format!(
         "{}╰{}{}",
         CYAN,
         "─".repeat(panel_w.saturating_sub(1)),
         RESET
-    );
+    ));
+    crate::hud::emit_line(&lines_out.join("\n"));
 }
 
 pub fn render_assistant_header(model_key: &str) {
@@ -798,7 +808,7 @@ pub fn render_session_resume_preview(session_path: &Path, messages: &[ChatMessag
         RESET
     );
     let (trunc, _) = truncate_ansi_to_width(&raw, full_w);
-    println!("\n{}", trunc);
+    crate::hud::emit_line(&trunc);
 }
 
 #[cfg(test)]

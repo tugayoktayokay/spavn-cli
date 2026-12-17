@@ -884,15 +884,15 @@ fn main() {
         && !endpoint.has_quota_pool
         && (endpoint.api_key.is_empty() || endpoint.api_key == "local")
     {
-        println!(
-            "\n{}👋 {}{}",
+        hud::emit_line(&format!(
+            "{}👋 {}{}",
             YELLOW,
             tr_en(
                 "İlk kurulum: Henüz aktif bir API anahtarı veya yerel model yapılandırılmamış. Sağlayıcı kurulum sihirbazı açılıyor (/login)...",
                 "First-run setup: No active API key or local model configured yet. Opening provider setup wizard (/login)..."
             ),
             RESET
-        );
+        ));
         if let Some(new_model_key) = hud::interactive_provider_login(None) {
             endpoint = resolve_endpoint(&new_model_key);
             let key = endpoint.key.clone();
@@ -967,14 +967,25 @@ fn main() {
         // Automatically pop next queued message if available and no edit prefill is pending!
         let mut input = if prefill_input.is_none() {
             if let Some(queued_msg) = spavn::state::pop_next_queued_message() {
-                println!(
-                    "\n{}📥 [Auto-running from queue ({} remaining)]: {}{}{}",
-                    GREEN,
-                    queued_message_count(),
-                    BOLD,
-                    queued_msg,
-                    RESET
-                );
+                let remaining = queued_message_count();
+                if hud::is_fullscreen_active() {
+                    hud::push_notice(&format!(
+                        "{}📥 {} ({} {}): {}{}{}",
+                        GREEN,
+                        tr_en("Sıradaki mesaj çalışıyor", "Running queued message"),
+                        remaining,
+                        tr_en("kaldı", "remaining"),
+                        BOLD,
+                        queued_msg,
+                        RESET
+                    ));
+                    hud::fullscreen::repaint_live_stream();
+                } else {
+                    println!(
+                        "\n{}📥 [Auto-running from queue ({} remaining)]: {}{}{}",
+                        GREEN, remaining, BOLD, queued_msg, RESET
+                    );
+                }
                 queued_msg
             } else {
                 let draft = hud::take_spinner_draft();
@@ -999,12 +1010,20 @@ fn main() {
                     PromptEvent::CyclePhase => {
                         active_phase = active_phase.toggled();
                         ctx.phase = active_phase;
-                        println!(
-                            "\n{}{} — phase changed{}",
-                            CYAN,
-                            active_phase.badge(),
-                            RESET
-                        );
+                        if hud::is_fullscreen_active() {
+                            hud::fullscreen::push_toast(&format!(
+                                "{} — {}",
+                                active_phase.badge(),
+                                tr_en("faz değişti", "phase changed")
+                            ));
+                        } else {
+                            println!(
+                                "\n{}{} — phase changed{}",
+                                CYAN,
+                                active_phase.badge(),
+                                RESET
+                            );
+                        }
                         continue;
                     }
                     PromptEvent::ShowSkills => "/skills".to_string(),
@@ -1035,12 +1054,20 @@ fn main() {
                 PromptEvent::CyclePhase => {
                     active_phase = active_phase.toggled();
                     ctx.phase = active_phase;
-                    println!(
-                        "\n{}{} — phase changed{}",
-                        CYAN,
-                        active_phase.badge(),
-                        RESET
-                    );
+                    if hud::is_fullscreen_active() {
+                        hud::fullscreen::push_toast(&format!(
+                            "{} — {}",
+                            active_phase.badge(),
+                            tr_en("faz değişti", "phase changed")
+                        ));
+                    } else {
+                        println!(
+                            "\n{}{} — phase changed{}",
+                            CYAN,
+                            active_phase.badge(),
+                            RESET
+                        );
+                    }
                     continue;
                 }
                 PromptEvent::ShowSkills => "/skills".to_string(),

@@ -1461,6 +1461,26 @@ impl LiveSpinner {
                                                         should_break = true;
                                                     } else if matches!(
                                                         trimmed.as_str(),
+                                                        "/queue" | "/qlist" | "/qedit"
+                                                    ) {
+                                                        if let super::QueueAction::EditMessage(
+                                                            msg_to_edit,
+                                                        ) = super::interactive_queue_manager()
+                                                        {
+                                                            state.typing_buf =
+                                                                msg_to_edit.chars().collect();
+                                                            state.typing_cursor =
+                                                                state.typing_buf.len();
+                                                            state.typing_sel_anchor = None;
+                                                            state.is_typing =
+                                                                !state.typing_buf.is_empty();
+                                                        }
+                                                        if super::fullscreen::is_fullscreen_active()
+                                                        {
+                                                            super::fullscreen::invalidate_screen_diff();
+                                                        }
+                                                    } else if matches!(
+                                                        trimmed.as_str(),
                                                         "/qclear"
                                                             | "/queue clear"
                                                             | "/qcancel"
@@ -1468,13 +1488,31 @@ impl LiveSpinner {
                                                     ) {
                                                         crate::clear_queued_messages();
                                                         crate::clear_steer_messages();
+                                                        super::fullscreen::push_toast(tr_en(
+                                                            "🗑️ Kuyruk temizlendi",
+                                                            "🗑️ Queue cleared",
+                                                        ));
                                                     } else {
                                                         crate::push_queued_message(trimmed.clone());
+                                                        super::fullscreen::push_toast(&format!(
+                                                            "📥 {} ({})",
+                                                            tr_en("Sıraya alındı", "Queued"),
+                                                            crate::queued_message_count()
+                                                        ));
                                                     }
                                                 } else if state.steer_mode.unwrap_or(false) {
                                                     crate::push_steer_message(trimmed);
+                                                    super::fullscreen::push_toast(&format!(
+                                                        "⚡ {}",
+                                                        tr_en("Steer gönderildi", "Steer sent")
+                                                    ));
                                                 } else {
                                                     crate::push_queued_message(trimmed);
+                                                    super::fullscreen::push_toast(&format!(
+                                                        "📥 {} ({})",
+                                                        tr_en("Sıraya alındı", "Queued"),
+                                                        crate::queued_message_count()
+                                                    ));
                                                 }
                                             }
                                             bi += 1;
