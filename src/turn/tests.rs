@@ -153,42 +153,59 @@ fn local_prune_budget_keeps_full_tool_output_until_50pct_window() {
 }
 
 #[test]
-fn cloud_prune_budget_stays_at_25pct_window() {
-    // Cloud models keep the original ~25% (clamped 64k) budget so their behavior is unchanged.
+fn proportional_midpoint_prune_budget_applies_to_local_and_cloud() {
+    // Both local and cloud models prune proportionally at 50% of their declared context window
+    // (capped at 345k): ~240k tokens stays intact on a 1M window and skeletonizes on a 200k window (midpoint 100k).
     use spavn::router::ChatMessage;
-    let mut msgs = vec![ChatMessage::system("sys".to_string())];
-    for i in 0..240 {
-        msgs.push(ChatMessage::user(format!("q{i}")));
-        msgs.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: Some("ok".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-            name: None,
-            thought_signature: None,
-            reasoning_content: None,
-        });
-        msgs.push(ChatMessage::tool_result(
-            format!("c{i}"),
-            "read",
-            "x".repeat(1200),
-        ));
+    let build_msgs = |turns: usize, payload_len: usize| {
+        let mut msgs = vec![ChatMessage::system("sys".to_string())];
+        for i in 0..turns {
+            msgs.push(ChatMessage::user(format!("q{i}")));
+            msgs.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: Some("ok".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                thought_signature: None,
+                reasoning_content: None,
+            });
+            msgs.push(ChatMessage::tool_result(
+                format!("c{i}"),
+                "read",
+                "x".repeat(payload_len),
+            ));
+        }
+        msgs
+    };
+    let count_pruned = |view: &[ChatMessage]| -> usize {
+        view.iter()
+            .filter(|m| {
+                m.content
+                    .as_deref()
+                    .map(|c| c.contains("[SPAVN Context Compactor"))
+                    .unwrap_or(false)
+            })
+            .count()
+    };
+
+    let msgs_240k = build_msgs(300, 3_200);
+    for is_local in [false, true] {
+        // 1M window (midpoint capped at 345k): ~240k tokens must stay unpruned.
+        let view_1m = super::compact_messages_for_model(&msgs_240k, is_local, 1_000_000);
+        assert_eq!(
+            count_pruned(&view_1m),
+            0,
+            "1M window (capped at 345k) must preserve prefix at ~240k tokens (is_local={is_local})"
+        );
+
+        // 200k window (50% midpoint = 100k): ~240k tokens crosses 50% -> skeletonizes.
+        let view_200k = super::compact_messages_for_model(&msgs_240k, is_local, 200_000);
+        assert!(
+            count_pruned(&view_200k) > 10,
+            "200k window (midpoint 100k) should skeletonize past ~240k tokens (is_local={is_local})"
+        );
     }
-    // ~96k tool chars on a 1M window: past the 64k cloud budget -> skeletonization expected.
-    let view = super::compact_messages_for_model(&msgs, false, 1_000_000);
-    let skeleton_count: usize = view
-        .iter()
-        .filter(|m| {
-            m.content
-                .as_deref()
-                .map(|c| c.contains("[SPAVN Context Compactor"))
-                .unwrap_or(false)
-        })
-        .count();
-    assert!(
-        skeleton_count > 10,
-        "cloud model should skeletonize past 64k budget",
-    )
 }
 #[test]
 fn supersede_prune_replaces_stale_reads_before_turn_anchor() {
@@ -530,14 +547,14 @@ fn quiet_progress_line_is_single_line_and_bounded() {
 
 #[test]
 fn investigation_budget_locks_diagnosis_and_allows_only_mutations() {
-    // Cloud: soft 10, hard 16; local: soft 8, hard 12.
-    assert!(!super::investigation_nudge_due(9, false));
-    assert!(super::investigation_nudge_due(10, false));
-    assert!(!super::investigation_nudge_due(11, false));
-    assert!(super::investigation_nudge_due(14, false));
-    assert!(!super::investigation_nudge_due(16, false));
-    assert!(!super::investigation_hard_locked(15, false));
-    assert!(super::investigation_hard_locked(16, false));
+    // Cloud: soft 16, hard 32; local: soft 8, hard 12.
+    assert!(!super::investigation_nudge_due(15, false));
+    assert!(super::investigation_nudge_due(16, false));
+    assert!(!super::investigation_nudge_due(17, false));
+    assert!(super::investigation_nudge_due(20, false));
+    assert!(!super::investigation_nudge_due(32, false));
+    assert!(!super::investigation_hard_locked(31, false));
+    assert!(super::investigation_hard_locked(32, false));
 
     assert!(super::investigation_nudge_due(8, true));
     assert!(!super::investigation_nudge_due(12, true));

@@ -926,6 +926,60 @@ pub fn tool_definitions_for_turn_with_session(
     )
 }
 
+/// Structural check: true when `cwd` looks like a web/UI workspace (web manifest or UI
+/// templates/assets in root or standard web subdirectories). Bounded and fast (<1ms) so
+/// local models get `browser` based on project structure rather than prompt wording.
+fn workspace_has_web_ui(cwd: &std::path::Path) -> bool {
+    const MANIFESTS: &[&str] = &[
+        "package.json",
+        "index.html",
+        "vite.config.ts",
+        "vite.config.js",
+        "next.config.js",
+        "next.config.mjs",
+        "next.config.ts",
+        "nuxt.config.ts",
+        "svelte.config.js",
+        "astro.config.mjs",
+    ];
+    if MANIFESTS.iter().any(|f| cwd.join(f).is_file()) {
+        return true;
+    }
+    const UI_EXTS: &[&str] = &["html", "htm", "css", "scss", "jsx", "tsx", "vue", "svelte"];
+    let has_ui_file = |dir: &std::path::Path| -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.take(64).flatten().any(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| UI_EXTS.iter().any(|u| ext.eq_ignore_ascii_case(u)))
+        })
+    };
+    if has_ui_file(cwd) {
+        return true;
+    }
+    const WEB_DIRS: &[&str] = &[
+        "static",
+        "templates",
+        "public",
+        "src",
+        "app",
+        "web",
+        "frontend",
+        "ui",
+        "client",
+        "pages",
+        "components",
+    ];
+    WEB_DIRS
+        .iter()
+        .map(|d| cwd.join(d))
+        .any(|d| d.is_dir() && has_ui_file(&d))
+}
+
 /// Same as [`tool_definitions_for_turn_with_session`] but resolves project
 /// extensions from an explicit workspace directory (spavn's process cwd is not
 /// necessarily the project root).
@@ -998,7 +1052,8 @@ pub fn tool_definitions_for_turn_with_session_in(
     {
         unlocked_local_tools.insert("eval".to_string());
     }
-    if lower.contains("browser")
+    if workspace_has_web_ui(cwd)
+        || lower.contains("browser")
         || lower.contains("screenshot")
         || lower.contains("http://")
         || lower.contains("https://")
@@ -1270,5 +1325,59 @@ mod tests {
         assert!(props.contains_key("new_text"));
         assert!(!props.contains_key("start_line"));
         assert!(!props.contains_key("end_line"));
+    }
+
+    #[test]
+    fn local_browser_unlocks_structurally_for_web_workspaces_without_keywords() {
+        let base = std::env::temp_dir().join(format!("spavn-web-detect-{}", std::process::id()));
+        let web_dir = base.join("web");
+        let rust_dir = base.join("rust");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(web_dir.join("static")).unwrap();
+        std::fs::write(web_dir.join("static/index.html"), "<html></html>").unwrap();
+        std::fs::create_dir_all(rust_dir.join("src")).unwrap();
+        std::fs::write(rust_dir.join("src/main.rs"), "fn main() {}").unwrap();
+
+        // Web workspace unlocks `browser` even on a prompt with zero UI keywords.
+        let mut unlocked_web = std::collections::BTreeSet::new();
+        let defs_web = tool_definitions_for_turn_with_session_in(
+            AgentPhase::Code,
+            true,
+            "fix it",
+            &mut unlocked_web,
+            &web_dir,
+        );
+        let names_web: Vec<&str> = defs_web
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["function"]["name"].as_str())
+            .collect();
+        assert!(
+            names_web.contains(&"browser"),
+            "web workspace should unlock browser structurally"
+        );
+
+        // Pure non-web workspace keeps `browser` locked on a generic prompt.
+        let mut unlocked_rust = std::collections::BTreeSet::new();
+        let defs_rust = tool_definitions_for_turn_with_session_in(
+            AgentPhase::Code,
+            true,
+            "fix it",
+            &mut unlocked_rust,
+            &rust_dir,
+        );
+        let names_rust: Vec<&str> = defs_rust
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["function"]["name"].as_str())
+            .collect();
+        assert!(
+            !names_rust.contains(&"browser"),
+            "non-web workspace must not unlock browser on generic prompt"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

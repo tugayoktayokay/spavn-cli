@@ -20,8 +20,7 @@ use spavn::session::{
 use spavn::skills::expand_inline_skills;
 use spavn::slash_commands::{dispatch_slash_command, SlashCtx, SlashOutcome};
 use spavn::spavn_engine::{
-    dispatch_optional_role_from_prompt, record_knowledge_artifact, retrieve_relevant_artifacts,
-    AgentPhase, AgentRoleKey,
+    record_knowledge_artifact, retrieve_relevant_artifacts, AgentPhase, AgentRoleKey,
 };
 use spavn::state::{install_sigint_handler, push_queued_message, queued_message_count};
 use spavn::tools::{AccessMode, ToolContext};
@@ -664,7 +663,7 @@ fn main() {
         }
         hud::set_window_topic(&raw_text);
         let (mut expanded_text, activated_skills) = expand_inline_skills(&raw_text);
-        let optional_role = dispatch_optional_role_from_prompt(&raw_text);
+        let optional_role: Option<AgentRoleKey> = None;
         ctx.current_model = endpoint.key.clone();
         ctx.current_prompt = raw_text.clone();
         if !endpoint.is_local() {
@@ -1041,11 +1040,7 @@ fn main() {
         }
 
         let (mut expanded_input, activated_skills) = expand_inline_skills(&input);
-        let optional_role = if active_role == AgentRoleKey::Auto {
-            dispatch_optional_role_from_prompt(&input)
-        } else {
-            Some(active_role)
-        };
+        let optional_role = (active_role != AgentRoleKey::Auto).then_some(active_role);
         if !endpoint.is_local() {
             let relevant_artifacts = retrieve_relevant_artifacts(&cwd, &input, 2);
             if !relevant_artifacts.is_empty() {

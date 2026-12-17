@@ -251,104 +251,20 @@ impl AgentPhase {
     }
 }
 
-/// True when `kw` starts a word in `text`. Suffixes stay allowed (Turkish "incelesene",
-/// "testleri"), but a keyword inside another word ("latest", "Authenticate") does not count.
-fn starts_a_word(text: &str, kw: &str) -> bool {
-    text.match_indices(kw).any(|(i, _)| {
-        text[..i]
-            .chars()
-            .next_back()
-            .map_or(true, |c| !c.is_alphanumeric())
-    })
-}
-
-/// Keyword router that returns `None` when no engineering role keyword matched (general chat,
-/// product research, bare URLs), so callers avoid injecting `[SPAVN ROLE: CODER]` into non-coding turns.
-pub fn dispatch_optional_role_from_prompt(prompt: &str) -> Option<AgentRoleKey> {
-    // URLs carry file names and query strings (`Test%20Bulgular.xlsx`), not intent.
-    // Normalize Turkish dotted capital 'İ' (which Rust lowers to "i\u{307}") before keyword matching.
-    let lower = prompt
-        .replace('İ', "i")
-        .to_lowercase()
-        .replace('\u{307}', "")
-        .split_whitespace()
-        .filter(|w| !w.contains("://") && !w.starts_with("www."))
-        .collect::<Vec<_>>()
-        .join(" ");
-    // Security and Reviewer take priority over Coder on 1-1 ties (e.g. "fix security bug"),
-    // while Coder precedes Test/Docs/Refactor so combined "fix and add test" routes to Coder.
-    let rules: &[(AgentRoleKey, &[&str])] = &[
-        (
-            AgentRoleKey::Security,
-            &[
-                "security",
-                "vulnerab",
-                "secret",
-                "cve",
-                "xss",
-                "sqli",
-                "owasp",
-                "injection",
-                "csrf",
-                "auth",
-            ],
-        ),
-        (AgentRoleKey::Reviewer, &["review", "audit"]),
-        (
-            AgentRoleKey::Coder,
-            &["implement", "fix", "patch", "build", "bug"],
-        ),
-        (
-            AgentRoleKey::Research,
-            &[
-                "research",
-                "araştır",
-                "arastir",
-                "investigate",
-                "derinlemesine",
-                "kaynakl",
-            ],
-        ),
-        (
-            AgentRoleKey::Test,
-            &[
-                "test", "spec", "coverage", "vitest", "jest", "pytest", "ctest", "unit", "e2e",
-            ],
-        ),
-        (
-            AgentRoleKey::Docs,
-            &["readme", "document", "jsdoc", "comment", "wiki", "docs"],
-        ),
-        (
-            AgentRoleKey::Refactor,
-            &["refactor", "cleanup", "rename", "dedup"],
-        ),
-    ];
-
-    let mut best: Option<AgentRoleKey> = None;
-    let mut best_score = 0usize;
-    for (role, kws) in rules {
-        let score = kws.iter().filter(|kw| starts_a_word(&lower, kw)).count();
-        if score > best_score {
-            best_score = score;
-            best = Some(*role);
-        }
-    }
-    best
+/// Auto role mode does not guess roles from prompt keywords (OMP / Claude Code model):
+/// roles are only applied when explicitly selected via `/role <name>`.
+pub fn dispatch_optional_role_from_prompt(_prompt: &str) -> Option<AgentRoleKey> {
+    None
 }
 
 /// Applies active phase and role preamble prefixes to a user prompt consistently across CLI and Bridge.
 pub fn decorate_user_prompt(
     expanded: String,
     active_role: AgentRoleKey,
-    raw_prompt: &str,
+    _raw_prompt: &str,
     phase: AgentPhase,
 ) -> (String, Option<AgentRoleKey>) {
-    let optional_role = if active_role == AgentRoleKey::Auto {
-        dispatch_optional_role_from_prompt(raw_prompt)
-    } else {
-        Some(active_role)
-    };
+    let optional_role = (active_role != AgentRoleKey::Auto).then_some(active_role);
     let out = if phase == AgentPhase::Plan {
         if let Some(phase_preamble) = phase.preamble() {
             if let Some(r) = optional_role.filter(|r| {
@@ -375,8 +291,8 @@ pub fn decorate_user_prompt(
     (out, optional_role)
 }
 
-pub fn dispatch_role_from_prompt(prompt: &str) -> AgentRoleKey {
-    dispatch_optional_role_from_prompt(prompt).unwrap_or(AgentRoleKey::Coder)
+pub fn dispatch_role_from_prompt(_prompt: &str) -> AgentRoleKey {
+    AgentRoleKey::Coder
 }
 
 pub fn detect_secrets_in_text(text: &str) -> Vec<&'static str> {
@@ -1707,83 +1623,34 @@ mod engine_tests {
     }
 
     #[test]
-    fn dispatch_role_routes_by_keyword_score() {
-        assert_eq!(
-            dispatch_role_from_prompt("review the diff and denetle edge cases"),
-            AgentRoleKey::Reviewer
-        );
-        assert_eq!(
-            dispatch_role_from_prompt("fix the security vulnerability (zafiyet)"),
-            AgentRoleKey::Security
-        );
-        assert_eq!(
-            dispatch_role_from_prompt("add unit tests and pytest coverage"),
-            AgentRoleKey::Test
-        );
-        assert_eq!(
-            dispatch_role_from_prompt("update the readme and dokümantasyon"),
-            AgentRoleKey::Docs
-        );
-        assert_eq!(
-            dispatch_role_from_prompt("refactor this module and cleanup dead code"),
-            AgentRoleKey::Refactor
-        );
-        assert_eq!(
-            dispatch_role_from_prompt("implement the new streaming feature"),
-            AgentRoleKey::Coder
-        );
-        // Research routes on its own keywords, but implementation intent still wins the tie.
-        assert_eq!(
-            dispatch_role_from_prompt("llama.cpp son sürümünde spec-draft nasıl çalışıyor araştır"),
-            AgentRoleKey::Research
-        );
-        assert_eq!(
-            dispatch_role_from_prompt("research the latest vLLM release notes"),
-            AgentRoleKey::Research
-        );
-        assert_eq!(
-            dispatch_role_from_prompt("fix the crash and research the upstream issue"),
-            AgentRoleKey::Coder
-        );
-    }
+    fn auto_role_never_injects_hidden_keyword_preamble_and_explicit_role_works() {
+        for prompt in [
+            "review the diff and denetle edge cases",
+            "fix the security vulnerability (zafiyet)",
+            "add unit tests and pytest coverage",
+            "SPEC.md dosyasini oku ve OfferForge projesini sifirdan uctan uca gelistir. Tum modulleri, kapsamli pytest testlerini ve README.mdyi yaz",
+            "şu bulguları bizim sistemle karşılaştır https://x.sharepoint.com/Doc.aspx?file=Test%20Bulgular.xlsx",
+        ] {
+            assert_eq!(dispatch_optional_role_from_prompt(prompt), None, "{prompt}");
+            let (out, role) = decorate_user_prompt(
+                prompt.to_string(),
+                AgentRoleKey::Auto,
+                prompt,
+                AgentPhase::Code,
+            );
+            assert_eq!(role, None);
+            assert_eq!(out, prompt, "Auto mode must leave user prompt untouched");
+        }
 
-    #[test]
-    fn dispatch_role_ignores_keywords_inside_words_and_urls() {
-        // A comparison request whose SharePoint link names `Test Bulguları.xlsx` was
-        // routed to TEST and told to write tests.
-        assert_eq!(
-            dispatch_role_from_prompt(
-                "şu bulguları bizim sistemle karşılaştır https://x.sharepoint.com/Doc.aspx?file=Test%20Bulgular.xlsx"
-            ),
-            AgentRoleKey::Coder
+        // Explicit `/role test` still injects its preamble.
+        let (out, role) = decorate_user_prompt(
+            "run checks".to_string(),
+            AgentRoleKey::Test,
+            "run checks",
+            AgentPhase::Code,
         );
-        assert_eq!(
-            dispatch_role_from_prompt("bump to the latest release of the community crate"),
-            AgentRoleKey::Coder
-        );
-        // Turkish suffixes on a keyword still route.
-        assert_eq!(
-            dispatch_role_from_prompt("review this code"),
-            AgentRoleKey::Reviewer
-        );
-        assert_eq!(
-            dispatch_role_from_prompt("testleri yaz"),
-            AgentRoleKey::Test
-        );
-        // Combined fix + test directive ("düzeltip testini yaz") routes to Coder, not Test.
-        assert_eq!(
-            dispatch_role_from_prompt("fix the critical bug and write a test"),
-            AgentRoleKey::Coder
-        );
-        // Turkish capital dotted 'İ' normalizes cleanly and Security beats Coder on 1-1 ties.
-        assert_eq!(
-            dispatch_optional_role_from_prompt("audit & review this module"),
-            Some(AgentRoleKey::Reviewer)
-        );
-        assert_eq!(
-            dispatch_optional_role_from_prompt("fix the security issue"),
-            Some(AgentRoleKey::Security)
-        );
+        assert_eq!(role, Some(AgentRoleKey::Test));
+        assert!(out.starts_with("[SPAVN ROLE: TEST]"));
     }
 
     #[test]

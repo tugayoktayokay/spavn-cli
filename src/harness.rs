@@ -46,39 +46,45 @@ pub const FREE_TURN_SHAKE_TOKENS: usize = 32_000;
 pub const STANDARD_CLOUD_TURN_SHAKE_TOKENS: usize = 48_000;
 pub const HIGH_CONTEXT_TURN_SHAKE_TOKENS: usize = 96_000;
 
+/// Reserve applied when computing OMP-style compaction budgets (`max(15% of window, 16,384)`,
+/// falling back to proportional 15% when the default reserve doesn't leave usable headroom).
+pub const DEFAULT_RESERVE_TOKENS: usize = 16_384;
+/// OMP-style ceiling on default compaction triggers (`DEFAULT_THRESHOLD_CEILING_TOKENS`):
+/// 1M-class windows compact at 690K rather than waiting for 850K+ so full-prefix cache reads
+/// don't grow unboundedly.
+pub const DEFAULT_THRESHOLD_CEILING_TOKENS: usize = 690_000;
+/// Midpoint prune/shake ceiling (50% of `DEFAULT_THRESHOLD_CEILING_TOKENS`).
+pub const COMPACT_MIDPOINT_CEILING_TOKENS: usize = DEFAULT_THRESHOLD_CEILING_TOKENS / 2;
+
 /// Token threshold at which turn-start Context Shaking runs.
-/// - Local models scale with their actual context window (`55%`, clamped to `12k..48k`) so small
-///   16k–32k models shake before hard compaction while 64k–128k M-series models retain working memory.
-/// - Free-tier endpoints use `32k` to respect tight TPM/RPM limits.
-/// - All paid cloud models (regardless of name: Flash, Pro, Neon, Claude, GLM) scale purely by
-///   their actual `max_ctx_tokens`: `96k` for >=500k windows, `48k` otherwise.
-pub fn turn_start_shake_threshold(is_local: bool, is_free: bool, max_ctx_tokens: usize) -> usize {
-    if is_local {
-        if max_ctx_tokens == 0 {
-            FIRST_TURN_SHAKE_TOKENS
-        } else {
-            ((max_ctx_tokens * 55) / 100).clamp(LOCAL_SHAKE_MIN_TOKENS, LOCAL_SHAKE_MAX_TOKENS)
-        }
-    } else if is_free {
-        FREE_TURN_SHAKE_TOKENS
-    } else if max_ctx_tokens >= HIGH_CONTEXT_THRESHOLD {
-        HIGH_CONTEXT_TURN_SHAKE_TOKENS
+/// Scales proportionally at 50% of the model's declared `max_ctx_tokens` for both local and
+/// cloud models, capped at `COMPACT_MIDPOINT_CEILING_TOKENS` (345k, half of OMP's 690k ceiling)
+/// with a minimum floor for tiny windows and a 32k TPM guard for free-tier endpoints.
+pub fn turn_start_shake_threshold(_is_local: bool, is_free: bool, max_ctx_tokens: usize) -> usize {
+    let base = if max_ctx_tokens == 0 {
+        FIRST_TURN_SHAKE_TOKENS
     } else {
-        STANDARD_CLOUD_TURN_SHAKE_TOKENS
+        (max_ctx_tokens / 2).clamp(LOCAL_SHAKE_MIN_TOKENS, COMPACT_MIDPOINT_CEILING_TOKENS)
+    };
+    if is_free {
+        base.min(FREE_TURN_SHAKE_TOKENS)
+    } else {
+        base
     }
 }
 /// Prune budget for the "compact old tool messages" gate inside `compact_messages_for_model`.
-/// Fallback when context is unknown, otherwise ~25% of the context window clamped to a sane range.
+/// Scales proportionally at 50% of the model's declared context window for both local and cloud
+/// models, capped at `COMPACT_MIDPOINT_CEILING_TOKENS` (345k, half of OMP's 690k ceiling).
 pub const COMPACT_PRUNE_BUDGET_FALLBACK: usize = 16_000;
-pub const COMPACT_PRUNE_BUDGET_MIN: usize = 4_000;
-pub const COMPACT_PRUNE_BUDGET_MAX: usize = 64_000;
+pub const COMPACT_PRUNE_BUDGET_MIN: usize = 8_000;
 
-/// Compute that prune budget. Unknown context (0) falls back to a fixed small budget.
+/// Compute that prune budget (50% midpoint of `max_ctx_tokens`, capped at 345k). Unknown context
+/// (0) falls back to a fixed small budget.
 pub fn compact_prune_budget(max_ctx_tokens: usize) -> usize {
     if max_ctx_tokens == 0 {
         COMPACT_PRUNE_BUDGET_FALLBACK
     } else {
-        (max_ctx_tokens / 4).clamp(COMPACT_PRUNE_BUDGET_MIN, COMPACT_PRUNE_BUDGET_MAX)
+        (max_ctx_tokens / 2).clamp(COMPACT_PRUNE_BUDGET_MIN, COMPACT_MIDPOINT_CEILING_TOKENS)
     }
 }
 
@@ -143,20 +149,37 @@ pub fn select_adaptive_reasoning_effort(
 }
 
 /// Per-tier token cap for streaming/compaction decisions.
-/// Driven purely by `is_free` and actual `max_ctx_tokens` — no model-name (`flash`) discrimination.
+/// Free-tier endpoints stay capped at `FREE_TOKEN_CAP` to respect TPM limits; all other models
+/// (local or cloud) scale directly with their declared `max_ctx_tokens`.
 pub fn tier_token_cap(is_free: bool, max_ctx_tokens: usize) -> usize {
     if is_free {
         FREE_TOKEN_CAP
-    } else if max_ctx_tokens >= HIGH_CONTEXT_THRESHOLD {
-        HIGH_CONTEXT_TOKEN_CAP
-    } else {
+    } else if max_ctx_tokens == 0 {
         STANDARD_TOKEN_CAP
+    } else {
+        max_ctx_tokens
     }
 }
 
-/// Hard-compaction threshold in tokens for a given endpoint, capped by its tier token cap.
+/// Hard-compaction threshold in tokens following OMP's `resolveThresholdTokens` formula:
+/// `min(window - effective_reserve, 690_000)` where `effective_reserve` is
+/// `max(floor(window * 15%), 16_384)` clamped to at most `25%` of the window so small
+/// 16k–32k windows stay strictly monotonic and above the 50% prune/shake midpoint,
+/// further bounded by `token_cap` (for free-tier).
 pub fn hard_compact_threshold(max_ctx_tokens: usize, token_cap: usize) -> usize {
-    ((max_ctx_tokens * HARD_COMPACT_RATIO_PCT) / 100).min(token_cap)
+    if max_ctx_tokens == 0 {
+        return token_cap;
+    }
+    let proportional_reserve = ((max_ctx_tokens * 15) / 100).max(1);
+    let max_reserve = (max_ctx_tokens / 4).max(1);
+    let effective_reserve = proportional_reserve
+        .max(DEFAULT_RESERVE_TOKENS)
+        .min(max_reserve);
+    let budget = max_ctx_tokens
+        .saturating_sub(effective_reserve)
+        .min(max_ctx_tokens.saturating_sub(1))
+        .min(DEFAULT_THRESHOLD_CEILING_TOKENS);
+    budget.min(token_cap)
 }
 
 /// Whether a full compaction should run at the current turn position (OMP-style: purely
@@ -2351,6 +2374,9 @@ pub struct FailedTestRuns {
     unavailable: Vec<String>,
     /// Start of the shell call being observed (see [`Self::note_call_start`]).
     call_started: Option<std::time::SystemTime>,
+    /// True when a test command was piped into a downstream filter (`| tail`, `| head`, etc.)
+    /// without `pipefail` and produced no parseable pass/fail summary line.
+    masked_pipe_seen: bool,
 }
 
 #[derive(Debug)]
@@ -2610,6 +2636,7 @@ impl FailedTestRuns {
         let passed = if !succeeded {
             compound_test_subcommand_passed(&cmd, tool_output, modified_files)
         } else if hides_failures {
+            self.masked_pipe_seen = true;
             return VerificationLevel::None;
         } else {
             // A red summary wins over a zero exit (`pytest || true`, `pytest | tail`).
@@ -2617,7 +2644,10 @@ impl FailedTestRuns {
                 Some(v) => v,
                 // Masked and no summary: neither green nor red is known, so the gate keeps
                 // asking for a visible run.
-                None if masked => return VerificationLevel::None,
+                None if masked => {
+                    self.masked_pipe_seen = true;
+                    return VerificationLevel::None;
+                }
                 None => true,
             }
         };
@@ -2717,6 +2747,7 @@ impl FailedTestRuns {
         remote: bool,
         partial: bool,
     ) {
+        self.masked_pipe_seen = false;
         for run in runs {
             self.red
                 .retain(|failed| !test_run_clears_failed(run, &failed.run));
@@ -2833,6 +2864,12 @@ impl FailedTestRuns {
     pub fn note_mutation(&mut self) {
         self.green.clear();
         self.pending.clear();
+        self.masked_pipe_seen = false;
+    }
+
+    /// True when a piped test run (`| tail`/`| head`/`| grep` without `pipefail`) hid its summary.
+    pub fn masked_pipe_seen(&self) -> bool {
+        self.masked_pipe_seen
     }
 
     /// Marks when the next observed shell call started, so a file the scan later finds
@@ -3348,6 +3385,38 @@ pub fn all_non_code_edits(modified_files: &[String]) -> bool {
     !modified_files.is_empty() && modified_files.iter().all(|f| is_non_code_path(f))
 }
 
+/// Returns modified non-test web UI files (HTML/CSS/JSX/TSX/Vue/Svelte) that benefit from
+/// visual inspection in a real browser (`browser(op="screenshot")`).
+pub fn ui_visual_files(modified_files: &[String]) -> Vec<String> {
+    modified_files
+        .iter()
+        .filter(|f| !is_test_like_path(f))
+        .filter(|f| {
+            let p = f.to_ascii_lowercase();
+            [
+                ".html", ".htm", ".css", ".scss", ".jsx", ".tsx", ".vue", ".svelte",
+            ]
+            .iter()
+            .any(|ext| p.ends_with(ext))
+        })
+        .cloned()
+        .collect()
+}
+
+/// One-shot nudge emitted after tests pass when web UI files were created/edited without any
+/// browser visual check in the turn.
+pub fn ui_visual_nudge_message(ui_files: &[String]) -> String {
+    let preview = ui_files
+        .iter()
+        .take(4)
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "[SPAVN VISUAL VERIFICATION]: You created/modified UI file(s) ({preview}) without inspecting them in a real browser. Open it over `http://127.0.0.1:<port>/...` (using the app's dev server or a quick temporary `python3 -m http.server` for static HTML — `browser` only allows `http://`/`https://`, not `file://`) and call `browser(op=\"screenshot\", url=...)` (and `browser(op=\"console\")` for JS errors) to visually inspect layout, typography, spacing, and interactive controls — fix any visible defects before finishing. If no preview/server is applicable (e.g. a headless library component), briefly note why and conclude."
+    )
+}
+
 /// The test suites of the project(s) the edited files belong to; empty when no runnable suite
 /// is detected (then the gate never demands one).
 ///
@@ -3450,6 +3519,9 @@ pub fn verification_nudge_message(
         }
         if edited_tests {
             m.push_str(" You edited test files this turn: confirm none of those edits relaxed an assertion.");
+        }
+        if failed.masked_pipe_seen() {
+            m.push_str(" Note: a previous test run piped output through `| tail`/`| head`/`| grep` without `pipefail` and hid its pass/fail summary line; re-run directly WITHOUT piping so the summary line is visible.");
         }
         if round > 0 {
             m.push_str(" This is a repeat reminder; the final answer will carry a visible warning while any test stays red.");
@@ -3643,33 +3715,31 @@ mod tests {
 
     #[test]
     fn turn_start_shake_threshold_scales_by_tier_for_prefix_cache() {
-        // Local scales dynamically (55% clamped to 12k..48k)
+        // Both local and paid cloud scale proportionally at 50% of max_ctx_tokens (min 12k)
         assert_eq!(
             turn_start_shake_threshold(true, false, 16_384),
             LOCAL_SHAKE_MIN_TOKENS
         );
-        assert_eq!(turn_start_shake_threshold(true, false, 32_768), 18_022);
-        assert_eq!(turn_start_shake_threshold(true, false, 65_536), 36_044);
-        assert_eq!(
-            turn_start_shake_threshold(true, false, 131_072),
-            LOCAL_SHAKE_MAX_TOKENS
-        );
+        assert_eq!(turn_start_shake_threshold(true, false, 32_768), 16_384);
+        assert_eq!(turn_start_shake_threshold(true, false, 65_536), 32_768);
+        assert_eq!(turn_start_shake_threshold(true, false, 131_072), 65_536);
         assert_eq!(
             turn_start_shake_threshold(true, false, 0),
             FIRST_TURN_SHAKE_TOKENS
         );
-        // Free stays tight at 32k; all paid cloud models scale purely by max_ctx_tokens
+        // Free stays capped at 32k; paid cloud & local scale identically at 50% capped at 345k
         assert_eq!(
             turn_start_shake_threshold(false, true, 1_000_000),
             FREE_TURN_SHAKE_TOKENS
         );
         assert_eq!(
             turn_start_shake_threshold(false, false, 1_000_000),
-            HIGH_CONTEXT_TURN_SHAKE_TOKENS
+            COMPACT_MIDPOINT_CEILING_TOKENS
         );
+        assert_eq!(turn_start_shake_threshold(false, false, 200_000), 100_000);
         assert_eq!(
-            turn_start_shake_threshold(false, false, 200_000),
-            STANDARD_CLOUD_TURN_SHAKE_TOKENS
+            turn_start_shake_threshold(true, false, 200_000),
+            turn_start_shake_threshold(false, false, 200_000)
         );
     }
 
@@ -3677,30 +3747,45 @@ mod tests {
     fn tier_cap_selects_by_cost_tier_and_context() {
         assert_eq!(tier_token_cap(true, 120_000), FREE_TOKEN_CAP);
         assert_eq!(tier_token_cap(true, 1_000_000), FREE_TOKEN_CAP);
-        assert_eq!(
-            tier_token_cap(false, HIGH_CONTEXT_THRESHOLD),
-            HIGH_CONTEXT_TOKEN_CAP
-        );
-        assert_eq!(
-            tier_token_cap(false, HIGH_CONTEXT_THRESHOLD + 1),
-            HIGH_CONTEXT_TOKEN_CAP
-        );
-        assert_eq!(tier_token_cap(false, 200_000), STANDARD_TOKEN_CAP);
+        assert_eq!(tier_token_cap(false, 0), STANDARD_TOKEN_CAP);
+        assert_eq!(tier_token_cap(false, 131_072), 131_072);
+        assert_eq!(tier_token_cap(false, 200_000), 200_000);
+        assert_eq!(tier_token_cap(false, 1_000_000), 1_000_000);
     }
     #[test]
     fn compact_threshold_is_ratio_capped_by_tier_cap() {
-        // 1M context * 80% = 800k, but standard tier caps at 120k.
+        // OMP-aligned formula: window - max(15%, 16_384), capped at 690_000.
         assert_eq!(
-            hard_compact_threshold(1_000_000, STANDARD_TOKEN_CAP),
-            STANDARD_TOKEN_CAP
+            hard_compact_threshold(1_000_000, 1_000_000),
+            DEFAULT_THRESHOLD_CEILING_TOKENS
         );
-        // 500k context * 80% = 400k, high-context tier caps at 240k.
+        assert_eq!(hard_compact_threshold(200_000, 200_000), 170_000);
+        assert_eq!(hard_compact_threshold(131_072, 131_072), 111_412);
+        assert_eq!(hard_compact_threshold(65_536, 65_536), 49_152);
+        assert_eq!(hard_compact_threshold(32_768, 32_768), 24_576);
+        assert_eq!(hard_compact_threshold(20_000, 20_000), 15_000);
+        assert_eq!(hard_compact_threshold(16_384, 16_384), 12_288);
+        // Strictly monotonic across small-to-medium windows and always above prune/shake midpoints.
+        let mut prev = 0;
+        for w in [
+            16_384, 19_000, 20_000, 24_000, 32_768, 48_000, 65_536, 131_072, 200_000,
+        ] {
+            let t = hard_compact_threshold(w, w);
+            assert!(
+                t > prev,
+                "threshold must increase monotonically at w={w}: {t} <= {prev}"
+            );
+            assert!(
+                t > compact_prune_budget(w),
+                "hard compact ({t}) must stay above prune budget at w={w}"
+            );
+            prev = t;
+        }
+        // Free-tier cap still clamps hard compaction.
         assert_eq!(
-            hard_compact_threshold(500_000, HIGH_CONTEXT_TOKEN_CAP),
-            HIGH_CONTEXT_TOKEN_CAP
+            hard_compact_threshold(1_000_000, FREE_TOKEN_CAP),
+            FREE_TOKEN_CAP
         );
-        // Small context: ratio dominates (no cap hit).
-        assert_eq!(hard_compact_threshold(100_000, STANDARD_TOKEN_CAP), 80_000);
     }
 
     #[test]
@@ -3740,12 +3825,16 @@ mod tests {
     fn compact_prune_budget_uses_fallback_then_ratio() {
         // Unknown context → fixed fallback.
         assert_eq!(compact_prune_budget(0), COMPACT_PRUNE_BUDGET_FALLBACK);
-        // 200k * 25% = 50k, within the clamp range.
-        assert_eq!(compact_prune_budget(200_000), 50_000);
-        // Tiny context clamps up to the minimum.
+        // Proportional 50% midpoint across all model context sizes.
+        assert_eq!(compact_prune_budget(32_000), 16_000);
+        assert_eq!(compact_prune_budget(128_000), 64_000);
+        assert_eq!(compact_prune_budget(200_000), 100_000);
+        assert_eq!(
+            compact_prune_budget(1_000_000),
+            COMPACT_MIDPOINT_CEILING_TOKENS
+        );
+        // Tiny context clamps up to the minimum floor.
         assert_eq!(compact_prune_budget(8_000), COMPACT_PRUNE_BUDGET_MIN);
-        // Huge context clamps down to the maximum.
-        assert_eq!(compact_prune_budget(1_000_000), COMPACT_PRUNE_BUDGET_MAX);
     }
 
     #[test]
@@ -5970,5 +6059,76 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
         std::fs::write(dir.join("test_other.py"), "def test_other(): pass\n").unwrap();
         assert!(!is_suite_wide_run(&run_unittest, Some(&dir)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_visual_files_selects_only_non_test_web_ui_assets() {
+        let modified = vec![
+            "app/main.py".to_string(),
+            "static/index.html".to_string(),
+            "templates/proposal_print.html".to_string(),
+            "src/styles.css".to_string(),
+            "src/Button.test.tsx".to_string(),
+            "src/Dashboard.tsx".to_string(),
+            "README.md".to_string(),
+        ];
+        let ui = ui_visual_files(&modified);
+        assert_eq!(
+            ui,
+            vec![
+                "static/index.html",
+                "templates/proposal_print.html",
+                "src/styles.css",
+                "src/Dashboard.tsx",
+            ]
+        );
+        let msg = ui_visual_nudge_message(&ui);
+        assert!(msg.contains("[SPAVN VISUAL VERIFICATION]"));
+        assert!(msg.contains("static/index.html"));
+        assert!(msg.contains("browser(op=\"screenshot\""));
+    }
+
+    #[test]
+    fn masked_pipe_sets_hint_and_clears_after_visible_green_run() {
+        let mut tracker = FailedTestRuns::default();
+        let mods = vec!["app/main.py".to_string()];
+        // First run fails -> red opens.
+        let red_args = shell("python3 -m pytest tests/");
+        tracker.observe_with_output(
+            &red_args,
+            false,
+            "1 failed, 10 passed in 0.8s\n",
+            &mods,
+            None,
+        );
+        assert!(tracker.is_open());
+        assert!(!tracker.masked_pipe_seen());
+
+        // Second run pipes through `tail -3`, hiding the summary line.
+        let piped_args = shell("python3 -m pytest tests/ -q 2>&1 | tail -3");
+        let lvl = tracker.observe_with_output(
+            &piped_args,
+            true,
+            ".................... [ 70%]\n.......... [100%]\n",
+            &mods,
+            None,
+        );
+        assert_eq!(lvl, VerificationLevel::None);
+        assert!(tracker.is_open());
+        assert!(tracker.masked_pipe_seen());
+
+        let nudge =
+            verification_nudge_message(VerificationLevel::Compile, &tracker, None, false, 0);
+        assert!(
+            nudge.contains("WITHOUT piping"),
+            "nudge must explain masked pipe: {nudge}"
+        );
+
+        // Third run prints the summary visibly -> clears both open failure and masked-pipe flag.
+        let green_lvl =
+            tracker.observe_with_output(&red_args, true, "102 passed in 1.67s\n", &mods, None);
+        assert_eq!(green_lvl, VerificationLevel::Test);
+        assert!(!tracker.is_open());
+        assert!(!tracker.masked_pipe_seen());
     }
 }

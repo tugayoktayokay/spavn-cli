@@ -65,16 +65,7 @@ pub(crate) fn compact_messages_for_model(
     max_ctx_tokens: usize,
 ) -> Vec<ChatMessage> {
     let raw_tok = hud::estimate_messages_tokens(messages);
-    let prune_budget = if max_ctx_tokens == 0 {
-        16_000
-    } else if is_local {
-        // Local models degrade badly on truncated context, so skeletonizing early tool output
-        // makes them forget prior work. Delay skeletonization to ~50% of the window (vs ~25%
-        // for cloud) and cap it so small-window local models never get an oversized budget.
-        (max_ctx_tokens / 2).clamp(8_000, 96_000)
-    } else {
-        (max_ctx_tokens / 4).clamp(4_000, 64_000)
-    };
+    let prune_budget = spavn::harness::compact_prune_budget(max_ctx_tokens);
     let prune_old_tools = raw_tok >= prune_budget;
     let len = messages.len();
     let last_user_idx = messages
@@ -189,15 +180,20 @@ pub(crate) fn compact_messages_for_model(
             }
             if idx > 0 && idx < cutoff {
                 if m.role == "tool" {
+                    let (min_prune_len, head_keep, tail_keep) = if is_local {
+                        (600, 260, 160)
+                    } else {
+                        (2_400, 900, 500)
+                    };
                     if let Some(content) = &m.content {
-                        if content.len() > 600 {
-                            let head = safe_utf8_prefix(content, 260);
-                            let tail = safe_utf8_suffix(content, 160);
+                        if content.len() > min_prune_len {
+                            let head = safe_utf8_prefix(content, head_keep);
+                            let tail = safe_utf8_suffix(content, tail_keep);
                             let skeleton = extract_compact_ast_skeleton(content);
                             cloned.content = Some(format!(
                                 "{}\n...[SPAVN Context Compactor: {} bytes pruned from older turn{}]...\n{}",
                                 head,
-                                content.len().saturating_sub(420),
+                                content.len().saturating_sub(head_keep + tail_keep),
                                 skeleton,
                                 tail
                             ));

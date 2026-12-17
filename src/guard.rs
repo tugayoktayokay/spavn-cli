@@ -603,13 +603,34 @@ fn analyze_command(cmd: &str, args: &[Tok], policy: &PathPolicy, out: &mut Optio
                                 .replace("{0}", &target.text),
                         ),
                     ),
-                    _ if force => push(
-                        out,
-                        ShellRisk::Destructive(
-                            tr_en("zorla silme: {0}", "forced deletion: {0}")
-                                .replace("{0}", &target.text),
-                        ),
-                    ),
+                    _ if force => {
+                        let is_safe_temp_file = kind == TargetKind::Plain
+                            && !target.text.contains('*')
+                            && !target.text.contains('?')
+                            && !target.text.contains('[')
+                            && {
+                                let resolved = policy.resolve(&target.text);
+                                is_temp_path(&resolved)
+                                    && !matches!(
+                                        resolved.to_string_lossy().as_ref(),
+                                        "/tmp"
+                                            | "/private/tmp"
+                                            | "/var/tmp"
+                                            | "/private/var/tmp"
+                                            | "/var/folders"
+                                            | "/private/var/folders"
+                                    )
+                            };
+                        if !is_safe_temp_file {
+                            push(
+                                out,
+                                ShellRisk::Destructive(
+                                    tr_en("zorla silme: {0}", "forced deletion: {0}")
+                                        .replace("{0}", &target.text),
+                                ),
+                            );
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1523,6 +1544,28 @@ mod tests {
             assess_shell_command("ls ~/.cargo/bin 2>/dev/null", &policy()),
             ShellRisk::None
         );
+        // Single non-recursive, non-glob temp file cleanup is safe in AUTO mode.
+        assert_eq!(
+            assess_shell_command("rm -f /tmp/offerforge-smoke.db", &policy()),
+            ShellRisk::None
+        );
+        // Recursive, glob, dynamic, or non-temp forced deletions remain destructive.
+        assert!(matches!(
+            assess_shell_command("rm -rf /tmp/offerforge-smoke", &policy()),
+            ShellRisk::Destructive(_)
+        ));
+        assert!(matches!(
+            assess_shell_command("rm -f /tmp/*.db", &policy()),
+            ShellRisk::Destructive(_)
+        ));
+        assert!(matches!(
+            assess_shell_command("rm -f /tmp/$SMOKE_DB", &policy()),
+            ShellRisk::Destructive(_)
+        ));
+        assert!(matches!(
+            assess_shell_command("rm -f src/main.rs", &policy()),
+            ShellRisk::Destructive(_)
+        ));
     }
 
     #[test]

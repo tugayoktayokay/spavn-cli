@@ -43,9 +43,9 @@ pub(crate) use spavn::harness::LOCAL_READ_BUDGET;
 /// model is reminded on every interval to either edit or report verified findings; at the
 /// hard budget non-mutation tools are locked and only edit/write (or a final answer) remain.
 pub(crate) const LOCAL_INVESTIGATION_SOFT: usize = 8;
-pub(crate) const CLOUD_INVESTIGATION_SOFT: usize = 10;
+pub(crate) const CLOUD_INVESTIGATION_SOFT: usize = 16;
 pub(crate) const LOCAL_INVESTIGATION_HARD: usize = 12;
-pub(crate) const CLOUD_INVESTIGATION_HARD: usize = 16;
+pub(crate) const CLOUD_INVESTIGATION_HARD: usize = 32;
 pub(crate) const INVESTIGATION_NUDGE_INTERVAL: usize = 4;
 
 pub(crate) fn investigation_soft_budget(local: bool) -> usize {
@@ -261,13 +261,21 @@ pub(crate) fn run_agent_turn(
         .and_then(|m| m.content.clone())
         .unwrap_or_default();
     let workspace_cwd_for_schema = ctx.effective_workspace_cwd();
-    let tools_spec = tools::tool_definitions_for_turn_with_session_in(
+    let mut tools_spec = tools::tool_definitions_for_turn_with_session_in(
         ctx.phase,
         endpoint.is_local(),
         &turn_prompt,
         &mut ctx.unlocked_local_tools,
         &workspace_cwd_for_schema,
     );
+    let mut browser_available = tools_spec.as_array().is_some_and(|arr| {
+        arr.iter().any(|t| {
+            t.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                == Some("browser")
+        })
+    });
     struct TurnReasoningEffortGuard;
     impl Drop for TurnReasoningEffortGuard {
         fn drop(&mut self) {
@@ -305,6 +313,9 @@ pub(crate) fn run_agent_turn(
     let mut tamper_footer: Option<String> = None;
     let mut version_nudged = false;
     let mut version_footer: Option<String> = None;
+    let mut browser_verified_in_turn = false;
+    let mut ui_visual_nudged = false;
+    let mut fallback_steps: usize = 0;
     // Wall-clock windows of this turn's local shell calls. A file changed outside every
     // window and outside the edit tools is the user's (an editor save), not the model's.
     let mut shell_windows: Vec<(std::time::SystemTime, std::time::SystemTime)> = Vec::new();
@@ -450,6 +461,7 @@ pub(crate) fn run_agent_turn(
             consecutive_test_failures,
         );
         let step_endpoint = if escalated_cloud {
+            fallback_steps += 1;
             if !quiet {
                 println!(
                     "\n{}⚡ [SPAVN Hybrid Escalation: Local model looped in → resolving this step with {}...]{}",
@@ -690,6 +702,7 @@ pub(crate) fn run_agent_turn(
                                 }
                             }
                             let fallback_ep = resolve_endpoint(fb_key);
+                            fallback_steps += 1;
                             answered_by = fallback_ep.key.clone();
                             if ctx.current_model != fallback_ep.key {
                                 ctx.current_model = fallback_ep.key.clone();
@@ -1336,6 +1349,13 @@ pub(crate) fn run_agent_turn(
                                     if !modified_files_in_turn.contains(&resolved_p) {
                                         modified_files_in_turn.push(resolved_p.clone());
                                     }
+                                    if !spavn::harness::ui_visual_files(std::slice::from_ref(
+                                        &resolved_p,
+                                    ))
+                                    .is_empty()
+                                    {
+                                        browser_verified_in_turn = false;
+                                    }
                                     mutation_epoch += 1;
                                     let streak = unverified_edits_per_file
                                         .entry(resolved_p.clone())
@@ -1359,6 +1379,17 @@ pub(crate) fn run_agent_turn(
                                 );
                             }
                         }
+                    }
+                } else if tool_name == "browser" {
+                    let is_close =
+                        serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                            .ok()
+                            .and_then(|v| v.get("op").and_then(|s| s.as_str()).map(str::to_string))
+                            .is_some_and(|op| op.eq_ignore_ascii_case("close"));
+                    let ok = !tool_output.starts_with("Browser error:")
+                        && !tool_output.contains("<auto_error_context>");
+                    if ok && !is_close {
+                        browser_verified_in_turn = true;
                     }
                 } else if matches!(
                     tool_name.as_str(),
@@ -2243,6 +2274,56 @@ pub(crate) fn run_agent_turn(
                     }
                 }
             }
+            if !browser_verified_in_turn
+                && !ui_visual_nudged
+                && !failed_tests.is_open()
+                && !failed_tests.has_pending()
+                && ctx.default_host == "local"
+                && gate_feature_enabled("SPAVN_GATE_VISUAL")
+                && !user_forbids_running(&ctx.current_prompt)
+            {
+                let ui_files = spavn::harness::ui_visual_files(&modified_files_in_turn);
+                if !ui_files.is_empty() {
+                    if !browser_available
+                        && endpoint.is_local()
+                        && ctx.phase == spavn::spavn_engine::AgentPhase::Code
+                    {
+                        ctx.unlocked_local_tools.insert("browser".to_string());
+                        tools_spec = tools::tool_definitions_for_turn_with_session_in(
+                            ctx.phase,
+                            endpoint.is_local(),
+                            &turn_prompt,
+                            &mut ctx.unlocked_local_tools,
+                            &workspace_cwd_for_schema,
+                        );
+                        browser_available = tools_spec.as_array().is_some_and(|arr| {
+                            arr.iter().any(|t| {
+                                t.get("function")
+                                    .and_then(|f| f.get("name"))
+                                    .and_then(|n| n.as_str())
+                                    == Some("browser")
+                            })
+                        });
+                    }
+                    if browser_available {
+                        ui_visual_nudged = true;
+                        gate_stat_add(GateStat::Nudge);
+                        if !quiet {
+                            println!(
+                                "\n{}⚡ [SPAVN {}]{}",
+                                YELLOW,
+                                tr_en("Görsel Doğrulama Kapısı", "VISUAL VERIFICATION GATE"),
+                                RESET
+                            );
+                        }
+                        let nudge =
+                            ChatMessage::user(spavn::harness::ui_visual_nudge_message(&ui_files));
+                        append_message(session_file, &nudge);
+                        messages.push(nudge);
+                        continue;
+                    }
+                }
+            }
         }
 
         if let Some(f) = tamper_footer.take() {
@@ -2302,9 +2383,28 @@ pub(crate) fn run_agent_turn(
                 !failed_tests.is_open() && failed_tests.green_run_seen() && !gate_tampered(),
             );
         }
+        if fallback_steps > 0 && quiet {
+            emit_quiet_progress(
+                "fallback",
+                total_turn_steps,
+                &format!("{} ×{}", cfg.fallback_cloud_model, fallback_steps),
+            );
+        }
         if !quiet && (content_started.get() || result.usage.total_tokens > 0) {
+            let footer_model = if fallback_steps > 0 {
+                if answered_by == cfg.fallback_cloud_model {
+                    format!("{} (fallback ×{})", answered_by, fallback_steps)
+                } else {
+                    format!(
+                        "{} (fallback: {} ×{})",
+                        answered_by, cfg.fallback_cloud_model, fallback_steps
+                    )
+                }
+            } else {
+                answered_by.clone()
+            };
             render_assistant_footer(
-                &answered_by,
+                &footer_model,
                 ctx.access.short_badge(),
                 result.ttft_ms,
                 secs,

@@ -2172,7 +2172,7 @@ mod harness_intelligence_tests {
             "{blocked}"
         );
 
-        // Non-code prompts should not receive a CODER role preamble
+        // Auto role mode never guesses roles from prompt text (roles require explicit `/role`).
         assert_eq!(
             crate::spavn_engine::dispatch_optional_role_from_prompt(
                 "ps5 uyumlu kablosuz yaka mikrofonu öner"
@@ -2181,7 +2181,7 @@ mod harness_intelligence_tests {
         );
         assert_eq!(
             crate::spavn_engine::dispatch_optional_role_from_prompt("fix src/main.rs bug"),
-            Some(crate::spavn_engine::AgentRoleKey::Coder)
+            None
         );
     }
 
