@@ -5,6 +5,29 @@ use super::*;
 /// next `read_bottom_dock_input` immediately reflows the viewport to the new width.
 static RESIZED_DURING_SPINNER: AtomicBool = AtomicBool::new(false);
 
+/// Returns `true` when `rem` (starting with `0x1b` ESC) is an incomplete escape / CSI / SGR-mouse
+/// sequence split across two `read()` calls (e.g. `\x1b[`, `\x1b[<65;50;1`). Holding it in a
+/// carry-over buffer until the next `read()` prevents split SGR mouse fragments like `<65;50;13M`
+/// from leaking into the composer as literal typed characters.
+pub(crate) fn is_incomplete_escape_tail(rem: &[u8]) -> bool {
+    if rem.is_empty() || rem[0] != 27 {
+        return false;
+    }
+    if rem.len() == 1 {
+        return true;
+    }
+    match rem[1] {
+        b'[' => {
+            if rem.len() >= 32 {
+                return false;
+            }
+            !rem[2..].iter().any(|&c| (b'@'..=b'~').contains(&c))
+        }
+        b'O' => rem.len() < 3,
+        _ => false,
+    }
+}
+
 fn erase_inline_dock(prev_top_w: Option<usize>, _prev_cursor_col: usize) {
     if super::fullscreen::is_fullscreen_active() {
         return;
@@ -72,6 +95,7 @@ pub fn read_bottom_dock_input(
     let mut hist_idx = history.len();
     let mut suggestion_idx: Option<usize> = None;
     let mut kbuf = [0u8; 4096];
+    let mut pending_esc: Vec<u8> = Vec::new();
     let mut in_paste = false;
     let mut paste_buf = String::new();
     let mut paste_store = super::edit::PasteStore::default();
@@ -292,10 +316,27 @@ pub fn read_bottom_dock_input(
                 needs_redraw = false;
             }
         }
-        let n_read = unsafe { read(0, kbuf.as_mut_ptr() as *mut std::ffi::c_void, kbuf.len()) };
+        let carry = pending_esc.len().min(64);
+        if carry > 0 {
+            kbuf[..carry].copy_from_slice(&pending_esc[..carry]);
+            pending_esc.clear();
+        }
+        let n_read = unsafe {
+            read(
+                0,
+                kbuf[carry..].as_mut_ptr() as *mut std::ffi::c_void,
+                kbuf.len() - carry,
+            )
+        };
         let n = if n_read == 0 {
+            if carry > 0 && is_incomplete_escape_tail(&kbuf[..carry]) {
+                // Timed out with a dangling partial CSI; drop it rather than leaking bytes.
+            }
             continue;
         } else if n_read < 0 {
+            if carry > 0 {
+                pending_esc.extend_from_slice(&kbuf[..carry]);
+            }
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
                 needs_redraw = true;
@@ -319,7 +360,7 @@ pub fn read_bottom_dock_input(
             }
             last_input_at = Instant::now();
             needs_redraw = true;
-            n_read as usize
+            carry + n_read as usize
         };
 
         if n == 1 && kbuf[0] == 27 {
@@ -340,6 +381,10 @@ pub fn read_bottom_dock_input(
 
             if b == 27 {
                 let rem = &kbuf[idx - 1..n];
+                if is_incomplete_escape_tail(rem) && (rem.len() > 1 || idx > 1) {
+                    pending_esc.extend_from_slice(rem);
+                    break;
+                }
                 if let Some((consumed, mouse_ev)) = super::fullscreen::parse_sgr_mouse_event(rem) {
                     idx += consumed - 1;
                     if super::fullscreen::is_fullscreen_active() {
@@ -1052,6 +1097,7 @@ impl LiveSpinner {
                 enter_raw_mode(&orig_termios, 0);
             }
             let mut kbuf = [0u8; 4096];
+            let mut pending_esc: Vec<u8> = Vec::new();
             let status_hdr = get_sticky_dock_status();
             let (_, mut last_cols) = term_size();
 
@@ -1078,10 +1124,23 @@ impl LiveSpinner {
                 }
                 let mut should_break = false;
                 if has_tty {
-                    let n_read =
-                        unsafe { read(0, kbuf.as_mut_ptr() as *mut std::ffi::c_void, kbuf.len()) };
+                    let carry = pending_esc.len().min(64);
+                    if carry > 0 {
+                        kbuf[..carry].copy_from_slice(&pending_esc[..carry]);
+                        pending_esc.clear();
+                    }
+                    let n_read = unsafe {
+                        read(
+                            0,
+                            kbuf[carry..].as_mut_ptr() as *mut std::ffi::c_void,
+                            kbuf.len() - carry,
+                        )
+                    };
+                    if n_read <= 0 && carry > 0 {
+                        pending_esc.extend_from_slice(&kbuf[..carry]);
+                    }
                     if n_read > 0 {
-                        let n = n_read as usize;
+                        let n = carry + n_read as usize;
                         if let Ok(mut state) = SPINNER_SCREEN.lock() {
                             state.typing_cursor = state.typing_cursor.min(state.typing_buf.len());
                             if n == 1 && kbuf[0] == 27 {
@@ -1112,6 +1171,12 @@ impl LiveSpinner {
                                     let b = kbuf[bi];
                                     if b == 27 {
                                         let rem = &kbuf[bi..n];
+                                        if is_incomplete_escape_tail(rem)
+                                            && (rem.len() > 1 || bi > 0)
+                                        {
+                                            pending_esc.extend_from_slice(rem);
+                                            break;
+                                        }
                                         if let Some((consumed, mouse_ev)) =
                                             super::fullscreen::parse_sgr_mouse_event(rem)
                                         {
@@ -1908,5 +1973,21 @@ impl LiveSpinner {
 impl Drop for LiveSpinner {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod escape_tail_tests {
+    use super::is_incomplete_escape_tail;
+
+    #[test]
+    fn detects_split_sgr_mouse_packets_and_accepts_complete_ones() {
+        assert!(is_incomplete_escape_tail(b"\x1b"));
+        assert!(is_incomplete_escape_tail(b"\x1b["));
+        assert!(is_incomplete_escape_tail(b"\x1b[<65;50;1"));
+        assert!(!is_incomplete_escape_tail(b"\x1b[<65;50;13M"));
+        assert!(!is_incomplete_escape_tail(b"\x1b[<0;10;5m"));
+        assert!(!is_incomplete_escape_tail(b"\x1b[A"));
+        assert!(!is_incomplete_escape_tail(b"hello"));
     }
 }
