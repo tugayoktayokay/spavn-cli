@@ -888,6 +888,7 @@ enum CodeLang {
     Sql,
     Diff,
     Markup,
+    Plain,
 }
 
 impl CodeLang {
@@ -904,9 +905,53 @@ impl CodeLang {
             "sql" | "postgres" | "postgresql" | "sqlite" | "mysql" => Self::Sql,
             "diff" | "patch" => Self::Diff,
             "html" | "xml" | "svg" => Self::Markup,
+            "text" | "txt" | "plain" | "plaintext" | "url" | "urls" | "links" => Self::Plain,
             _ => Self::Generic,
         }
     }
+}
+
+/// Renders a plain-text fenced code line without comment/keyword highlighting, turning any
+/// `http://` or `https://` URL into a real clickable OSC 8 hyperlink so both `Cmd+Click`
+/// (Ghostty/iTerm2/Kitty) and direct single-click work across wrapped lines.
+fn linkify_plain_code_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 32);
+    let mut pos = 0usize;
+    while pos < line.len() {
+        let rest = &line[pos..];
+        let next_https = rest.find("https://");
+        let next_http = rest.find("http://");
+        let rel = match (next_https, next_http) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        out.push_str(&rest[..rel]);
+        let start = pos + rel;
+        let mut end = start;
+        for ch in line[start..].chars() {
+            if ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '[' | ']') {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        let raw_url = &line[start..end];
+        let trimmed_url =
+            raw_url.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '!'));
+        let trail_len = raw_url.len() - trimmed_url.len();
+        if !trimmed_url.is_empty() {
+            out.push_str(&crate::ansi::osc8_styled_link(trimmed_url, trimmed_url, ""));
+        }
+        if trail_len > 0 {
+            out.push_str(&raw_url[trimmed_url.len()..]);
+        }
+        pos = end.max(start + 1);
+    }
+    out
 }
 
 fn highlight_code_line_lang(line: &str, lang: CodeLang) -> String {
@@ -956,6 +1001,9 @@ fn highlight_code_line_lang(line: &str, lang: CodeLang) -> String {
             if trimmed.starts_with("--") {
                 return format!("{}{}{}", DIM, line, RESET);
             }
+        }
+        CodeLang::Plain => {
+            return linkify_plain_code_line(line);
         }
         CodeLang::Markup | CodeLang::Generic => {}
     }
@@ -1081,7 +1129,7 @@ fn highlight_code_line(line: &str) -> String {
 
     while i < n {
         let ch = chars[i];
-        if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
+        if ch == '/' && i + 1 < n && chars[i + 1] == '/' && !(i > 0 && chars[i - 1] == ':') {
             let comment: String = chars[i..].iter().collect();
             out.push_str(DIM);
             out.push_str(&comment);
