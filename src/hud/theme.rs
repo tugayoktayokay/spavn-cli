@@ -538,8 +538,10 @@ pub fn render_user_message_block(
     let reset = "\x1b[0m";
     let bold = if t.is_no_color() { "" } else { "\x1b[1m" };
     let unbold = if t.is_no_color() { "" } else { "\x1b[22m" };
-    let card_w = cols.saturating_sub(2).max(24);
-    let content_w = card_w.saturating_sub(4).max(20);
+    // Full terminal width (1 rail + 1 left pad + content_w + 1 right pad = cols) plus `\x1b[K`
+    // so `user_bg` extends flush to the right edge with zero trailing gap.
+    let content_w = cols.saturating_sub(3).max(20);
+    let eol_fill = if t.is_no_color() { "" } else { "\x1b[K" };
 
     let mut out = String::new();
     out.push('\n');
@@ -560,8 +562,8 @@ pub fn render_user_message_block(
     let meta_safe = preserve_bg(meta_trimmed, t.user_bg);
     let meta_pad = " ".repeat(content_w.saturating_sub(meta_vw));
     out.push_str(&format!(
-        "{}{}▎{} {}{}{}{}\n",
-        t.user_bg, t.user_bar, t.user_bg, meta_safe, meta_pad, " ", reset
+        "{}{}▎{} {}{}{}{}{}\n",
+        t.user_bg, t.user_bar, t.user_bg, meta_safe, meta_pad, " ", eol_fill, reset
     ));
 
     // Wrap each logical line cleanly inside the surface card.
@@ -571,8 +573,8 @@ pub fn render_user_message_block(
             let pad = " ".repeat(content_w.saturating_sub(vw));
             let safe_line = preserve_bg(&wrapped, t.user_bg);
             out.push_str(&format!(
-                "{}{}▎{} {}{}{}{}{}\n",
-                t.user_bg, t.user_bar, t.user_bg, t.text, safe_line, pad, " ", reset
+                "{}{}▎{} {}{}{}{}{}{}\n",
+                t.user_bg, t.user_bar, t.user_bg, t.text, safe_line, pad, " ", eol_fill, reset
             ));
         }
     }
@@ -584,8 +586,8 @@ pub fn render_user_message_block(
         let sk_safe = preserve_bg(sk_trimmed, t.user_bg);
         let sk_pad = " ".repeat(content_w.saturating_sub(sk_vw));
         out.push_str(&format!(
-            "{}{}▎{} {}{}{}{}\n",
-            t.user_bg, t.user_bar, t.user_bg, sk_safe, sk_pad, " ", reset
+            "{}{}▎{} {}{}{}{}{}\n",
+            t.user_bg, t.user_bar, t.user_bg, sk_safe, sk_pad, " ", eol_fill, reset
         ));
     }
 
