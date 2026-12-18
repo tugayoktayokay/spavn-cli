@@ -29,7 +29,8 @@ pub use cards::*;
 pub use dock::*;
 pub use fullscreen::{
     clear_live_stream, clear_notices, enter_fullscreen, is_fullscreen_active, leave_fullscreen,
-    push_live_stream, push_notice, toggle_sidebar, wants_fullscreen_tui, FullScreenGuard,
+    push_live_markdown, push_live_stream, push_notice, toggle_sidebar, wants_fullscreen_tui,
+    FullScreenGuard,
 };
 pub use pickers::*;
 pub use theme::{
@@ -974,6 +975,14 @@ pub fn spinner_print(text: &str) {
         print!("{}", text);
         let _ = io::stdout().flush();
     }
+}
+
+/// Streams a raw assistant markdown delta into the Full-Screen live viewport, where it is
+/// rendered per frame by the same chat markdown path committed messages use. Keeps the `/copy`
+/// raw capture buffer in sync exactly like the incremental `MarkdownStreamRenderer` does.
+pub fn stream_live_markdown(delta: &str) {
+    record_raw_output_fragment(delta);
+    fullscreen::push_live_markdown(delta);
 }
 
 /// Prints a complete line either into the Full-Screen live viewport (never corrupting stdout)

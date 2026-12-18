@@ -87,13 +87,38 @@ static FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// OMP-first default: full-width single-column chat with the bottom status footer;
 /// press `Ctrl+B` (or click `▢` in the top bar) whenever you want the telemetry sidebar.
 static SIDEBAR_USER_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Narrow-screen (`cols < SIDEBAR_MIN_COLS`) floating overlay sidebar state (OpenCode-style).
+static SIDEBAR_OVERLAY: AtomicBool = AtomicBool::new(false);
+/// 1-based starting column of the narrow-screen overlay panel (0 when hidden).
+static SIDEBAR_OVERLAY_START_COL: AtomicUsize = AtomicUsize::new(0);
 static SCROLL_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static MAX_SCROLL_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static LAST_BODY_HEIGHT: AtomicUsize = AtomicUsize::new(20);
+static LAST_MAIN_TEXT_WIDTH: AtomicUsize = AtomicUsize::new(80);
 static LAST_TOTAL_LINES: AtomicUsize = AtomicUsize::new(0);
 /// 1-based column of the visible scrollbar (0 when hidden).
 static SCROLLBAR_COL: AtomicUsize = AtomicUsize::new(0);
 static SCROLLBAR_DRAGGING: AtomicBool = AtomicBool::new(false);
+
+/// Rendered ANSI rows of the currently visible chat viewport (`row 3..3+body_rows`),
+/// used on-demand for drag-to-select text extraction and unmodified same-cell link clicks.
+static LAST_VIEWPORT_ANSI_ROWS: LazyLock<Mutex<Vec<String>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Active in-app mouse drag selection inside the chat viewport (1-based `(col, row)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewportSelection {
+    anchor: (usize, usize),
+    focus: (usize, usize),
+    dragging: bool,
+}
+
+static VIEWPORT_SELECTION: LazyLock<Mutex<Option<ViewportSelection>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Cell where an unmodified left mouse press started (OpenCode `features/links.rs` rule:
+/// only an unmodified press + release on the exact same cell with no drag opens a link).
+static PRESSED_CELL: LazyLock<Mutex<Option<(usize, usize)>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Context snapshot shared with `LiveSpinner` so streaming frames paint the exact same
 /// Top Bar + Sidebar + Chat + Composer layout without needing extra parameters.
@@ -114,12 +139,82 @@ pub struct FullScreenMeta {
 static META_STORE: LazyLock<Mutex<FullScreenMeta>> =
     LazyLock::new(|| Mutex::new(FullScreenMeta::default()));
 
+/// One ordered slice of the live transcript: pre-rendered ANSI chrome (assistant header,
+/// thinking box, tool cards) or raw assistant markdown that is rendered per frame through the
+/// same chat markdown path committed messages use.
+enum LiveSegment {
+    Ansi(Vec<String>),
+    Markdown(String),
+}
+
 /// Live streaming / toolcard / system lines accumulated during the active turn.
 #[derive(Default)]
 struct LiveTranscript {
-    lines: Vec<String>,
+    segments: Vec<LiveSegment>,
     partial: String,
     notices: Vec<String>,
+}
+
+impl LiveTranscript {
+    fn push_ansi_line(&mut self, line: String) {
+        match self.segments.last_mut() {
+            Some(LiveSegment::Ansi(lines)) => lines.push(line),
+            _ => self.segments.push(LiveSegment::Ansi(vec![line])),
+        }
+        self.trim_ansi_cap();
+    }
+
+    /// Moves any half-written ANSI line into its segment before a markdown slice starts, so
+    /// segment order always matches emission order.
+    fn flush_partial_ansi(&mut self) {
+        if !self.partial.is_empty() {
+            let line = std::mem::take(&mut self.partial);
+            self.push_ansi_line(line);
+        }
+    }
+
+    /// Appends a raw markdown delta into the trailing markdown segment (or opens a new one).
+    fn push_markdown(&mut self, delta: &str) {
+        self.flush_partial_ansi();
+        match self.segments.last_mut() {
+            Some(LiveSegment::Markdown(md)) => md.push_str(delta),
+            _ => self.segments.push(LiveSegment::Markdown(delta.to_string())),
+        }
+    }
+
+    /// Keeps memory bounded: ANSI chrome past 6000 lines is dropped from the oldest segment.
+    fn trim_ansi_cap(&mut self) {
+        let ansi_total: usize = self
+            .segments
+            .iter()
+            .map(|s| match s {
+                LiveSegment::Ansi(lines) => lines.len(),
+                LiveSegment::Markdown(_) => 0,
+            })
+            .sum();
+        if ansi_total <= 6000 {
+            return;
+        }
+        let mut drop_n = ansi_total - 4500;
+        while drop_n > 0 {
+            let Some(first) = self.segments.first_mut() else {
+                break;
+            };
+            match first {
+                LiveSegment::Ansi(lines) => {
+                    let take = drop_n.min(lines.len());
+                    lines.drain(0..take);
+                    drop_n -= take;
+                    if lines.is_empty() {
+                        self.segments.remove(0);
+                    }
+                }
+                LiveSegment::Markdown(_) => {
+                    self.segments.remove(0);
+                }
+            }
+        }
+    }
 }
 
 static LIVE_TRANSCRIPT: LazyLock<Mutex<LiveTranscript>> =
@@ -256,13 +351,48 @@ pub fn is_fullscreen_active() -> bool {
 
 /// Toggles the right telemetry sidebar (`Ctrl+B`) and returns the new visibility flag.
 pub fn toggle_sidebar() -> bool {
-    let prev = SIDEBAR_USER_ENABLED.fetch_xor(true, Ordering::SeqCst);
+    let (_, cols) = term_size();
+    toggle_sidebar_for_width(cols)
+}
+
+/// Toggles docked sidebar on wide screens or floating overlay sidebar on narrow screens.
+pub fn toggle_sidebar_for_width(cols: usize) -> bool {
     invalidate_screen_diff();
-    !prev
+    if cols >= SIDEBAR_MIN_COLS {
+        SIDEBAR_OVERLAY.store(false, Ordering::SeqCst);
+        SIDEBAR_OVERLAY_START_COL.store(0, Ordering::SeqCst);
+        !SIDEBAR_USER_ENABLED.fetch_xor(true, Ordering::SeqCst)
+    } else {
+        !SIDEBAR_OVERLAY.fetch_xor(true, Ordering::SeqCst)
+    }
 }
 
 pub fn is_sidebar_enabled() -> bool {
     SIDEBAR_USER_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn is_sidebar_overlay_open() -> bool {
+    SIDEBAR_OVERLAY.load(Ordering::Relaxed)
+}
+
+pub fn close_sidebar_overlay() -> bool {
+    if SIDEBAR_OVERLAY.swap(false, Ordering::SeqCst) {
+        SIDEBAR_OVERLAY_START_COL.store(0, Ordering::SeqCst);
+        invalidate_screen_diff();
+        true
+    } else {
+        false
+    }
+}
+
+/// Clears any active in-app viewport text selection.
+pub fn clear_viewport_selection() -> bool {
+    if let Ok(mut sel) = VIEWPORT_SELECTION.lock() {
+        if sel.take().is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn scroll_up(lines: usize) {
@@ -406,10 +536,24 @@ pub fn update_meta(
         m.session_name = session_name.to_string();
         m.message_count = messages.len().saturating_sub(1);
         m.turn_count = messages.iter().skip(1).filter(|x| x.role == "user").count();
-        // Keep last 40 messages for responsive viewport rendering without cloning huge histories.
-        let skip = messages.len().saturating_sub(40);
-        m.last_messages = messages[skip..].to_vec();
+        m.last_messages = collect_viewport_messages(messages);
     }
+}
+
+/// Filters session history down to visible `user` and `assistant` messages (skipping `system`
+/// and bulky `tool` payloads) so the full-screen viewport can scroll all the way back to Turn 1
+/// without an arbitrary raw-message cutoff slicing off earlier turns.
+pub fn collect_viewport_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    const MAX_VISIBLE_CHAT_MESSAGES: usize = 1000;
+    let visible: Vec<&ChatMessage> = messages
+        .iter()
+        .filter(|m| {
+            (m.role == "user" || m.role == "assistant")
+                && m.content.as_deref().is_some_and(|s| !s.trim().is_empty())
+        })
+        .collect();
+    let skip = visible.len().saturating_sub(MAX_VISIBLE_CHAT_MESSAGES);
+    visible[skip..].iter().map(|m| (*m).clone()).collect()
 }
 
 /// Appends streaming text (assistant markdown, thinking box, tool cards) to the live transcript.
@@ -424,11 +568,7 @@ pub fn push_live_stream(text: &str) {
             }
             if ch == '\n' {
                 let line = std::mem::take(&mut tr.partial);
-                tr.lines.push(line);
-                if tr.lines.len() > 1200 {
-                    let drop_n = tr.lines.len() - 900;
-                    tr.lines.drain(0..drop_n);
-                }
+                tr.push_ansi_line(line);
             } else {
                 tr.partial.push(ch);
             }
@@ -436,12 +576,27 @@ pub fn push_live_stream(text: &str) {
     }
 }
 
+/// Appends a raw assistant markdown delta to the ordered live transcript. It is rendered per
+/// frame by [`render_live_markdown_lines`], i.e. the exact same path a committed assistant
+/// message takes, so streaming and final output never drift apart.
+pub fn push_live_markdown(delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    if let Ok(mut tr) = LIVE_TRANSCRIPT.lock() {
+        tr.push_markdown(delta);
+    }
+}
+
 /// Clears the transient live stream buffer (called once the completed assistant turn is committed
 /// into `messages` so there is no duplicate rendering).
 pub fn clear_live_stream() {
     if let Ok(mut tr) = LIVE_TRANSCRIPT.lock() {
-        tr.lines.clear();
+        tr.segments.clear();
         tr.partial.clear();
+    }
+    if let Ok(mut c) = LIVE_MD_CACHE.lock() {
+        *c = None;
     }
 }
 
@@ -475,12 +630,12 @@ pub fn clear_notices() {
 pub enum SgrMouseEvent {
     /// Scroll wheel delta in lines (negative = up, positive = down).
     Wheel(i32),
-    /// Left mouse button press at 1-based `(col, row)`.
-    LeftClick { col: usize, row: usize },
+    /// Left mouse button press at 1-based `(col, row)`. `plain` is true when no Shift/Alt/Ctrl modifier is held.
+    LeftClick { col: usize, row: usize, plain: bool },
     /// Left mouse button drag motion at 1-based `(col, row)`.
     LeftDrag { col: usize, row: usize },
-    /// Left mouse button release.
-    LeftRelease,
+    /// Left mouse button release at 1-based `(col, row)`. `plain` is true when no modifier is held.
+    LeftRelease { col: usize, row: usize, plain: bool },
     /// Other mouse events consumed silently.
     Other,
 }
@@ -500,13 +655,14 @@ pub fn parse_sgr_mouse_event(rem: &[u8]) -> Option<(usize, SgrMouseEvent)> {
             let col: usize = parts.next()?.parse().ok()?;
             let row: usize = parts.next()?.parse().ok()?;
             let consumed = i + 1;
+            let plain = (btn & 28) == 0;
             let base_btn = btn & !28;
             let ev = match (base_btn, b) {
                 (64, _) => SgrMouseEvent::Wheel(-3),
                 (65, _) => SgrMouseEvent::Wheel(3),
-                (0, b'M') => SgrMouseEvent::LeftClick { col, row },
+                (0, b'M') => SgrMouseEvent::LeftClick { col, row, plain },
                 (32, b'M') => SgrMouseEvent::LeftDrag { col, row },
-                (0, b'm') | (32, b'm') => SgrMouseEvent::LeftRelease,
+                (0, b'm') | (32, b'm') => SgrMouseEvent::LeftRelease { col, row, plain },
                 _ => SgrMouseEvent::Other,
             };
             return Some((consumed, ev));
@@ -545,7 +701,7 @@ pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
     let sb_col = SCROLLBAR_COL.load(Ordering::Relaxed);
     let body_h = LAST_BODY_HEIGHT.load(Ordering::Relaxed);
     match ev {
-        SgrMouseEvent::LeftClick { col, row } => {
+        SgrMouseEvent::LeftClick { col, row, .. } => {
             if sb_col > 0
                 && col >= sb_col.saturating_sub(1)
                 && col <= sb_col + 1
@@ -565,7 +721,421 @@ pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
             }
             false
         }
-        SgrMouseEvent::LeftRelease => SCROLLBAR_DRAGGING.swap(false, Ordering::Relaxed),
+        SgrMouseEvent::LeftRelease { .. } => SCROLLBAR_DRAGGING.swap(false, Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+/// Scans a single rendered ANSI row for OSC 8 hyperlinks (`\x1b]8;params;url\x07...\x1b]8;;\x07`)
+/// and returns `(col_start_1based, col_end_1based, url)` spans in terminal cells.
+fn extract_osc8_links_in_row(line: &str) -> Vec<(usize, usize, String)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut col = 1usize;
+    let mut active_url: Option<(usize, String)> = None;
+    let mut out = Vec::new();
+    while i < len {
+        if bytes[i] == 0x1b && i + 1 < len {
+            if bytes[i + 1] == b'[' {
+                let csi_start = i + 2;
+                i += 2;
+                while i < len && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < len {
+                    if bytes[i] == b'G' {
+                        if let Ok(param) = std::str::from_utf8(&bytes[csi_start..i]) {
+                            let target = param.trim().parse::<usize>().unwrap_or(1).max(1);
+                            col = target;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            } else if bytes[i + 1] == b']' {
+                let osc_start = i + 2;
+                i += 2;
+                let mut osc_end = i;
+                while i < len {
+                    if bytes[i] == 0x07 {
+                        osc_end = i;
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < len && bytes[i + 1] == b'\\' {
+                        osc_end = i;
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                if let Ok(osc) = std::str::from_utf8(&bytes[osc_start..osc_end]) {
+                    if let Some(rest) = osc.strip_prefix("8;") {
+                        if let Some((_, url)) = rest.split_once(';') {
+                            if url.is_empty() {
+                                if let Some((start_col, u)) = active_url.take() {
+                                    if col > start_col {
+                                        out.push((start_col, col - 1, u));
+                                    }
+                                }
+                            } else {
+                                active_url = Some((col, url.to_string()));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            let w = char_display_width(ch);
+            col += w;
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if let Some((start_col, u)) = active_url {
+        if col > start_col {
+            out.push((start_col, col - 1, u));
+        }
+    }
+    out
+}
+
+fn char_display_width(ch: char) -> usize {
+    if ch.is_control() {
+        return 0;
+    }
+    if ch.is_ascii() {
+        return 1;
+    }
+    let mut buf = [0u8; 4];
+    visible_width(ch.encode_utf8(&mut buf))
+}
+
+fn is_safe_direct_open_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("file://"))
+    {
+        return false;
+    }
+    if trimmed.len() > 4096 || trimmed.starts_with('-') {
+        return false;
+    }
+    !trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '<' | '>'))
+}
+
+fn spawn_open_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !is_safe_direct_open_url(trimmed) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(trimmed);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(trimmed);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    return false;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        if let Ok(mut child) = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return true;
+        }
+        false
+    }
+}
+
+/// Strips ANSI CSI/OSC sequences from a rendered row and returns `(1based_col, char, width)` cells.
+fn visible_cells_in_row(line: &str) -> Vec<(usize, char, usize)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut col = 1usize;
+    let mut out = Vec::new();
+    while i < len {
+        if bytes[i] == 0x1b && i + 1 < len {
+            if bytes[i + 1] == b'[' {
+                let csi_start = i + 2;
+                i += 2;
+                while i < len && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < len {
+                    if bytes[i] == b'G' {
+                        if let Ok(param) = std::str::from_utf8(&bytes[csi_start..i]) {
+                            let target = param.trim().parse::<usize>().unwrap_or(1).max(1);
+                            while col < target {
+                                out.push((col, ' ', 1));
+                                col += 1;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            } else if bytes[i + 1] == b']' {
+                i += 2;
+                while i < len {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < len && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            let w = char_display_width(ch);
+            if w > 0 {
+                out.push((col, ch, w));
+                col += w;
+            }
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn normalize_selection(a: (usize, usize), b: (usize, usize)) -> ((usize, usize), (usize, usize)) {
+    // Compare by (row, col)
+    if (a.1, a.0) <= (b.1, b.0) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// Extracts plain text covered by a 1-based `(col, row)` selection over `rows` (where `rows[0]` is row 3).
+fn extract_selected_text(rows: &[String], anchor: (usize, usize), focus: (usize, usize)) -> String {
+    let ((sc, sr), (ec, er)) = normalize_selection(anchor, focus);
+    let mut lines_out: Vec<String> = Vec::new();
+    for term_row in sr..=er {
+        if term_row < 3 {
+            continue;
+        }
+        let idx = term_row - 3;
+        let Some(ansi_line) = rows.get(idx) else {
+            continue;
+        };
+        let col_lo = if term_row == sr { sc } else { 1 };
+        let col_hi = if term_row == er { ec } else { usize::MAX };
+        let mut s = String::new();
+        for (c, ch, _w) in visible_cells_in_row(ansi_line) {
+            if c >= col_lo && c <= col_hi {
+                s.push(ch);
+            }
+        }
+        lines_out.push(s.trim_end().to_string());
+    }
+    lines_out.join("\n").trim_end_matches('\n').to_string()
+}
+
+/// Highlights selected columns `[col_lo..=col_hi]` on a single rendered ANSI row using reverse video.
+fn highlight_row_selection(line: &str, col_lo: usize, col_hi: usize) -> String {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut col = 1usize;
+    let mut in_hl = false;
+    let mut out = String::with_capacity(line.len() + 16);
+    while i < len {
+        if bytes[i] == 0x1b && i + 1 < len {
+            let esc_start = i;
+            if bytes[i + 1] == b'[' {
+                let csi_start = i + 2;
+                i += 2;
+                while i < len && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < len {
+                    if bytes[i] == b'G' {
+                        if let Ok(param) = std::str::from_utf8(&bytes[csi_start..i]) {
+                            col = param.trim().parse::<usize>().unwrap_or(1).max(1);
+                        }
+                    }
+                    i += 1;
+                }
+                out.push_str(&line[esc_start..i]);
+                if in_hl {
+                    out.push_str("\x1b[7m");
+                }
+                continue;
+            } else if bytes[i + 1] == b']' {
+                i += 2;
+                while i < len {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < len && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&line[esc_start..i]);
+                continue;
+            }
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            let w = char_display_width(ch);
+            let want_hl = w > 0 && col >= col_lo && col <= col_hi;
+            if want_hl && !in_hl {
+                out.push_str("\x1b[7m");
+                in_hl = true;
+            } else if !want_hl && in_hl {
+                out.push_str("\x1b[27m");
+                in_hl = false;
+            }
+            out.push(ch);
+            col += w;
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if in_hl {
+        out.push_str("\x1b[27m");
+    }
+    out
+}
+
+/// Handles viewport mouse interactions (OpenCode `features/selection.rs` + `features/links.rs` +
+/// narrow overlay scrim):
+/// - Clicking outside a narrow-screen overlay sidebar closes it.
+/// - Plain left-drag inside the chat body highlights text and auto-copies on release.
+/// - Plain left-press + release on the exact same cell with no drag opens an OSC 8 link if present.
+/// - Modified clicks (`Shift+Cmd+Click`, `Shift+Drag`) are ignored so Ghostty handles them natively.
+/// Returns `true` if the screen should redraw.
+pub fn handle_viewport_mouse(ev: SgrMouseEvent) -> bool {
+    let body_h = LAST_BODY_HEIGHT.load(Ordering::Relaxed);
+    let text_w = LAST_MAIN_TEXT_WIDTH.load(Ordering::Relaxed);
+    let in_body =
+        |col: usize, row: usize| row >= 3 && row < 3 + body_h && col >= 1 && col <= text_w;
+
+    match ev {
+        SgrMouseEvent::LeftClick { col, row, plain } => {
+            // If narrow-screen overlay sidebar is open and user clicks on the left scrim, close it.
+            let ov_start = SIDEBAR_OVERLAY_START_COL.load(Ordering::Relaxed);
+            if SIDEBAR_OVERLAY.load(Ordering::Relaxed) && ov_start > 0 && row >= 3 && col < ov_start
+            {
+                close_sidebar_overlay();
+                return true;
+            }
+            if !plain || !in_body(col, row) {
+                if let Ok(mut p) = PRESSED_CELL.lock() {
+                    *p = None;
+                }
+                return clear_viewport_selection();
+            }
+            if let Ok(mut p) = PRESSED_CELL.lock() {
+                *p = Some((col, row));
+            }
+            if let Ok(mut sel) = VIEWPORT_SELECTION.lock() {
+                *sel = Some(ViewportSelection {
+                    anchor: (col, row),
+                    focus: (col, row),
+                    dragging: true,
+                });
+            }
+            false
+        }
+        SgrMouseEvent::LeftDrag { col, row } => {
+            if let Ok(mut p) = PRESSED_CELL.lock() {
+                *p = None;
+            }
+            if let Ok(mut sel) = VIEWPORT_SELECTION.lock() {
+                if let Some(s) = sel.as_mut() {
+                    if s.dragging {
+                        let clamped_row = row.clamp(3, 3 + body_h.saturating_sub(1));
+                        let clamped_col = col.clamp(1, text_w.max(1));
+                        if s.focus != (clamped_col, clamped_row) {
+                            s.focus = (clamped_col, clamped_row);
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        SgrMouseEvent::LeftRelease { col, row, plain } => {
+            let pressed = PRESSED_CELL.lock().ok().and_then(|mut p| p.take());
+            let finished = VIEWPORT_SELECTION.lock().ok().and_then(|mut s| s.take());
+            if let Some(sel) = finished {
+                if sel.anchor != sel.focus {
+                    let copied = LAST_VIEWPORT_ANSI_ROWS
+                        .lock()
+                        .ok()
+                        .map(|rows| extract_selected_text(&rows, sel.anchor, sel.focus))
+                        .unwrap_or_default();
+                    if !copied.trim().is_empty() {
+                        let char_count = copied.chars().count();
+                        match crate::clipboard::copy_to_clipboard(&copied) {
+                            Ok(()) => push_toast(&format!(
+                                "📋 {} ({})",
+                                crate::config::tr_en("Panoya kopyalandı", "Copied to clipboard"),
+                                char_count
+                            )),
+                            Err(_) => push_toast(crate::config::tr_en(
+                                "⚠ Pano erişimi başarısız",
+                                "⚠ Clipboard write failed",
+                            )),
+                        }
+                    }
+                    return true;
+                }
+            }
+            // OpenCode `features/links.rs`: unmodified press + release on the exact same cell
+            // with no drag/selection opens the OSC 8 hyperlink at that cell.
+            if plain && pressed == Some((col, row)) && in_body(col, row) {
+                let url = LAST_VIEWPORT_ANSI_ROWS.lock().ok().and_then(|rows| {
+                    let line = rows.get(row - 3)?;
+                    extract_osc8_links_in_row(line)
+                        .into_iter()
+                        .find(|(c0, c1, _)| col >= *c0 && col <= *c1)
+                        .map(|(_, _, u)| u)
+                });
+                if let Some(u) = url {
+                    if spawn_open_url(&u) {
+                        let short: String = u.chars().take(48).collect();
+                        push_toast(&format!("🔗 {}", short));
+                        return true;
+                    }
+                }
+            }
+            false
+        }
         _ => false,
     }
 }
@@ -1227,12 +1797,12 @@ fn build_sidebar(meta: &FullScreenMeta, body_rows: usize, width: usize) -> Vec<S
         lines.push(String::new());
         push_section(&mut lines, "KEYS");
         let keys = [
-            ("Ctrl+K", "Komut paleti"),
+            ("Ctrl+P", "Komut paleti"),
             ("Ctrl+B", "Yan panel"),
+            ("Ctrl+G", "Harici editör"),
             ("Ctrl+T", "Kart özet"),
             ("PgUp/Dn", "Kaydır"),
-            ("⇧Tab", "Mod değiştir"),
-            ("⌥+Seç", "Metin kopyala"),
+            ("Sürükle", "Seç & Kopyala"),
         ];
         for (k, desc) in keys {
             lines.push(format!(
@@ -1627,6 +2197,68 @@ fn build_inline_image_rows(img: &crate::router::DraggedImage, max_w: usize) -> V
 }
 
 /// Builds the dynamically wrapped, scrollable transcript lines for the main viewport.
+/// Single-slot memo for the in-flight streaming markdown so spinner ticks repaint the same
+/// frame without re-rendering the whole buffer.
+static LIVE_MD_CACHE: LazyLock<Mutex<Option<(u64, usize, u8, Vec<String>)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Renders one markdown payload and wraps every produced line into `content_w` columns with the
+/// chat `  ` gutter. This is the only place chat markdown becomes screen rows.
+fn render_markdown_payload_lines(clean: &str, content_w: usize) -> Vec<String> {
+    let rendered =
+        MarkdownStreamRenderer::render_to_string_for_width(clean, content_w.saturating_sub(2));
+    let mut built = Vec::new();
+    for line in rendered.lines() {
+        for w in wrap_ansi_line(line, content_w) {
+            built.push(format!("  {}", w));
+        }
+    }
+    built
+}
+
+/// Committed assistant message rows, memoized across frames by content hash.
+fn render_chat_markdown_lines(clean: &str, content_w: usize) -> Vec<String> {
+    let t = theme();
+    let mut hasher = DefaultHasher::new();
+    clean.hash(&mut hasher);
+    let cache_key = (hasher.finish(), content_w, t.variant as u8);
+    if let Some(hit) = MD_RENDER_CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&cache_key).cloned())
+    {
+        return hit;
+    }
+    let built = render_markdown_payload_lines(clean, content_w);
+    if let Ok(mut c) = MD_RENDER_CACHE.lock() {
+        if c.len() >= 512 {
+            c.clear();
+        }
+        c.insert(cache_key, built.clone());
+    }
+    built
+}
+
+/// In-flight assistant markdown rows; cached by content hash in a single slot so live
+/// streaming does not evict committed-message cache entries.
+fn render_live_markdown_lines(md: &str, content_w: usize) -> Vec<String> {
+    let t = theme();
+    let clean = md.trim();
+    let mut hasher = DefaultHasher::new();
+    clean.hash(&mut hasher);
+    let key = (hasher.finish(), content_w, t.variant as u8);
+    if let Some((h, w, v, hit)) = LIVE_MD_CACHE.lock().ok().and_then(|c| c.clone()) {
+        if (h, w, v) == key {
+            return hit;
+        }
+    }
+    let built = render_markdown_payload_lines(clean, content_w);
+    if let Ok(mut c) = LIVE_MD_CACHE.lock() {
+        *c = Some((key.0, key.1, key.2, built.clone()));
+    }
+    built
+}
+
 fn build_chat_lines(messages: &[ChatMessage], main_w: usize) -> Vec<String> {
     let t = theme();
     let content_w = main_w.saturating_sub(2).max(16);
@@ -1675,35 +2307,7 @@ fn build_chat_lines(messages: &[ChatMessage], main_w: usize) -> Vec<String> {
                 "  {}✦{} {}{}{}{}",
                 t.accent, RESET, BOLD, t.text, agent_name, RESET
             ));
-            let mut hasher = DefaultHasher::new();
-            clean.hash(&mut hasher);
-            let cache_key = (hasher.finish(), content_w, t.variant as u8);
-            let cached_wrapped = MD_RENDER_CACHE
-                .lock()
-                .ok()
-                .and_then(|c| c.get(&cache_key).cloned());
-            let wrapped_lines = if let Some(hit) = cached_wrapped {
-                hit
-            } else {
-                let rendered = MarkdownStreamRenderer::render_to_string_for_width(
-                    clean,
-                    content_w.saturating_sub(2),
-                );
-                let mut built = Vec::new();
-                for line in rendered.lines() {
-                    for w in wrap_ansi_line(line, content_w) {
-                        built.push(format!("  {}", w));
-                    }
-                }
-                if let Ok(mut c) = MD_RENDER_CACHE.lock() {
-                    if c.len() >= 128 {
-                        c.clear();
-                    }
-                    c.insert(cache_key, built.clone());
-                }
-                built
-            };
-            raw_lines.extend(wrapped_lines);
+            raw_lines.extend(render_chat_markdown_lines(clean, content_w));
             raw_lines.push(String::new());
         }
     }
@@ -1715,9 +2319,18 @@ fn build_chat_lines(messages: &[ChatMessage], main_w: usize) -> Vec<String> {
                 raw_lines.push(format!("  {}", w));
             }
         }
-        for line in &tr.lines {
-            for w in wrap_ansi_line(line, content_w) {
-                raw_lines.push(w);
+        for seg in &tr.segments {
+            match seg {
+                LiveSegment::Ansi(lines) => {
+                    for line in lines {
+                        for w in wrap_ansi_line(line, content_w) {
+                            raw_lines.push(w);
+                        }
+                    }
+                }
+                LiveSegment::Markdown(md) => {
+                    raw_lines.extend(render_live_markdown_lines(md, content_w));
+                }
             }
         }
         if !tr.partial.is_empty() {
@@ -1860,7 +2473,7 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
         .any(|m| m.role == "user" || m.role == "assistant")
         || LIVE_TRANSCRIPT
             .lock()
-            .map(|tr| !tr.lines.is_empty() || !tr.partial.is_empty() || !tr.notices.is_empty())
+            .map(|tr| !tr.segments.is_empty() || !tr.partial.is_empty() || !tr.notices.is_empty())
             .unwrap_or(false);
 
     let main_lines: Vec<String> = if !has_chat {
@@ -1909,11 +2522,32 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
         } else {
             main_w
         };
+        LAST_MAIN_TEXT_WIDTH.store(text_w, Ordering::Relaxed);
+        let active_sel = VIEWPORT_SELECTION
+            .lock()
+            .ok()
+            .and_then(|s| *s)
+            .filter(|s| s.anchor != s.focus);
+        let mut raw_viewport_rows = Vec::with_capacity(body_rows);
         let mut out = Vec::with_capacity(body_rows);
         // Align short chats to the top for natural reading flow.
         for r in 0..body_rows {
             let line = slice.get(r).map(String::as_str).unwrap_or("");
             let fitted = fit_width(line, text_w, "");
+            raw_viewport_rows.push(fitted.clone());
+            let painted = if let Some(sel) = active_sel {
+                let ((sc, sr), (ec, er)) = normalize_selection(sel.anchor, sel.focus);
+                let term_row = 3 + r;
+                if term_row >= sr && term_row <= er {
+                    let col_lo = if term_row == sr { sc } else { 1 };
+                    let col_hi = if term_row == er { ec } else { text_w };
+                    highlight_row_selection(&fitted, col_lo, col_hi)
+                } else {
+                    fitted
+                }
+            } else {
+                fitted
+            };
             if show_bar {
                 let dragging = SCROLLBAR_DRAGGING.load(Ordering::Relaxed);
                 let bar_ch = if r >= thumb_top && r < thumb_top + thumb_h {
@@ -1925,16 +2559,24 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
                 } else {
                     format!("{}│{}", t.subtle, RESET)
                 };
-                out.push(format!("{}\x1b[{}G{}", fitted, main_w, bar_ch));
+                out.push(format!("{}\x1b[{}G{}", painted, main_w, bar_ch));
             } else {
-                out.push(fitted);
+                out.push(painted);
             }
+        }
+        if let Ok(mut store) = LAST_VIEWPORT_ANSI_ROWS.lock() {
+            *store = raw_viewport_rows;
         }
         out
     };
 
+    let overlay_open = !sidebar_open && SIDEBAR_OVERLAY.load(Ordering::Relaxed) && cols >= 36;
+    if !overlay_open {
+        SIDEBAR_OVERLAY_START_COL.store(0, Ordering::Relaxed);
+    }
+
     let scroll_off = SCROLL_OFFSET.load(Ordering::Relaxed);
-    let top_lines = build_top_bar(meta, cols, scroll_off, sidebar_open);
+    let top_lines = build_top_bar(meta, cols, scroll_off, sidebar_open || overlay_open);
 
     // Composite final `rows` lines.
     let mut frame: Vec<String> = Vec::with_capacity(rows);
@@ -1949,6 +2591,20 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
             let l = main_lines.get(r).map(String::as_str).unwrap_or("");
             let s = sb_lines.get(r).map(String::as_str).unwrap_or("");
             frame.push(format!("{}\x1b[{}G{}│{}{}", l, div_col, t.border, RESET, s));
+        }
+    } else if overlay_open {
+        let ov_w = cols.saturating_sub(6).clamp(24, 34);
+        let div_col = cols.saturating_sub(ov_w);
+        SIDEBAR_OVERLAY_START_COL.store(div_col, Ordering::Relaxed);
+        let sb_lines = build_sidebar(meta, body_rows, ov_w);
+        for r in 0..body_rows {
+            let l = main_lines.get(r).map(String::as_str).unwrap_or("");
+            let (left_clip, _) = truncate_ansi_to_width(l, div_col.saturating_sub(1));
+            let s = sb_lines.get(r).map(String::as_str).unwrap_or("");
+            frame.push(format!(
+                "{}{}\x1b[{}G{}┃{}{}",
+                t.muted, left_clip, div_col, t.accent, RESET, s
+            ));
         }
     } else {
         for l in main_lines {
@@ -2581,11 +3237,25 @@ mod tests {
     fn parse_sgr_mouse_event_detects_left_click_and_wheel() {
         assert_eq!(
             parse_sgr_mouse_event(b"\x1b[<0;108;1M"),
-            Some((11, SgrMouseEvent::LeftClick { col: 108, row: 1 }))
+            Some((
+                11,
+                SgrMouseEvent::LeftClick {
+                    col: 108,
+                    row: 1,
+                    plain: true
+                }
+            ))
         );
         assert_eq!(
             parse_sgr_mouse_event(b"\x1b[<0;108;1m"),
-            Some((11, SgrMouseEvent::LeftRelease))
+            Some((
+                11,
+                SgrMouseEvent::LeftRelease {
+                    col: 108,
+                    row: 1,
+                    plain: true
+                }
+            ))
         );
         assert_eq!(
             parse_sgr_mouse_event(b"\x1b[<64;10;5M"),
@@ -2722,12 +3392,30 @@ mod tests {
         let (_, drag_ev) = parse_sgr_mouse_event(b"\x1b[<32;100;13M").unwrap();
         assert_eq!(drag_ev, SgrMouseEvent::LeftDrag { col: 100, row: 13 });
         let (_, rel_ev) = parse_sgr_mouse_event(b"\x1b[<0;100;13m").unwrap();
-        assert_eq!(rel_ev, SgrMouseEvent::LeftRelease);
+        assert_eq!(
+            rel_ev,
+            SgrMouseEvent::LeftRelease {
+                col: 100,
+                row: 13,
+                plain: true
+            }
+        );
+        // Modified click (Shift = bit 4) must set plain = false so terminal handles it natively
+        let (_, mod_ev) = parse_sgr_mouse_event(b"\x1b[<4;10;5M").unwrap();
+        assert_eq!(
+            mod_ev,
+            SgrMouseEvent::LeftClick {
+                col: 10,
+                row: 5,
+                plain: false
+            }
+        );
 
         // Click top of scrollbar (row 3) -> jumps to max_off (100)
         assert!(handle_scrollbar_mouse(SgrMouseEvent::LeftClick {
             col: 100,
-            row: 3
+            row: 3,
+            plain: true
         }));
         assert_eq!(current_scroll_offset(), 100);
 
@@ -2746,12 +3434,132 @@ mod tests {
         assert_eq!(current_scroll_offset(), 0);
 
         // Release stops drag
-        assert!(handle_scrollbar_mouse(SgrMouseEvent::LeftRelease));
+        assert!(handle_scrollbar_mouse(SgrMouseEvent::LeftRelease {
+            col: 50,
+            row: 23,
+            plain: true
+        }));
         assert!(!handle_scrollbar_mouse(SgrMouseEvent::LeftDrag {
             col: 50,
             row: 3
         }));
         SCROLLBAR_COL.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn live_markdown_uses_the_same_renderer_as_committed_messages() {
+        let md = "## Başlık\n\n```text\nMerhaba\n```\n";
+        let live = render_live_markdown_lines(md, 80);
+        let committed = render_chat_markdown_lines(md.trim(), 80);
+        assert_eq!(live, committed);
+        let joined = live.join("\n");
+        assert!(!joined.contains("```"), "raw fence leaked: {joined}");
+        assert!(joined.contains('╭'), "expected box frame: {joined}");
+    }
+
+    #[test]
+    fn live_transcript_keeps_ansi_and_markdown_in_emission_order() {
+        let mut tr = LiveTranscript::default();
+        tr.push_ansi_line("header".into());
+        tr.partial.push_str("half");
+        tr.push_markdown("```text\nMerhaba");
+        tr.push_ansi_line("after".into());
+        assert!(
+            matches!(tr.segments.first(), Some(LiveSegment::Ansi(lines)) if lines == &vec!["header".to_string(), "half".to_string()]),
+            "partial ANSI line must be flushed before the markdown segment"
+        );
+        assert!(
+            matches!(tr.segments.get(1), Some(LiveSegment::Markdown(md)) if md == "```text\nMerhaba"),
+            "markdown segment must keep raw text for the shared renderer"
+        );
+        assert!(
+            matches!(tr.segments.get(2), Some(LiveSegment::Ansi(lines)) if lines == &vec!["after".to_string()]),
+            "chrome emitted after streaming content must stay after it"
+        );
+    }
+
+    /// Golden frame test: one representative conversation (H2 heading, bold, inline code, plain
+    /// and highlighted code blocks, table, quote, list) must render to the checked-in snapshot
+    /// with no raw markdown syntax leaking. Regenerate with `SPAVN_UPDATE_SNAPSHOT=1`.
+    #[test]
+    fn representative_chat_frame_matches_golden_snapshot() {
+        let messages = vec![
+            ChatMessage::system("system prompt"),
+            ChatMessage::user("Merhaba, bir markdown örneği göster"),
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: Some(
+                    "## Başlık\n\n**Kalın** ve `satır içi kod`.\n\n```text\nMerhaba dünya\n```\n\n```rust\nfn main() {}\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n> Alıntı satırı\n\n- Birinci madde\n- İkinci madde".to_string(),
+                ),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                thought_signature: None,
+                reasoning_content: None,
+            },
+        ];
+        let rows = build_chat_lines(&messages, 72);
+        let agent = agent_display_name();
+        let actual = rows
+            .iter()
+            .map(|r| super::super::menus::strip_ansi(r).replace(&agent, "<agent>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/snapshots/chat_frame.txt"
+        );
+        if std::env::var_os("SPAVN_UPDATE_SNAPSHOT").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, format!("{}\n", actual.trim_end())).unwrap();
+        }
+        let expected = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/snapshots/chat_frame.txt"
+        ));
+        assert_eq!(
+            actual.trim_end(),
+            expected.trim_end(),
+            "chat frame drifted from tests/snapshots/chat_frame.txt"
+        );
+    }
+
+    #[test]
+    fn collect_viewport_messages_keeps_earlier_turns_past_tool_messages() {
+        let mut msgs = vec![ChatMessage::system("sys")];
+        msgs.push(ChatMessage::user("first turn question"));
+        let mut first_ans = ChatMessage::user("first turn answer");
+        first_ans.role = "assistant".to_string();
+        msgs.push(first_ans);
+        // Simulate 60 bulky tool messages in between (previously wiped out turn 1!)
+        for i in 0..60 {
+            let mut t = ChatMessage::user(&format!("tool output {i}"));
+            t.role = "tool".to_string();
+            msgs.push(t);
+        }
+        msgs.push(ChatMessage::user("latest turn"));
+        let collected = collect_viewport_messages(&msgs);
+        assert_eq!(collected.len(), 3);
+        assert_eq!(collected[0].content.as_deref(), Some("first turn question"));
+        assert_eq!(collected[2].content.as_deref(), Some("latest turn"));
+    }
+
+    #[test]
+    fn extract_selected_text_and_osc8_hit_test() {
+        let rows = vec![
+            "  \x1b[1mHello\x1b[0m \x1b]8;;https://spavn.dev\x07SPAVN\x1b]8;;\x07 world"
+                .to_string(),
+            "  second line here".to_string(),
+        ];
+        // Single-row drag selection over "Hello SPAVN" (cols 3..=13 on row 3)
+        let s1 = extract_selected_text(&rows, (3, 3), (13, 3));
+        assert_eq!(s1, "Hello SPAVN");
+        // Multi-row reverse drag (bottom-right to top-left)
+        let s2 = extract_selected_text(&rows, (8, 4), (9, 3));
+        assert_eq!(s2, "SPAVN world\n  second");
+        // OSC 8 link span detection on row 0 ("SPAVN" is cols 9..=13)
+        let links = extract_osc8_links_in_row(&rows[0]);
+        assert_eq!(links, vec![(9, 13, "https://spavn.dev".to_string())]);
     }
 
     #[test]
@@ -2767,8 +3575,12 @@ mod tests {
             .map(|l| fit_width(l, 100, ""))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(joined.contains("\x1b]8;;https://example.com/search?query=laptop%20pro&sort=price\x07"));
+        assert!(
+            joined.contains("\x1b]8;;https://example.com/search?query=laptop%20pro&sort=price\x07")
+        );
         assert!(joined.contains("\x1b]8;;https://spavn.dev/docs\x07"));
-        assert!(joined.contains("\x1b]8;;https://example.org/sr?q=laptop%20m4&sst=PRICE_BY_ASC\x07"));
+        assert!(
+            joined.contains("\x1b]8;;https://example.org/sr?q=laptop%20m4&sst=PRICE_BY_ASC\x07")
+        );
     }
 }

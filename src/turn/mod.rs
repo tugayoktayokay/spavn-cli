@@ -531,6 +531,21 @@ pub(crate) fn run_agent_turn(
         let content_chars = std::cell::Cell::new(0usize);
         let partial_content = RefCell::new(String::new());
         let md_renderer = RefCell::new(MarkdownStreamRenderer::new());
+        // Full-Screen TUI: stream raw markdown into the viewport so the in-flight answer is
+        // rendered by the same chat markdown path (and wraps at the live width) as the
+        // committed message. Inline mode keeps the incremental renderer.
+        let stream_content = |chunk: &str| {
+            if hud::is_fullscreen_active() {
+                hud::stream_live_markdown(chunk);
+            } else {
+                md_renderer.borrow_mut().push(chunk);
+            }
+        };
+        let finish_content = || {
+            if !hud::is_fullscreen_active() {
+                md_renderer.borrow_mut().finish();
+            }
+        };
         total_turn_steps += 1;
         let adaptive_effort = select_adaptive_reasoning_effort(
             failed_tests.is_open(),
@@ -582,13 +597,13 @@ pub(crate) fn run_agent_turn(
                     hud::begin_turn_capture();
                     render_assistant_header(&step_endpoint.key);
                 }
-                md_renderer.borrow_mut().push(content_delta);
+                stream_content(content_delta);
             },
         ) {
             Ok(r) => r,
             Err(err) => {
                 if content_started.get() {
-                    md_renderer.borrow_mut().finish();
+                    finish_content();
                 }
                 hud::close_thinking_box_if_open();
                 spinner.stop();
@@ -672,11 +687,11 @@ pub(crate) fn run_agent_turn(
                                 hud::begin_turn_capture();
                                 render_assistant_header(&step_endpoint.key);
                             }
-                            md_renderer.borrow_mut().push(c);
+                            stream_content(c);
                         },
                     );
                     if content_started.get() {
-                        md_renderer.borrow_mut().finish();
+                        finish_content();
                     }
                     if !quiet {
                         hud::close_thinking_box_if_open();
@@ -754,11 +769,11 @@ pub(crate) fn run_agent_turn(
                                         hud::begin_turn_capture();
                                         render_assistant_header(&fallback_ep.key);
                                     }
-                                    md_renderer.borrow_mut().push(c);
+                                    stream_content(c);
                                 },
                             );
                             if content_started.get() {
-                                md_renderer.borrow_mut().finish();
+                                finish_content();
                             }
                             if !quiet {
                                 hud::close_thinking_box_if_open();
@@ -816,7 +831,7 @@ pub(crate) fn run_agent_turn(
         };
 
         if content_started.get() {
-            md_renderer.borrow_mut().finish();
+            finish_content();
         }
         if !quiet {
             hud::close_thinking_box_if_open();
@@ -1784,9 +1799,13 @@ pub(crate) fn run_agent_turn(
                     content_started.set(true);
                     hud::begin_turn_capture();
                     render_assistant_header(&step_endpoint.key);
-                    let mut r = MarkdownStreamRenderer::new();
-                    r.push(&recovered_from_reasoning);
-                    r.finish();
+                    if hud::is_fullscreen_active() {
+                        hud::stream_live_markdown(&recovered_from_reasoning);
+                    } else {
+                        let mut r = MarkdownStreamRenderer::new();
+                        r.push(&recovered_from_reasoning);
+                        r.finish();
+                    }
                 }
                 if let Some(last_m) = messages.last_mut() {
                     last_m.content = Some(recovered_from_reasoning.clone());

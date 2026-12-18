@@ -541,6 +541,13 @@ pub fn compute_input_suggestions(input_buf: &str) -> Vec<(String, String)> {
                 ),
             ),
             (
+                "/editor",
+                tr_en(
+                    "/editor (Taslağı Harici Editörde Düzenle · Ctrl+G)",
+                    "/editor (Edit Prompt in $EDITOR · Ctrl+G)",
+                ),
+            ),
+            (
                 "/profile",
                 tr_en(
                     "/profile (Proje Profili: Trust, Kurallar, Kontroller)",

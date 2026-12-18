@@ -318,10 +318,7 @@ pub fn read_bottom_dock_input(
                     session_name: session_name.to_string(),
                     message_count: messages.len().saturating_sub(1),
                     turn_count: messages.iter().skip(1).filter(|x| x.role == "user").count(),
-                    last_messages: {
-                        let skip = messages.len().saturating_sub(40);
-                        messages[skip..].to_vec()
-                    },
+                    last_messages: super::fullscreen::collect_viewport_messages(messages),
                 };
                 let composer = super::fullscreen::ComposerView {
                     chars: &chars,
@@ -502,7 +499,7 @@ pub fn read_bottom_dock_input(
                                 }
                                 needs_redraw = true;
                             }
-                            super::fullscreen::SgrMouseEvent::LeftClick { col, row } => {
+                            super::fullscreen::SgrMouseEvent::LeftClick { col, row, .. } => {
                                 if super::fullscreen::handle_scrollbar_mouse(mouse_ev) {
                                     needs_redraw = true;
                                 } else {
@@ -515,12 +512,16 @@ pub fn read_bottom_dock_input(
                                     {
                                         super::fullscreen::scroll_to_bottom();
                                         needs_redraw = true;
+                                    } else if super::fullscreen::handle_viewport_mouse(mouse_ev) {
+                                        needs_redraw = true;
                                     }
                                 }
                             }
                             super::fullscreen::SgrMouseEvent::LeftDrag { .. }
-                            | super::fullscreen::SgrMouseEvent::LeftRelease => {
-                                if super::fullscreen::handle_scrollbar_mouse(mouse_ev) {
+                            | super::fullscreen::SgrMouseEvent::LeftRelease { .. } => {
+                                if super::fullscreen::handle_scrollbar_mouse(mouse_ev)
+                                    || super::fullscreen::handle_viewport_mouse(mouse_ev)
+                                {
                                     needs_redraw = true;
                                 }
                             }
@@ -952,6 +953,19 @@ pub fn read_bottom_dock_input(
                         needs_redraw = false;
                         continue;
                     }
+                    if submitted == "/editor" || submitted == "/ed" {
+                        if let Some(edited) = edit_composer_in_external_editor("", &orig_termios) {
+                            chars = edited.chars().collect();
+                            cursor_pos = chars.len();
+                            sel_anchor = None;
+                            suggestion_idx = None;
+                        } else {
+                            chars.clear();
+                            cursor_pos = 0;
+                        }
+                        needs_redraw = true;
+                        continue;
+                    }
                     print!("\x1b[?2004l");
                     erase_inline_dock(prev_top_w, prev_cursor_col);
                     unsafe {
@@ -969,15 +983,7 @@ pub fn read_bottom_dock_input(
                 }
                 2 => {
                     if super::fullscreen::is_fullscreen_active() {
-                        let (_, cur_cols) = term_size();
-                        if cur_cols < super::fullscreen::SIDEBAR_MIN_COLS {
-                            super::fullscreen::push_toast(tr_en(
-                                "Sağ panel için pencereyi biraz genişletin",
-                                "Widen window slightly for telemetry sidebar",
-                            ));
-                        } else {
-                            let _ = super::fullscreen::toggle_sidebar();
-                        }
+                        let _ = super::fullscreen::toggle_sidebar();
                         needs_redraw = true;
                     } else {
                         sel_anchor = None;
@@ -989,6 +995,47 @@ pub fn read_bottom_dock_input(
                     if cursor_pos < chars.len() {
                         cursor_pos += 1;
                     }
+                }
+                7 => {
+                    // Ctrl+G: open current composer draft in $VISUAL / $EDITOR (OpenCode /editor)
+                    let draft: String = chars.iter().collect();
+                    if let Some(edited) = edit_composer_in_external_editor(&draft, &orig_termios) {
+                        chars = edited.chars().collect();
+                        cursor_pos = chars.len();
+                        sel_anchor = None;
+                        suggestion_idx = None;
+                    }
+                    needs_redraw = true;
+                }
+                16 => {
+                    // Ctrl+P: open Global Command Palette (OpenCode-compatible)
+                    unsafe {
+                        tcsetattr(0, TCSANOW, &orig_termios);
+                    }
+                    let picked = super::menus::interactive_select_slash_command();
+                    enter_raw_mode(&orig_termios, 1);
+                    if let Some(cmd) = picked {
+                        if cmd == "/editor" || cmd == "/ed" {
+                            let draft: String = chars.iter().collect();
+                            if let Some(edited) =
+                                edit_composer_in_external_editor(&draft, &orig_termios)
+                            {
+                                chars = edited.chars().collect();
+                                cursor_pos = chars.len();
+                                sel_anchor = None;
+                                suggestion_idx = None;
+                            }
+                            needs_redraw = true;
+                            continue;
+                        }
+                        print!("\x1b[?2004l");
+                        erase_inline_dock(prev_top_w, prev_cursor_col);
+                        unsafe {
+                            tcsetattr(0, TCSANOW, &orig_termios);
+                        }
+                        return PromptEvent::Submit(cmd);
+                    }
+                    needs_redraw = true;
                 }
                 23 => {
                     if let Some((s, e)) = selection_range(sel_anchor.take(), cursor_pos) {
@@ -1332,6 +1379,7 @@ impl LiveSpinner {
                                                     super::fullscreen::SgrMouseEvent::LeftClick {
                                                         col,
                                                         row,
+                                                        ..
                                                     } => {
                                                         if !super::fullscreen::handle_scrollbar_mouse(
                                                             mouse_ev,
@@ -1347,17 +1395,22 @@ impl LiveSpinner {
                                                                     > 0
                                                             {
                                                                 super::fullscreen::scroll_to_bottom();
+                                                            } else {
+                                                                let _ = super::fullscreen::handle_viewport_mouse(mouse_ev);
                                                             }
                                                         }
                                                     }
                                                     super::fullscreen::SgrMouseEvent::LeftDrag {
                                                         ..
                                                     }
-                                                    | super::fullscreen::SgrMouseEvent::LeftRelease => {
-                                                        let _ =
-                                                            super::fullscreen::handle_scrollbar_mouse(
-                                                                mouse_ev,
-                                                            );
+                                                    | super::fullscreen::SgrMouseEvent::LeftRelease {
+                                                        ..
+                                                    } => {
+                                                        if !super::fullscreen::handle_scrollbar_mouse(
+                                                            mouse_ev,
+                                                        ) {
+                                                            let _ = super::fullscreen::handle_viewport_mouse(mouse_ev);
+                                                        }
                                                     }
                                                     super::fullscreen::SgrMouseEvent::Other => {}
                                                 }
@@ -2107,6 +2160,60 @@ impl Drop for LiveSpinner {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Opens `$VISUAL` / `$EDITOR` (fallback `vi`) with `initial` draft text, restores
+/// terminal state afterward, and returns the edited text to load back into the composer.
+fn edit_composer_in_external_editor(initial: &str, orig_termios: &Termios) -> Option<String> {
+    let editor_raw = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "vi".to_string());
+    let mut parts = editor_raw.split_whitespace();
+    let prog = parts.next()?;
+    let args: Vec<&str> = parts.collect();
+
+    let tmp_path = std::env::temp_dir().join(format!("spavn-prompt-{}.md", std::process::id()));
+    if std::fs::write(&tmp_path, initial).is_err() {
+        return None;
+    }
+
+    let was_fullscreen = super::fullscreen::is_fullscreen_active();
+    print!("\x1b[?2004l");
+    let _ = io::stdout().flush();
+    if was_fullscreen {
+        super::fullscreen::leave_fullscreen();
+    }
+    unsafe {
+        tcsetattr(0, TCSANOW, orig_termios);
+    }
+
+    let status = std::process::Command::new(prog)
+        .args(&args)
+        .arg(&tmp_path)
+        .status();
+
+    if was_fullscreen {
+        super::fullscreen::enter_fullscreen();
+        super::fullscreen::invalidate_screen_diff();
+    }
+    enter_raw_mode(orig_termios, 1);
+    print!("\x1b[?2004h");
+    let _ = io::stdout().flush();
+
+    let result = match status {
+        Ok(s) if s.success() => std::fs::read_to_string(&tmp_path)
+            .ok()
+            .map(|text| text.trim_end_matches(&['\r', '\n'][..]).to_string()),
+        _ => None,
+    };
+    let _ = std::fs::remove_file(&tmp_path);
+    result
 }
 
 #[cfg(test)]

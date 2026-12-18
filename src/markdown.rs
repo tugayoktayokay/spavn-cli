@@ -905,7 +905,9 @@ impl CodeLang {
             "sql" | "postgres" | "postgresql" | "sqlite" | "mysql" => Self::Sql,
             "diff" | "patch" => Self::Diff,
             "html" | "xml" | "svg" => Self::Markup,
-            "text" | "txt" | "plain" | "plaintext" | "url" | "urls" | "links" => Self::Plain,
+            "text" | "txt" | "plain" | "plaintext" | "url" | "urls" | "links" | "code" | "" => {
+                Self::Plain
+            }
             _ => Self::Generic,
         }
     }
@@ -1275,7 +1277,12 @@ fn syntect_theme() -> &'static syntect::highlighting::Theme {
 
 fn make_code_highlighter(lang: &str) -> Option<syntect::easy::HighlightLines<'static>> {
     let token = lang.trim().to_ascii_lowercase();
-    if token.is_empty() {
+    // Plain-text fences get no syntect grammar: the theme foreground would tint every word and
+    // split the line into needless colour spans.
+    if matches!(
+        token.as_str(),
+        "" | "text" | "txt" | "plain" | "plaintext" | "code"
+    ) {
         return None;
     }
     let mapped = match token.as_str() {
@@ -1355,7 +1362,6 @@ pub struct MarkdownStreamRenderer {
     table_rows: Vec<String>,
     out_buf: String,
     render_width: Option<usize>,
-    omp_minimal_code: bool,
 }
 
 impl Default for MarkdownStreamRenderer {
@@ -1388,7 +1394,6 @@ impl MarkdownStreamRenderer {
             table_rows: Vec::new(),
             out_buf: String::new(),
             render_width: None,
-            omp_minimal_code: false,
         }
     }
 
@@ -1411,7 +1416,6 @@ impl MarkdownStreamRenderer {
     pub fn render_to_string_for_width(input: &str, max_width: usize) -> String {
         let mut r = Self::new();
         r.render_width = Some(max_width.max(24));
-        r.omp_minimal_code = true;
         for ch in input.chars() {
             r.push_char(ch);
         }
@@ -1473,19 +1477,23 @@ impl MarkdownStreamRenderer {
                     self.code_fence_len = 0;
                     self.code_line_num = 0;
                     self.code_lang = CodeLang::Generic;
+                    let t = crate::hud::theme();
                     let rule_w = self.effective_cols().saturating_sub(6).max(16);
                     self.out_buf.push_str(&format!(
                         "\r  {}╰{}{}\n",
-                        DIM,
+                        t.border,
                         "─".repeat(rule_w),
                         RESET
                     ));
                 } else {
                     self.code_line_num += 1;
+                    let t = crate::hud::theme();
                     self.out_buf.push_str(&format!(
-                        "  {}│{:>3} │{} {}\n",
-                        DIM,
+                        "  {}│{}{:>3} {}│{} {}\n",
+                        t.border,
+                        t.muted,
                         self.code_line_num,
+                        t.border,
                         RESET,
                         highlight_code_line_lang(line, self.code_lang)
                     ));
@@ -1507,8 +1515,13 @@ impl MarkdownStreamRenderer {
             self.code_line_num = 0;
             self.code_lang = CodeLang::Generic;
             let rule_w = self.effective_cols().saturating_sub(6).max(16);
-            self.out_buf
-                .push_str(&format!("\r  {}╰{}{}\n", DIM, "─".repeat(rule_w), RESET));
+            let t = crate::hud::theme();
+            self.out_buf.push_str(&format!(
+                "\r  {}╰{}{}\n",
+                t.border,
+                "─".repeat(rule_w),
+                RESET
+            ));
         }
         self.flush_inline_pending();
         self.flush_table();
@@ -2129,18 +2142,13 @@ impl MarkdownStreamRenderer {
                     self.code_lang = CodeLang::Generic;
                     self.code_highlighter = None;
                     let t = crate::hud::theme();
-                    if self.omp_minimal_code {
-                        self.out_buf
-                            .push_str(&format!("  {}``` {}\n", t.subtle, RESET));
-                    } else {
-                        let rule_w = self.effective_cols().saturating_sub(6).max(16);
-                        self.out_buf.push_str(&format!(
-                            "  {}╰{}{}\n",
-                            t.border,
-                            "─".repeat(rule_w),
-                            RESET
-                        ));
-                    }
+                    let rule_w = self.effective_cols().saturating_sub(6).max(16);
+                    self.out_buf.push_str(&format!(
+                        "  {}╰{}{}\n",
+                        t.border,
+                        "─".repeat(rule_w),
+                        RESET
+                    ));
                 } else {
                     self.code_line_num += 1;
                     let t = crate::hud::theme();
@@ -2149,14 +2157,10 @@ impl MarkdownStreamRenderer {
                         .as_mut()
                         .and_then(|hl| highlight_with_syntect(hl, line))
                         .unwrap_or_else(|| highlight_code_line_lang(line, self.code_lang));
-                    if self.omp_minimal_code {
-                        self.out_buf.push_str(&format!("    {}\n", highlighted));
-                    } else {
-                        self.out_buf.push_str(&format!(
-                            "  {}│{}{:>3} {}│{} {}\n",
-                            t.border, t.muted, self.code_line_num, t.border, RESET, highlighted
-                        ));
-                    }
+                    self.out_buf.push_str(&format!(
+                        "  {}│{}{:>3} {}│{} {}\n",
+                        t.border, t.muted, self.code_line_num, t.border, RESET, highlighted
+                    ));
                 }
                 self.prefix_buf.clear();
                 self.at_line_start = true;
@@ -2183,21 +2187,26 @@ impl MarkdownStreamRenderer {
             if trimmed.starts_with("```") {
                 let ticks = trimmed.chars().take_while(|&c| c == '`').count();
                 let lang = trimmed[ticks..].trim();
-                let label = if lang.is_empty() {
-                    crate::config::tr_en("kod", "code")
-                } else {
-                    lang
-                };
+                // Treat plain-text fences as unlabeled so the frame header never shows a
+                // pointless `text` / `code` tag above the block.
+                let plain_alias = matches!(
+                    lang.to_ascii_lowercase().as_str(),
+                    "" | "text" | "txt" | "plain" | "plaintext" | "code"
+                );
+                let label = if plain_alias { "" } else { lang };
                 self.in_code_block = true;
                 self.code_fence_len = ticks;
                 self.code_line_num = 0;
                 self.code_lang = CodeLang::from_fence(lang);
                 self.code_highlighter = make_code_highlighter(lang);
                 let t = crate::hud::theme();
-                if self.omp_minimal_code {
+                if label.is_empty() {
+                    let rule_w = self.effective_cols().saturating_sub(5).max(8);
                     self.out_buf.push_str(&format!(
-                        "  {}``` {}{}{}\n",
-                        t.subtle, t.accent_soft, label, RESET
+                        "  {}╭{}{}\n",
+                        t.border,
+                        "─".repeat(rule_w),
+                        RESET
                     ));
                 } else {
                     let rule_w = self
@@ -2606,6 +2615,32 @@ mod robustness_tests {
         assert!(r.in_code_block);
         r.finish();
         assert!(!r.in_code_block);
+    }
+
+    #[test]
+    fn fullscreen_width_render_hides_raw_fences_behind_box_frame() {
+        let md = "Örnek:\n```rust\nfn main() {}\n```\n";
+        let out = MarkdownStreamRenderer::render_to_string_for_width(md, 60);
+        assert!(!out.contains("```"), "raw fence leaked: {out}");
+        assert!(out.contains("╭─"), "expected opening frame: {out}");
+        assert!(out.contains("rust"), "expected lang label: {out}");
+        assert!(out.contains("│"), "expected code gutter: {out}");
+        assert!(out.contains("fn main"), "expected code body: {out}");
+        assert!(out.contains("╰"), "expected closing frame: {out}");
+    }
+
+    #[test]
+    fn plain_text_code_fence_has_no_header_label() {
+        for fence in ["```\n", "```text\n", "```txt\n", "```plain\n"] {
+            let md = format!("Örnek:\n{fence}Merhaba dünya\n```\n");
+            let out = MarkdownStreamRenderer::render_to_string_for_width(&md, 60);
+            assert!(!out.contains("```"), "raw fence leaked: {out}");
+            assert!(
+                !out.contains("text") && out.contains("╭─"),
+                "plain fence must draw a bare frame without a `text` label: {out}"
+            );
+            assert!(out.contains("Merhaba dünya"), "expected code body: {out}");
+        }
     }
 
     #[test]
