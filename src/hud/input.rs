@@ -349,13 +349,24 @@ pub fn read_bottom_dock_input(
                                 needs_redraw = true;
                             }
                             super::fullscreen::SgrMouseEvent::LeftClick { col, row } => {
-                                let (_, cur_cols) = term_size();
-                                if row == 1 && col >= cur_cols.saturating_sub(4) {
-                                    let _ = super::fullscreen::toggle_sidebar();
+                                if super::fullscreen::handle_scrollbar_mouse(mouse_ev) {
                                     needs_redraw = true;
-                                } else if row == 2 && super::fullscreen::current_scroll_offset() > 0
-                                {
-                                    super::fullscreen::scroll_to_bottom();
+                                } else {
+                                    let (_, cur_cols) = term_size();
+                                    if row == 1 && col >= cur_cols.saturating_sub(4) {
+                                        let _ = super::fullscreen::toggle_sidebar();
+                                        needs_redraw = true;
+                                    } else if row == 2
+                                        && super::fullscreen::current_scroll_offset() > 0
+                                    {
+                                        super::fullscreen::scroll_to_bottom();
+                                        needs_redraw = true;
+                                    }
+                                }
+                            }
+                            super::fullscreen::SgrMouseEvent::LeftDrag { .. }
+                            | super::fullscreen::SgrMouseEvent::LeftRelease => {
+                                if super::fullscreen::handle_scrollbar_mouse(mouse_ev) {
                                     needs_redraw = true;
                                 }
                             }
@@ -1089,19 +1100,56 @@ impl LiveSpinner {
                                     let b = kbuf[bi];
                                     if b == 27 {
                                         let rem = &kbuf[bi..n];
-                                        if let Some((consumed, wheel_delta)) =
-                                            super::fullscreen::parse_sgr_mouse_wheel(rem)
+                                        if let Some((consumed, mouse_ev)) =
+                                            super::fullscreen::parse_sgr_mouse_event(rem)
                                         {
                                             bi += consumed;
                                             if super::fullscreen::is_fullscreen_active() {
-                                                if wheel_delta < 0 {
-                                                    super::fullscreen::scroll_up(
-                                                        (-wheel_delta) as usize,
-                                                    );
-                                                } else if wheel_delta > 0 {
-                                                    super::fullscreen::scroll_down(
-                                                        wheel_delta as usize,
-                                                    );
+                                                match mouse_ev {
+                                                    super::fullscreen::SgrMouseEvent::Wheel(
+                                                        wheel_delta,
+                                                    ) => {
+                                                        if wheel_delta < 0 {
+                                                            super::fullscreen::scroll_up(
+                                                                (-wheel_delta) as usize,
+                                                            );
+                                                        } else if wheel_delta > 0 {
+                                                            super::fullscreen::scroll_down(
+                                                                wheel_delta as usize,
+                                                            );
+                                                        }
+                                                    }
+                                                    super::fullscreen::SgrMouseEvent::LeftClick {
+                                                        col,
+                                                        row,
+                                                    } => {
+                                                        if !super::fullscreen::handle_scrollbar_mouse(
+                                                            mouse_ev,
+                                                        ) {
+                                                            let (_, cur_cols) = term_size();
+                                                            if row == 1
+                                                                && col
+                                                                    >= cur_cols.saturating_sub(4)
+                                                            {
+                                                                let _ = super::fullscreen::toggle_sidebar();
+                                                            } else if row == 2
+                                                                && super::fullscreen::current_scroll_offset()
+                                                                    > 0
+                                                            {
+                                                                super::fullscreen::scroll_to_bottom();
+                                                            }
+                                                        }
+                                                    }
+                                                    super::fullscreen::SgrMouseEvent::LeftDrag {
+                                                        ..
+                                                    }
+                                                    | super::fullscreen::SgrMouseEvent::LeftRelease => {
+                                                        let _ =
+                                                            super::fullscreen::handle_scrollbar_mouse(
+                                                                mouse_ev,
+                                                            );
+                                                    }
+                                                    super::fullscreen::SgrMouseEvent::Other => {}
                                                 }
                                             }
                                             continue;

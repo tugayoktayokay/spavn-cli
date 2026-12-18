@@ -31,9 +31,9 @@ use crate::router::{ChatMessage, ModelEndpoint};
 use crate::spavn_engine::AgentPhase;
 use crate::tools::AccessMode;
 
-/// Enable SGR mouse tracking (wheel scroll) in full-screen mode.
-const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
-const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
+/// Enable SGR mouse tracking (wheel + click + left-button drag) in full-screen mode.
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 const PASTE_ON: &str = "\x1b[?2004h";
 const PASTE_OFF: &str = "\x1b[?2004l";
 
@@ -50,6 +50,9 @@ static SCROLL_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static MAX_SCROLL_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static LAST_BODY_HEIGHT: AtomicUsize = AtomicUsize::new(20);
 static LAST_TOTAL_LINES: AtomicUsize = AtomicUsize::new(0);
+/// 1-based column of the visible scrollbar (0 when hidden).
+static SCROLLBAR_COL: AtomicUsize = AtomicUsize::new(0);
+static SCROLLBAR_DRAGGING: AtomicBool = AtomicBool::new(false);
 
 /// Context snapshot shared with `LiveSpinner` so streaming frames paint the exact same
 /// Top Bar + Sidebar + Chat + Composer layout without needing extra parameters.
@@ -410,7 +413,11 @@ pub enum SgrMouseEvent {
     Wheel(i32),
     /// Left mouse button press at 1-based `(col, row)`.
     LeftClick { col: usize, row: usize },
-    /// Other mouse events (release, drag, move) consumed silently.
+    /// Left mouse button drag motion at 1-based `(col, row)`.
+    LeftDrag { col: usize, row: usize },
+    /// Left mouse button release.
+    LeftRelease,
+    /// Other mouse events consumed silently.
     Other,
 }
 
@@ -434,6 +441,8 @@ pub fn parse_sgr_mouse_event(rem: &[u8]) -> Option<(usize, SgrMouseEvent)> {
                 (64, _) => SgrMouseEvent::Wheel(-3),
                 (65, _) => SgrMouseEvent::Wheel(3),
                 (0, b'M') => SgrMouseEvent::LeftClick { col, row },
+                (32, b'M') => SgrMouseEvent::LeftDrag { col, row },
+                (0, b'm') | (32, b'm') => SgrMouseEvent::LeftRelease,
                 _ => SgrMouseEvent::Other,
             };
             return Some((consumed, ev));
@@ -444,6 +453,53 @@ pub fn parse_sgr_mouse_event(rem: &[u8]) -> Option<(usize, SgrMouseEvent)> {
         i += 1;
     }
     None
+}
+
+/// Maps a 1-based terminal `row` inside the chat viewport onto `SCROLL_OFFSET` (`max_off..=0`).
+fn jump_scroll_to_viewport_row(row: usize) {
+    let body_h = LAST_BODY_HEIGHT.load(Ordering::Relaxed).max(2);
+    let max_off = MAX_SCROLL_OFFSET.load(Ordering::Relaxed);
+    if max_off == 0 {
+        SCROLL_OFFSET.store(0, Ordering::Relaxed);
+        return;
+    }
+    // Chat body starts at 1-based row 3 (rows 1..=2 are the top bar).
+    let rel = row.saturating_sub(3).min(body_h - 1);
+    let frac = rel as f64 / (body_h - 1) as f64;
+    // Top of track (rel = 0) => max_off; bottom of track (rel = body_h - 1) => 0.
+    let target_off = ((1.0 - frac) * max_off as f64).round() as usize;
+    SCROLL_OFFSET.store(target_off.min(max_off), Ordering::Relaxed);
+}
+
+/// Handles click-to-jump and click-and-drag on the right-edge scrollbar.
+/// Returns `true` if the event was consumed by the scrollbar (caller should redraw).
+pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
+    let sb_col = SCROLLBAR_COL.load(Ordering::Relaxed);
+    let body_h = LAST_BODY_HEIGHT.load(Ordering::Relaxed);
+    match ev {
+        SgrMouseEvent::LeftClick { col, row } => {
+            if sb_col > 0
+                && col >= sb_col.saturating_sub(1)
+                && col <= sb_col + 1
+                && row >= 3
+                && row < 3 + body_h
+            {
+                SCROLLBAR_DRAGGING.store(true, Ordering::Relaxed);
+                jump_scroll_to_viewport_row(row);
+                return true;
+            }
+            false
+        }
+        SgrMouseEvent::LeftDrag { row, .. } => {
+            if SCROLLBAR_DRAGGING.load(Ordering::Relaxed) {
+                jump_scroll_to_viewport_row(row);
+                return true;
+            }
+            false
+        }
+        SgrMouseEvent::LeftRelease => SCROLLBAR_DRAGGING.swap(false, Ordering::Relaxed),
+        _ => false,
+    }
 }
 
 /// Parses an SGR mouse wheel sequence (`\x1b[<btn;col;rowM` or `m`) at the start of `rem`.
@@ -1691,6 +1747,7 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
     let main_lines: Vec<String> = if !has_chat {
         MAX_SCROLL_OFFSET.store(0, Ordering::Relaxed);
         SCROLL_OFFSET.store(0, Ordering::Relaxed);
+        SCROLLBAR_COL.store(0, Ordering::Relaxed);
         build_welcome_canvas(meta, main_w, body_rows)
     } else {
         let all_lines = build_chat_lines(&meta.last_messages, main_w.saturating_sub(1));
@@ -1715,6 +1772,7 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
 
         // Optional 1-column scrollbar on the right edge of the main pane when scrollable.
         let show_bar = total > body_rows;
+        SCROLLBAR_COL.store(if show_bar { main_w } else { 0 }, Ordering::Relaxed);
         let thumb_h = if show_bar {
             ((body_rows * body_rows) / total.max(1)).clamp(1, body_rows)
         } else {
@@ -2393,7 +2451,7 @@ mod tests {
         );
         assert_eq!(
             parse_sgr_mouse_event(b"\x1b[<0;108;1m"),
-            Some((11, SgrMouseEvent::Other))
+            Some((11, SgrMouseEvent::LeftRelease))
         );
         assert_eq!(
             parse_sgr_mouse_event(b"\x1b[<64;10;5M"),
@@ -2498,5 +2556,49 @@ mod tests {
         assert!(lines[0].contains("sonraki görev kontrolü"));
         assert!(lines[1].contains("📥"));
         assert_eq!(cur_row, 2);
+    }
+
+    #[test]
+    fn scrollbar_click_and_drag_updates_scroll_offset() {
+        LAST_BODY_HEIGHT.store(21, Ordering::Relaxed);
+        MAX_SCROLL_OFFSET.store(100, Ordering::Relaxed);
+        SCROLLBAR_COL.store(100, Ordering::Relaxed);
+        SCROLL_OFFSET.store(0, Ordering::Relaxed);
+        SCROLLBAR_DRAGGING.store(false, Ordering::Relaxed);
+
+        // Parse drag & release SGR events
+        let (_, drag_ev) = parse_sgr_mouse_event(b"\x1b[<32;100;13M").unwrap();
+        assert_eq!(drag_ev, SgrMouseEvent::LeftDrag { col: 100, row: 13 });
+        let (_, rel_ev) = parse_sgr_mouse_event(b"\x1b[<0;100;13m").unwrap();
+        assert_eq!(rel_ev, SgrMouseEvent::LeftRelease);
+
+        // Click top of scrollbar (row 3) -> jumps to max_off (100)
+        assert!(handle_scrollbar_mouse(SgrMouseEvent::LeftClick {
+            col: 100,
+            row: 3
+        }));
+        assert_eq!(current_scroll_offset(), 100);
+
+        // Drag to middle of scrollbar (row 13 -> rel=10 of 20 -> 50%)
+        assert!(handle_scrollbar_mouse(SgrMouseEvent::LeftDrag {
+            col: 50,
+            row: 13
+        }));
+        assert_eq!(current_scroll_offset(), 50);
+
+        // Drag to bottom (row 23 -> rel=20 of 20 -> 0)
+        assert!(handle_scrollbar_mouse(SgrMouseEvent::LeftDrag {
+            col: 50,
+            row: 23
+        }));
+        assert_eq!(current_scroll_offset(), 0);
+
+        // Release stops drag
+        assert!(handle_scrollbar_mouse(SgrMouseEvent::LeftRelease));
+        assert!(!handle_scrollbar_mouse(SgrMouseEvent::LeftDrag {
+            col: 50,
+            row: 3
+        }));
+        SCROLLBAR_COL.store(0, Ordering::Relaxed);
     }
 }
