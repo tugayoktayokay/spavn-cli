@@ -546,8 +546,20 @@ pub(crate) fn rebuild_spinner_dock_lines(
             let e = a_clamped.max(c_pos);
             (s < e).then_some((s, e))
         });
+        // Render a rock-solid virtual block cursor inside the input cells (via reverse-video
+        // selection on the cursor cell) while the real terminal cursor stays hidden during
+        // streaming, so incoming model tokens never make the typing caret jump or flicker.
+        let mut display_chars = state.typing_buf.clone();
+        let display_sel = if cur_sel.is_some() {
+            cur_sel
+        } else {
+            if c_pos >= display_chars.len() {
+                display_chars.push(' ');
+            }
+            Some((c_pos, c_pos + 1))
+        };
         let (wrapped, _, _) =
-            wrap_input_lines_with_cursor(&state.typing_buf, c_pos, cur_sel, wrap_cols);
+            wrap_input_lines_with_cursor(&display_chars, c_pos, display_sel, wrap_cols);
         let total_w = wrapped.len();
         let win_start = total_w.saturating_sub(4);
         let visible_slice = &wrapped[win_start..];

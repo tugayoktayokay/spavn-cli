@@ -1723,6 +1723,8 @@ impl LiveSpinner {
                                 }
                             }
                             let draft_now: String = state.typing_buf.iter().collect();
+                            // Keystroke received: repaint immediately without waiting for the 55ms throttle.
+                            state.last_render_at = None;
                             if let Ok(mut slot) = super::SPINNER_DRAFT.lock() {
                                 *slot = if draft_now.trim().is_empty() {
                                     None
