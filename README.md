@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/TUI-Full--Screen%20TrueColor-8b5cf6?style=for-the-badge" alt="Full-Screen TrueColor TUI" />
   <img src="https://img.shields.io/badge/Startup-59ms-06b6d4?style=for-the-badge" alt="59ms Startup" />
   <a href="#development">
-    <img src="https://img.shields.io/badge/Tests-720%20passing-10b981?style=for-the-badge" alt="720 Passing Tests" />
+    <img src="https://img.shields.io/badge/Tests-721%20passing-10b981?style=for-the-badge" alt="721 Passing Tests" />
   </a>
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-334155?style=for-the-badge" alt="Platforms" />
   <a href="LICENSE">
