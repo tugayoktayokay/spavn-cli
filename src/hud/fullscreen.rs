@@ -184,6 +184,12 @@ pub fn wants_fullscreen_tui() -> bool {
     if !crate::hud::stdin_is_tty() {
         return false;
     }
+    if std::env::var("TERM")
+        .map(|t| t.trim().eq_ignore_ascii_case("dumb"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
     for var in ["SPAVN_TUI_MODE", "SPAVN_TUI"] {
         if let Ok(v) = std::env::var(var) {
             let low = v.trim().to_ascii_lowercase();
@@ -489,9 +495,27 @@ fn jump_scroll_to_viewport_row(row: usize) {
     SCROLL_OFFSET.store(target_off.min(max_off), Ordering::Relaxed);
 }
 
+fn in_terminal_multiplexer() -> bool {
+    std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some()
+}
+
+fn supports_osc22_pointer() -> bool {
+    if in_terminal_multiplexer() {
+        return false;
+    }
+    let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    let term = std::env::var("TERM").unwrap_or_default();
+    term_prog.eq_ignore_ascii_case("ghostty")
+        || term_prog.eq_ignore_ascii_case("wezterm")
+        || term_prog.eq_ignore_ascii_case("kitty")
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || term.to_ascii_lowercase().contains("foot")
+}
+
 fn set_pointer_shape(shape: &str) {
-    // OSC 22 pointer shape (supported by Kitty, Ghostty, WezTerm, Foot; safely ignored by others).
-    if is_fullscreen_active() {
+    // OSC 22 pointer shape — only emit on terminals that support it (and outside tmux/screen).
+    if is_fullscreen_active() && supports_osc22_pointer() {
         print!("\x1b]22;{}\x07", shape);
         let _ = io::stdout().flush();
     }
@@ -547,11 +571,20 @@ fn extract_osc8_links_in_row(line: &str) -> Vec<(usize, usize, String)> {
     while i < len {
         if bytes[i] == 0x1b && i + 1 < len {
             if bytes[i + 1] == b'[' {
+                let csi_start = i + 2;
                 i += 2;
                 while i < len && !(0x40..=0x7e).contains(&bytes[i]) {
                     i += 1;
                 }
                 if i < len {
+                    // Track CSI CHA (`\x1b[<n>G`, Cursor Horizontal Absolute) so columns after
+                    // right-aligned elements / sidebar dividers stay exact.
+                    if bytes[i] == b'G' {
+                        if let Ok(param) = std::str::from_utf8(&bytes[csi_start..i]) {
+                            let target_col = param.trim().parse::<usize>().unwrap_or(1).max(1);
+                            col = target_col;
+                        }
+                    }
                     i += 1;
                 }
                 continue;
@@ -1644,6 +1677,9 @@ fn render_omp_user_bubble(text: &str, width: usize) -> Vec<String> {
 }
 
 fn supports_kitty_inline_images() -> bool {
+    if in_terminal_multiplexer() {
+        return false;
+    }
     let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
     term_prog.eq_ignore_ascii_case("ghostty")
         || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
@@ -1652,6 +1688,9 @@ fn supports_kitty_inline_images() -> bool {
 }
 
 fn supports_iterm2_inline_images() -> bool {
+    if in_terminal_multiplexer() {
+        return false;
+    }
     let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default();
     term_prog == "iTerm.app" || term_prog == "WezTerm" || lc_term == "iTerm2"
@@ -2837,5 +2876,13 @@ mod tests {
         let spans = extract_osc8_links_in_row(&row);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0], (7, 10, "https://spavn.dev/docs".to_string()));
+
+        // Verify CSI CHA (`\x1b[40G`) resets column tracking cleanly.
+        let cha_row = format!(
+            "left\x1b[40G{}",
+            crate::ansi::osc8_link("https://spavn.dev", "spavn")
+        );
+        let cha_spans = extract_osc8_links_in_row(&cha_row);
+        assert_eq!(cha_spans, vec![(40, 44, "https://spavn.dev".to_string())]);
     }
 }

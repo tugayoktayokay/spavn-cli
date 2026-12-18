@@ -385,6 +385,29 @@ pub fn read_bottom_dock_input(
                     pending_esc.extend_from_slice(rem);
                     break;
                 }
+                // Shift+Enter / Alt+Enter newline sequences across Ghostty, Kitty, WezTerm, iTerm2, VS Code:
+                // `\x1b\r`, `\x1b\n`, `\x1b[13;2u` (Kitty/CSI u), `\x1b[27;2;13~` (xterm modifyOtherKeys).
+                if rem.starts_with(b"\x1b\r") || rem.starts_with(b"\x1b\n") {
+                    idx += 1;
+                    chars.insert(cursor_pos, '\n');
+                    cursor_pos += 1;
+                    sel_anchor = None;
+                    continue;
+                }
+                if rem.starts_with(b"\x1b[13;2u") {
+                    idx += 6;
+                    chars.insert(cursor_pos, '\n');
+                    cursor_pos += 1;
+                    sel_anchor = None;
+                    continue;
+                }
+                if rem.starts_with(b"\x1b[27;2;13~") {
+                    idx += 9;
+                    chars.insert(cursor_pos, '\n');
+                    cursor_pos += 1;
+                    sel_anchor = None;
+                    continue;
+                }
                 if let Some((consumed, mouse_ev)) = super::fullscreen::parse_sgr_mouse_event(rem) {
                     idx += consumed - 1;
                     if super::fullscreen::is_fullscreen_active() {
@@ -1178,6 +1201,38 @@ impl LiveSpinner {
                                         {
                                             pending_esc.extend_from_slice(rem);
                                             break;
+                                        }
+                                        // Shift+Enter / Alt+Enter multiline input while streaming
+                                        if rem.starts_with(b"\x1b\r") || rem.starts_with(b"\x1b\n")
+                                        {
+                                            bi += 2;
+                                            let c_pos =
+                                                state.typing_cursor.min(state.typing_buf.len());
+                                            state.typing_buf.insert(c_pos, '\n');
+                                            state.typing_cursor = c_pos + 1;
+                                            state.typing_sel_anchor = None;
+                                            state.is_typing = true;
+                                            continue;
+                                        }
+                                        if rem.starts_with(b"\x1b[13;2u") {
+                                            bi += 7;
+                                            let c_pos =
+                                                state.typing_cursor.min(state.typing_buf.len());
+                                            state.typing_buf.insert(c_pos, '\n');
+                                            state.typing_cursor = c_pos + 1;
+                                            state.typing_sel_anchor = None;
+                                            state.is_typing = true;
+                                            continue;
+                                        }
+                                        if rem.starts_with(b"\x1b[27;2;13~") {
+                                            bi += 10;
+                                            let c_pos =
+                                                state.typing_cursor.min(state.typing_buf.len());
+                                            state.typing_buf.insert(c_pos, '\n');
+                                            state.typing_cursor = c_pos + 1;
+                                            state.typing_sel_anchor = None;
+                                            state.is_typing = true;
+                                            continue;
                                         }
                                         if let Some((consumed, mouse_ev)) =
                                             super::fullscreen::parse_sgr_mouse_event(rem)

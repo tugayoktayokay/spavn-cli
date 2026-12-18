@@ -112,6 +112,7 @@ fn main() {
     std::panic::set_hook(Box::new(move |info| {
         record_panic(info);
         spavn::tools::shutdown_persistent_tools();
+        hud::leave_fullscreen();
         reset_scroll_region();
         hud::restore_window_title();
         default_hook(info);

@@ -186,41 +186,53 @@ pub fn render_welcome_header(
         .trim_start_matches("session-");
     let git_branch = cached_git_branch(cwd);
 
-    // TrueColor 24-bit gradient from spavn-symbol.svg (#B45CFF -> #7968FF -> #6EDFFF, center star #78EDFF)
-    let logo_r1 = concat!(
-        "\x1b[38;2;180;92;255m▛",
-        "\x1b[38;2;166;96;255m▀",
-        "\x1b[38;2;148;100;255m▚",
-        " ",
-        "\x1b[38;2;128;118;255m▞",
-        "\x1b[38;2;118;150;255m▀",
-        "\x1b[38;2;110;185;255m▜\x1b[0m",
-    );
-    let logo_r2 = concat!(
-        "\x1b[38;2;166;96;255m▀",
-        " ",
-        "\x1b[38;2;135;140;255m▚",
-        "\x1b[1;38;2;120;237;255m✦\x1b[22m",
-        "\x1b[38;2;118;195;255m▞",
-        " ",
-        "\x1b[38;2;108;150;255m▀\x1b[0m",
-    );
-    let logo_r3 = concat!(
-        "\x1b[38;2;148;98;255m▙",
-        "\x1b[38;2;135;102;255m▄",
-        "\x1b[38;2;125;120;255m▞",
-        " ",
-        "\x1b[38;2;114;165;255m▚",
-        "\x1b[38;2;108;130;255m▄",
-        "\x1b[38;2;103;95;255m▟\x1b[0m",
-    );
-
     let t = crate::hud::theme();
     let sep = format!(" {}·{} ", t.subtle, RESET);
-    let row1_info = format!(
-        "{}\x1b[38;2;180;92;255mS\x1b[38;2;156;98;255mP\x1b[38;2;132;112;255mA\x1b[38;2;118;162;255mV\x1b[38;2;120;237;255mN{} {}{}v{}{}{}{}Autonomous Engineering Harness{}",
+    // Use `t.rgb_fg(...)` so macOS Terminal.app (ANSI-256) and `NO_COLOR=1` render cleanly
+    // instead of emitting raw 24-bit TrueColor escapes.
+    let logo_r1 = format!(
+        "{}▛{}▀{}▚ {}▞{}▀{}▜{}",
+        t.rgb_fg(180, 92, 255),
+        t.rgb_fg(166, 96, 255),
+        t.rgb_fg(148, 100, 255),
+        t.rgb_fg(128, 118, 255),
+        t.rgb_fg(118, 150, 255),
+        t.rgb_fg(110, 185, 255),
+        RESET
+    );
+    let logo_r2 = format!(
+        "{}▀ {}▚{}{}✦\x1b[22m{}▞ {}▀{}",
+        t.rgb_fg(166, 96, 255),
+        t.rgb_fg(135, 140, 255),
         BOLD,
-        RESET,
+        t.rgb_fg(120, 237, 255),
+        t.rgb_fg(118, 195, 255),
+        t.rgb_fg(108, 150, 255),
+        RESET
+    );
+    let logo_r3 = format!(
+        "{}▙{}▄{}▞ {}▚{}▄{}▟{}",
+        t.rgb_fg(148, 98, 255),
+        t.rgb_fg(135, 102, 255),
+        t.rgb_fg(125, 120, 255),
+        t.rgb_fg(114, 165, 255),
+        t.rgb_fg(108, 130, 255),
+        t.rgb_fg(103, 95, 255),
+        RESET
+    );
+    let brand_word = format!(
+        "{}{}S{}P{}A{}V{}N{}",
+        BOLD,
+        t.rgb_fg(180, 92, 255),
+        t.rgb_fg(156, 98, 255),
+        t.rgb_fg(132, 112, 255),
+        t.rgb_fg(118, 162, 255),
+        t.rgb_fg(120, 237, 255),
+        RESET
+    );
+    let row1_info = format!(
+        "{} {}{}v{}{}{}{}Autonomous Engineering Harness{}",
+        brand_word,
         t.accent_soft,
         BOLD,
         env!("CARGO_PKG_VERSION"),
@@ -243,14 +255,16 @@ pub fn render_welcome_header(
         t.subtle, RESET, t.muted, short_session, RESET
     );
 
+    let in_mux = std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some();
     let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default();
-    let supports_kitty_gfx = term_prog.eq_ignore_ascii_case("ghostty")
-        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
-        || std::env::var_os("KITTY_WINDOW_ID").is_some()
-        || term_prog.eq_ignore_ascii_case("kitty");
+    let supports_kitty_gfx = !in_mux
+        && (term_prog.eq_ignore_ascii_case("ghostty")
+            || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+            || std::env::var_os("KITTY_WINDOW_ID").is_some()
+            || term_prog.eq_ignore_ascii_case("kitty"));
     let supports_osc1337 =
-        term_prog == "iTerm.app" || term_prog == "WezTerm" || lc_term == "iTerm2";
+        !in_mux && (term_prog == "iTerm.app" || term_prog == "WezTerm" || lc_term == "iTerm2");
 
     let (_, cols) = term_size();
     println!();
@@ -744,12 +758,14 @@ pub fn render_inline_image_preview(img: &crate::router::DraggedImage) {
         "{}│{} {}🖼️  [{}{}{} {}({:.1} KB){}{}]{}",
         CYAN, RESET, GREEN, BOLD, label, img.filename, DIM, kb, RESET, GREEN, RESET
     );
+    let in_mux = std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some();
     let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default();
-    let supports_kitty = term_prog.eq_ignore_ascii_case("ghostty")
-        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
-        || std::env::var_os("KITTY_WINDOW_ID").is_some()
-        || term_prog.eq_ignore_ascii_case("kitty");
+    let supports_kitty = !in_mux
+        && (term_prog.eq_ignore_ascii_case("ghostty")
+            || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+            || std::env::var_os("KITTY_WINDOW_ID").is_some()
+            || term_prog.eq_ignore_ascii_case("kitty"));
     if supports_kitty && img.mime.eq_ignore_ascii_case("image/png") {
         let b64 = img.base64.trim();
         let bytes = b64.as_bytes();
@@ -768,7 +784,8 @@ pub fn render_inline_image_preview(img: &crate::router::DraggedImage) {
         }
         println!();
         let _ = io::stdout().flush();
-    } else if term_prog == "iTerm.app" || term_prog == "WezTerm" || lc_term == "iTerm2" {
+    } else if !in_mux && (term_prog == "iTerm.app" || term_prog == "WezTerm" || lc_term == "iTerm2")
+    {
         println!(
             "{}│{} \x1b]1337;File=inline=1;width=46;height=12;preserveAspectRatio=1:{}\x07",
             CYAN, RESET, img.base64
