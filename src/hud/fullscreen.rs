@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,20 +32,47 @@ use crate::spavn_engine::AgentPhase;
 use crate::tools::AccessMode;
 
 /// Enable SGR mouse tracking (wheel + click + left-button drag) in full-screen mode.
+/// Never enables `?1003h` (any-motion) or OSC 22 pointer overrides so terminal link/cursor
+/// handling stays clean (matching OMP).
 const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
-/// Any-motion tracking (`?1003h`): reports hover so links can switch the OS pointer to a hand.
-/// Only enabled on terminals that honour OSC 22 pointer shapes; elsewhere it is pure overhead.
-const MOUSE_HOVER_ON: &str = "\x1b[?1003h";
 const MOUSE_OFF: &str = "\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 
-/// `true` while the OS pointer is shown as a hand because the mouse hovers a link.
-static POINTER_OVER_LINK: AtomicBool = AtomicBool::new(false);
+/// Runtime override for fullscreen mouse tracking: `-1` = follow env/config, `0` = off, `1` = on.
+static FULLSCREEN_MOUSE_OVERRIDE: AtomicI8 = AtomicI8::new(-1);
 
-fn mouse_on_seq() -> String {
-    if supports_osc22_pointer() {
-        format!("{}{}", MOUSE_ON, MOUSE_HOVER_ON)
+/// Returns whether SGR mouse reporting should be enabled in full-screen mode.
+pub fn wants_fullscreen_mouse() -> bool {
+    match FULLSCREEN_MOUSE_OVERRIDE.load(Ordering::Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    if let Ok(v) = std::env::var("SPAVN_FULLSCREEN_MOUSE") {
+        let low = v.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+        if matches!(low.as_str(), "1" | "true" | "on" | "yes") {
+            return true;
+        }
+    }
+    crate::config::load_user_config().fullscreen_mouse
+}
+
+/// Enables or disables SGR mouse reporting in full-screen mode at runtime (`/tui mouse on|off`).
+pub fn set_fullscreen_mouse(enabled: bool) {
+    FULLSCREEN_MOUSE_OVERRIDE.store(if enabled { 1 } else { 0 }, Ordering::SeqCst);
+    if is_fullscreen_active() {
+        print!("{}", if enabled { MOUSE_ON } else { MOUSE_OFF });
+        let _ = io::stdout().flush();
+    }
+}
+
+fn mouse_on_seq() -> &'static str {
+    if wants_fullscreen_mouse() {
+        MOUSE_ON
     } else {
-        MOUSE_ON.to_string()
+        ""
     }
 }
 const PASTE_ON: &str = "\x1b[?2004h";
@@ -108,9 +135,6 @@ struct ScreenDiff {
 
 static SCREEN_DIFF: LazyLock<Mutex<ScreenDiff>> =
     LazyLock::new(|| Mutex::new(ScreenDiff::default()));
-/// Clickable OSC 8 hyperlinks `(row_1based, col_start_1based, col_end_1based, url)` on the last painted frame.
-static LAST_FRAME_LINKS: LazyLock<Mutex<Vec<(usize, usize, usize, String)>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// Cached git status (`branch`, `dirty_count`) refreshed at most every 5 seconds.
 static GIT_INFO_CACHE: LazyLock<Mutex<Option<(String, Instant, String, usize)>>> =
@@ -329,11 +353,6 @@ pub fn leave_fullscreen() {
         return;
     }
     invalidate_screen_diff();
-    // Never leave the shell with a hand/grab pointer stuck from a link hover or scrollbar drag.
-    if supports_osc22_pointer() {
-        print!("\x1b]22;default\x07");
-    }
-    POINTER_OVER_LINK.store(false, Ordering::Relaxed);
     print!(
         "{}{}{}\x1b[r\x1b[?2026l\x1b[?7h\x1b[?25h{}",
         MOUSE_OFF, PASTE_OFF, RESET, ALT_LEAVE
@@ -462,8 +481,6 @@ pub enum SgrMouseEvent {
     LeftDrag { col: usize, row: usize },
     /// Left mouse button release.
     LeftRelease,
-    /// Pointer moved with no button held (any-motion tracking) at 1-based `(col, row)`.
-    Motion { col: usize, row: usize },
     /// Other mouse events consumed silently.
     Other,
 }
@@ -489,7 +506,6 @@ pub fn parse_sgr_mouse_event(rem: &[u8]) -> Option<(usize, SgrMouseEvent)> {
                 (65, _) => SgrMouseEvent::Wheel(3),
                 (0, b'M') => SgrMouseEvent::LeftClick { col, row },
                 (32, b'M') => SgrMouseEvent::LeftDrag { col, row },
-                (35, b'M') => SgrMouseEvent::Motion { col, row },
                 (0, b'm') | (32, b'm') => SgrMouseEvent::LeftRelease,
                 _ => SgrMouseEvent::Other,
             };
@@ -523,56 +539,6 @@ fn in_terminal_multiplexer() -> bool {
     std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some()
 }
 
-fn supports_osc22_pointer() -> bool {
-    if in_terminal_multiplexer() {
-        return false;
-    }
-    let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
-    let term = std::env::var("TERM").unwrap_or_default();
-    term_prog.eq_ignore_ascii_case("ghostty")
-        || term_prog.eq_ignore_ascii_case("wezterm")
-        || term_prog.eq_ignore_ascii_case("kitty")
-        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
-        || std::env::var_os("KITTY_WINDOW_ID").is_some()
-        || term.to_ascii_lowercase().contains("foot")
-}
-
-fn set_pointer_shape(shape: &str) {
-    // OSC 22 pointer shape — only emit on terminals that support it (and outside tmux/screen).
-    if is_fullscreen_active() && supports_osc22_pointer() {
-        print!("\x1b]22;{}\x07", shape);
-        let _ = io::stdout().flush();
-    }
-}
-
-/// `true` when `buf` holds nothing but complete SGR hover-motion reports, so the input loop can
-/// update the pointer without rebuilding the whole frame on every mouse movement.
-pub fn is_pure_motion_batch(buf: &[u8]) -> bool {
-    if buf.is_empty() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < buf.len() {
-        match parse_sgr_mouse_event(&buf[i..]) {
-            Some((consumed, SgrMouseEvent::Motion { .. })) => i += consumed,
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// Switches the OS pointer to a hand while hovering a clickable link and back to the default
-/// arrow elsewhere (OSC 22). Emits only on transitions, so continuous motion costs nothing.
-pub fn update_hover_pointer(col: usize, row: usize) {
-    if SCROLLBAR_DRAGGING.load(Ordering::Relaxed) {
-        return;
-    }
-    let over = link_at(col, row).is_some();
-    if POINTER_OVER_LINK.swap(over, Ordering::Relaxed) != over {
-        set_pointer_shape(if over { "pointer" } else { "default" });
-    }
-}
-
 /// Handles click-to-jump and click-and-drag on the right-edge scrollbar.
 /// Returns `true` if the event was consumed by the scrollbar (caller should redraw).
 pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
@@ -587,7 +553,6 @@ pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
                 && row < 3 + body_h
             {
                 SCROLLBAR_DRAGGING.store(true, Ordering::Relaxed);
-                set_pointer_shape("grabbing");
                 jump_scroll_to_viewport_row(row);
                 return true;
             }
@@ -600,339 +565,9 @@ pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
             }
             false
         }
-        SgrMouseEvent::LeftRelease => {
-            let was = SCROLLBAR_DRAGGING.swap(false, Ordering::Relaxed);
-            if was {
-                POINTER_OVER_LINK.store(false, Ordering::Relaxed);
-                set_pointer_shape("default");
-            }
-            was
-        }
+        SgrMouseEvent::LeftRelease => SCROLLBAR_DRAGGING.swap(false, Ordering::Relaxed),
         _ => false,
     }
-}
-
-/// Scans a rendered ANSI row for OSC 8 hyperlinks (`\x1b]8;params;url\x07...\x1b]8;;\x07`)
-/// and returns `(col_start_1based, col_end_1based, url)` spans in terminal cells.
-fn extract_osc8_links_in_row(line: &str) -> Vec<(usize, usize, String)> {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut col = 1usize;
-    let mut active_url: Option<(usize, String)> = None;
-    let mut out = Vec::new();
-    while i < len {
-        if bytes[i] == 0x1b && i + 1 < len {
-            if bytes[i + 1] == b'[' {
-                let csi_start = i + 2;
-                i += 2;
-                while i < len && !(0x40..=0x7e).contains(&bytes[i]) {
-                    i += 1;
-                }
-                if i < len {
-                    // Track CSI CHA (`\x1b[<n>G`, Cursor Horizontal Absolute) so columns after
-                    // right-aligned elements / sidebar dividers stay exact.
-                    if bytes[i] == b'G' {
-                        if let Ok(param) = std::str::from_utf8(&bytes[csi_start..i]) {
-                            let target_col = param.trim().parse::<usize>().unwrap_or(1).max(1);
-                            col = target_col;
-                        }
-                    }
-                    i += 1;
-                }
-                continue;
-            } else if bytes[i + 1] == b']' {
-                let start = i + 2;
-                let mut end = start;
-                let mut term_len = 0usize;
-                while end < len {
-                    if bytes[end] == 0x07 {
-                        term_len = 1;
-                        break;
-                    }
-                    if bytes[end] == 0x1b && end + 1 < len && bytes[end + 1] == b'\\' {
-                        term_len = 2;
-                        break;
-                    }
-                    end += 1;
-                }
-                if term_len > 0 {
-                    if let Ok(osc) = std::str::from_utf8(&bytes[start..end]) {
-                        if let Some(rest) = osc.strip_prefix("8;") {
-                            if let Some((_, url)) = rest.split_once(';') {
-                                if url.is_empty() {
-                                    if let Some((start_col, u)) = active_url.take() {
-                                        if col > start_col {
-                                            out.push((start_col, col - 1, u));
-                                        }
-                                    }
-                                } else {
-                                    if let Some((start_col, u)) = active_url.take() {
-                                        if col > start_col {
-                                            out.push((start_col, col - 1, u));
-                                        }
-                                    }
-                                    active_url = Some((col, url.to_string()));
-                                }
-                            }
-                        }
-                    }
-                    i = end + term_len;
-                    continue;
-                }
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(ch) = line[i..].chars().next() {
-            col += crate::ansi::char_display_width(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if let Some((start_col, u)) = active_url {
-        if col > start_col {
-            out.push((start_col, col - 1, u));
-        }
-    }
-    out
-}
-
-fn is_url_body_char(ch: char) -> bool {
-    !ch.is_whitespace()
-        && !ch.is_control()
-        && !matches!(
-            ch,
-            '"' | '\''
-                | '`'
-                | '<'
-                | '>'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '│'
-                | '┃'
-                | '╭'
-                | '╰'
-                | '╮'
-                | '╯'
-        )
-}
-
-fn trim_trailing_url_punct(s: &str) -> &str {
-    s.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')'))
-}
-
-/// Scans the entire painted `frame` for BOTH OSC 8 hyperlinks AND plain-text `http(s)://` URLs
-/// (including URLs inside ```` ```text ```` code blocks and URLs soft-wrapped across 2+ rows).
-/// Returns `(row_1based, col_start_1based, col_end_1based, full_url)` entries.
-fn index_frame_links(frame: &[String]) -> Vec<(usize, usize, usize, String)> {
-    let mut links: Vec<(usize, usize, usize, String)> = Vec::new();
-    for (r_idx, row_line) in frame.iter().enumerate() {
-        if row_line.contains("\x1b]8;") {
-            for (c0, c1, url) in extract_osc8_links_in_row(row_line) {
-                links.push((r_idx + 1, c0, c1, url));
-            }
-        }
-    }
-
-    // Plain-text / code-block URL scan with multi-row wrapped URL reassembly.
-    let plain_rows: Vec<String> = frame
-        .iter()
-        .map(|l| crate::hud::toolcard::sanitize(l))
-        .collect();
-    let total_rows = plain_rows.len();
-    let mut r = 0usize;
-    while r < total_rows {
-        let row_str = &plain_rows[r];
-        let mut search_from = 0usize;
-        while search_from < row_str.len() {
-            let rest = &row_str[search_from..];
-            let next_https = rest.find("https://");
-            let next_http = rest.find("http://");
-            let rel_start = match (next_https, next_http) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => break,
-            };
-            let byte_start = search_from + rel_start;
-            let start_col = crate::ansi::visible_width(&row_str[..byte_start]) + 1;
-            let mut byte_end = byte_start;
-            for ch in row_str[byte_start..].chars() {
-                if !is_url_body_char(ch) {
-                    break;
-                }
-                byte_end += ch.len_utf8();
-            }
-            let first_piece = &row_str[byte_start..byte_end];
-            let first_end_col =
-                start_col + crate::ansi::visible_width(first_piece).saturating_sub(1);
-
-            let mut full_url = first_piece.to_string();
-            let mut spans: Vec<(usize, usize, usize)> = vec![(r + 1, start_col, first_end_col)];
-
-            // If the URL reached the end of the non-space content on this row, check whether
-            // the following row(s) continue the wrapped URL (e.g. long URLs wrapped inside
-            // ```text blocks).
-            let trailing_after = row_str[byte_end..].trim();
-            let hit_row_edge = trailing_after.is_empty()
-                || trailing_after.starts_with('│')
-                || trailing_after.starts_with('┃');
-            let mut cont_r = r + 1;
-            let mut reached_edge = hit_row_edge;
-            while reached_edge && cont_r < total_rows {
-                let next_row = &plain_rows[cont_r];
-                let lead_bytes = next_row.bytes().take_while(|&b| b == b' ').count();
-                let after_lead = &next_row[lead_bytes..];
-                if after_lead.is_empty()
-                    || after_lead.starts_with("```")
-                    || after_lead.starts_with("http://")
-                    || after_lead.starts_with("https://")
-                    || after_lead.starts_with('(')
-                    || !after_lead.chars().next().is_some_and(is_url_body_char)
-                {
-                    break;
-                }
-                if lead_bytes > 8 {
-                    break;
-                }
-                let mut c_end = 0usize;
-                for ch in after_lead.chars() {
-                    if !is_url_body_char(ch) {
-                        break;
-                    }
-                    c_end += ch.len_utf8();
-                }
-                if c_end == 0 {
-                    break;
-                }
-                let piece = &after_lead[..c_end];
-                let looks_like_cont = piece.contains('-')
-                    || piece.contains('/')
-                    || piece.contains('_')
-                    || piece.contains('.')
-                    || piece.contains('=')
-                    || piece.contains('&')
-                    || piece.contains('%')
-                    || piece.chars().all(|c| c.is_ascii_alphanumeric());
-                if !looks_like_cont {
-                    break;
-                }
-                let c_start_col = lead_bytes + 1;
-                let c_end_col = c_start_col + crate::ansi::visible_width(piece).saturating_sub(1);
-                full_url.push_str(piece);
-                spans.push((cont_r + 1, c_start_col, c_end_col));
-                let rem_after = after_lead[c_end..].trim();
-                reached_edge = rem_after.is_empty()
-                    || rem_after.starts_with('│')
-                    || rem_after.starts_with('┃');
-                cont_r += 1;
-            }
-
-            let cleaned = trim_trailing_url_punct(&full_url).to_string();
-            if is_safe_direct_open_url(&cleaned) {
-                for (sr, c0, c1) in spans {
-                    let already = links
-                        .iter()
-                        .any(|(lr, lc0, lc1, _)| *lr == sr && *lc0 <= c0 && *lc1 >= c1);
-                    if !already {
-                        links.push((sr, c0, c1, cleaned.clone()));
-                    }
-                }
-            }
-            search_from = byte_end.max(byte_start + 1);
-        }
-        r += 1;
-    }
-    links
-}
-
-/// Returns true when `url` is a safe `http://`, `https://`, or `file://` URL suitable for
-/// direct `execve` (`open` / `xdg-open`, no shell) — preserves real-world query `&` and `%XX`
-/// percent-encoding while blocking control chars, whitespace, and non-web schemes.
-pub(crate) fn is_safe_direct_open_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.starts_with("file://"))
-    {
-        return false;
-    }
-    if trimmed.len() > 4096 || trimmed.starts_with('-') {
-        return false;
-    }
-    !trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>'))
-}
-
-/// Returns the URL of the link drawn under 1-based `(col, row)` in the last rendered frame.
-fn link_at(col: usize, row: usize) -> Option<String> {
-    LAST_FRAME_LINKS.lock().ok().and_then(|links| {
-        links
-            .iter()
-            .find(|(r, c0, c1, _)| *r == row && col >= *c0 && col <= *c1)
-            .map(|(_, _, _, u)| u.clone())
-    })
-}
-
-/// Opens the OSC 8 hyperlink under 1-based `(col, row)` in the system browser/handler.
-/// Returns `true` if a link was hit and launched.
-pub fn open_link_at_click(col: usize, row: usize) -> bool {
-    let Some(url) = link_at(col, row) else {
-        return false;
-    };
-    let trimmed = url.trim();
-    if !is_safe_direct_open_url(trimmed) {
-        return false;
-    }
-    let launched = {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            let opener = if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
-            };
-            match Command::new(opener)
-                .arg(trimmed)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                Ok(mut child) => {
-                    // Reap the opener so repeated clicks never pile up <defunct> zombies.
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                    true
-                }
-                Err(_) => false,
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if crate::hud::pickers::is_safe_browser_open_url(trimmed) {
-                crate::hud::pickers::open_url_in_browser(trimmed);
-                true
-            } else {
-                false
-            }
-        }
-    };
-    if !launched {
-        return false;
-    }
-    push_toast(&format!(
-        "🔗 {}",
-        crate::config::tr_en("Bağlantı açıldı", "Opened link")
-    ));
-    true
 }
 
 /// Parses an SGR mouse wheel sequence (`\x1b[<btn;col;rowM` or `m`) at the start of `rem`.
@@ -2285,7 +1920,7 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
                     if dragging {
                         format!("{}█{}", t.accent, RESET)
                     } else {
-                        format!("{}┃{}", t.accent_soft, RESET)
+                        format!("{}█{}", t.accent_soft, RESET)
                     }
                 } else {
                     format!("{}│{}", t.subtle, RESET)
@@ -2338,12 +1973,6 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
 
     // Overlay any active floating toast notification in the top-right corner below Top Bar.
     overlay_toast_on_frame(&mut frame, cols, top_h);
-
-    // Index clickable OSC 8 hyperlinks AND plain-text / wrapped code-block URLs on this frame
-    // so LeftClick opens them directly even while mouse reporting is active.
-    if let Ok(mut links) = LAST_FRAME_LINKS.lock() {
-        *links = index_frame_links(&frame);
-    }
 
     // Emit row-level differential frame inside DEC synchronized output.
     let cursor_abs_row = (composer_start_row + cursor_rel_row + 1).min(rows);
@@ -2659,7 +2288,9 @@ fn emit_diff_frame(
         if resized {
             out.push_str("\x1b[r\x1b[2J\x1b[3J\x1b[H");
             for (r, line) in frame.iter().enumerate() {
-                out.push_str(&format!("\x1b[{};1H{}\x1b[0m\x1b[K", r + 1, line));
+                // Clear the row BEFORE painting so `?7l` (no auto-wrap) leaving the cursor
+                // on column `cols` never lets trailing `\x1b[K` wipe out the rightmost scrollbar cell.
+                out.push_str(&format!("\x1b[{};1H\x1b[0m\x1b[2K{}\x1b[0m", r + 1, line));
             }
             diff.rows = rows;
             diff.cols = cols;
@@ -2668,7 +2299,7 @@ fn emit_diff_frame(
         } else {
             for (r, line) in frame.iter().enumerate() {
                 if diff.prev_lines[r] != *line {
-                    out.push_str(&format!("\x1b[{};1H{}\x1b[0m\x1b[K", r + 1, line));
+                    out.push_str(&format!("\x1b[{};1H\x1b[0m\x1b[2K{}\x1b[0m", r + 1, line));
                     diff.prev_lines[r] = line.clone();
                 }
             }
@@ -2676,7 +2307,7 @@ fn emit_diff_frame(
         }
     } else {
         for (r, line) in frame.iter().enumerate() {
-            out.push_str(&format!("\x1b[{};1H{}\x1b[0m\x1b[K", r + 1, line));
+            out.push_str(&format!("\x1b[{};1H\x1b[0m\x1b[2K{}\x1b[0m", r + 1, line));
         }
         true
     };
@@ -2963,22 +2594,21 @@ mod tests {
     }
 
     #[test]
-    fn hover_motion_is_parsed_and_pure_motion_batches_skip_redraw() {
-        // Button code 35 = motion with no button held; modifier bits (shift/alt/ctrl) are masked.
+    fn mouse_on_seq_never_enables_any_motion_and_respects_toggle() {
+        set_fullscreen_mouse(true);
+        let seq = mouse_on_seq();
+        assert!(seq.contains("\x1b[?1006h"));
+        assert!(!seq.contains("1003h"));
+
+        set_fullscreen_mouse(false);
+        assert_eq!(mouse_on_seq(), "");
+
+        // Motion packets (code 35) are still consumed silently so they never leak to input.
         assert_eq!(
             parse_sgr_mouse_event(b"\x1b[<35;40;7M"),
-            Some((11, SgrMouseEvent::Motion { col: 40, row: 7 }))
+            Some((11, SgrMouseEvent::Other))
         );
-        assert_eq!(
-            parse_sgr_mouse_event(b"\x1b[<39;40;7M"),
-            Some((11, SgrMouseEvent::Motion { col: 40, row: 7 }))
-        );
-        assert!(is_pure_motion_batch(b"\x1b[<35;40;7M\x1b[<35;41;7M"));
-        // A click, a keystroke or a split packet mixed in must still trigger a full redraw.
-        assert!(!is_pure_motion_batch(b"\x1b[<35;40;7M\x1b[<0;41;7M"));
-        assert!(!is_pure_motion_batch(b"\x1b[<35;40;7Ma"));
-        assert!(!is_pure_motion_batch(b"\x1b[<35;40"));
-        assert!(!is_pure_motion_batch(b""));
+        FULLSCREEN_MOUSE_OVERRIDE.store(-1, Ordering::SeqCst);
     }
 
     #[test]
@@ -3125,90 +2755,20 @@ mod tests {
     }
 
     #[test]
-    fn extract_osc8_links_maps_exact_column_spans() {
-        let row = format!(
-            "  see {} now",
-            crate::ansi::osc8_link("https://spavn.dev/docs", "docs")
-        );
-        let spans = extract_osc8_links_in_row(&row);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0], (7, 10, "https://spavn.dev/docs".to_string()));
-
-        // Verify CSI CHA (`\x1b[40G`) resets column tracking cleanly.
-        let cha_row = format!(
-            "left\x1b[40G{}",
-            crate::ansi::osc8_link("https://spavn.dev", "spavn")
-        );
-        let cha_spans = extract_osc8_links_in_row(&cha_row);
-        assert_eq!(cha_spans, vec![(40, 44, "https://spavn.dev".to_string())]);
-
-        // Real-world URLs with query `&` and percent-encoding `%` must be allowed for direct open.
-        assert!(is_safe_direct_open_url(
-            "https://example.com/search?query=laptop%20pro&sort=price"
-        ));
-        assert!(is_safe_direct_open_url("file:///Users/me/app.rs"));
-        assert!(!is_safe_direct_open_url("javascript:alert(1)"));
-        assert!(!is_safe_direct_open_url("https://example.com/a b"));
-    }
-
-    #[test]
-    fn markdown_links_survive_chat_wrap_and_fit_width_for_click_index() {
+    fn markdown_osc8_links_survive_chat_wrap_and_fit_width() {
         let mut msg = ChatMessage::user(
             "Check [Shop](https://example.com/search?query=laptop%20pro&sort=price) and https://spavn.dev/docs\n\n| Site | Link |\n| --- | --- |\n| Demo | [Go](https://example.org/sr?q=laptop%20m4&sst=PRICE_BY_ASC) |",
         );
         msg.role = "assistant".to_string();
         let msgs = vec![msg];
         let lines = build_chat_lines(&msgs, 100);
-        let mut found_urls: Vec<String> = Vec::new();
-        for l in &lines {
-            let fitted = fit_width(l, 100, "");
-            for (_, _, u) in extract_osc8_links_in_row(&fitted) {
-                found_urls.push(u);
-            }
-        }
-        assert!(
-            found_urls
-                .iter()
-                .any(|u| u == "https://example.com/search?query=laptop%20pro&sort=price"),
-            "markdown link with & and % missing from indexed rows: {found_urls:?}"
-        );
-        assert!(
-            found_urls.iter().any(|u| u == "https://spavn.dev/docs"),
-            "bare URL missing from indexed rows: {found_urls:?}"
-        );
-        assert!(
-            found_urls
-                .iter()
-                .any(|u| u == "https://example.org/sr?q=laptop%20m4&sst=PRICE_BY_ASC"),
-            "table cell link missing from indexed rows: {found_urls:?}"
-        );
-        for u in &found_urls {
-            assert!(is_safe_direct_open_url(u), "indexed URL rejected: {u}");
-        }
-    }
-
-    #[test]
-    fn wrapped_code_block_url_is_reassembled_and_clickable_on_both_rows() {
-        let frame = vec![
-            "    ``` text".to_string(),
-            "      https://example.com/products/very-long-item-slug-with-specs-12-core-cpu-1"
-                .to_string(),
-            "  2-core-gpu-24gb-ram-1tb-ssd-14-space-black-1258247.html".to_string(),
-            "    ```".to_string(),
-        ];
-        let links = index_frame_links(&frame);
-        let expected = "https://example.com/products/very-long-item-slug-with-specs-12-core-cpu-12-core-gpu-24gb-ram-1tb-ssd-14-space-black-1258247.html";
-        assert!(
-            links
-                .iter()
-                .any(|(r, c0, c1, u)| *r == 2 && *c0 <= 12 && *c1 >= 12 && u == expected),
-            "row 2 click missed: {links:?}"
-        );
-        assert!(
-            links
-                .iter()
-                .any(|(r, c0, c1, u)| *r == 3 && *c0 <= 10 && *c1 >= 10 && u == expected),
-            "row 3 click missed: {links:?}"
-        );
+        let joined: String = lines
+            .iter()
+            .map(|l| fit_width(l, 100, ""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("\x1b]8;;https://example.com/search?query=laptop%20pro&sort=price\x07"));
+        assert!(joined.contains("\x1b]8;;https://spavn.dev/docs\x07"));
+        assert!(joined.contains("\x1b]8;;https://example.org/sr?q=laptop%20m4&sst=PRICE_BY_ASC\x07"));
     }
 }

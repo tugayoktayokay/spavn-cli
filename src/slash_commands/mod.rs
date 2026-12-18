@@ -832,6 +832,26 @@ pub fn dispatch_slash_command(input: &str, c: &mut SlashCtx<'_>) -> SlashOutcome
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        if let Some(m) = arg.strip_prefix("mouse") {
+            let m = m.trim();
+            let enable = match m {
+                "on" | "1" | "true" => true,
+                "off" | "0" | "false" => false,
+                _ => !hud::fullscreen::wants_fullscreen_mouse(),
+            };
+            hud::fullscreen::set_fullscreen_mouse(enable);
+            let msg = if enable {
+                "◆ Fullscreen fare takibi açık (tekerlek + kaydırma çubuğu; Ghostty link: Shift+Cmd+Tık)."
+            } else {
+                "◆ Fullscreen fare takibi kapalı (Ghostty doğal Cmd+Tık link & metin seçimi; PgUp/Dn: kaydır)."
+            };
+            if hud::is_fullscreen_active() {
+                hud::push_notice(msg);
+            } else {
+                println!("\n{}", msg);
+            }
+            return SlashOutcome::Handled;
+        }
         let want_fs = match arg.as_str() {
             "fullscreen" | "full" | "app" | "on" => true,
             "inline" | "classic" | "off" => false,
@@ -839,10 +859,10 @@ pub fn dispatch_slash_command(input: &str, c: &mut SlashCtx<'_>) -> SlashOutcome
         };
         if want_fs {
             hud::enter_fullscreen();
-            hud::push_notice("◆ Full-Screen App TUI aktif (Ctrl+B: yan panel · PgUp/Dn: kaydır)");
+            hud::push_notice("◆ Full-Screen App TUI aktif (Ctrl+B: yan panel · PgUp/Dn: kaydır · /tui mouse off)");
         } else {
             hud::leave_fullscreen();
-            println!("\n◆ Classic Inline TUI moduna geçildi (/tui ile tekrar tam ekrana dönebilirsiniz).");
+            println!("\n◆ Inline TUI moduna geçildi — Ghostty doğal Cmd+Tık ve metin seçimi aktif (/tui ile tam ekrana dönebilirsiniz).");
         }
         return SlashOutcome::Handled;
     }

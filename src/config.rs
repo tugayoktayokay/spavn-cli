@@ -480,9 +480,19 @@ pub struct SpavnUserConfig {
     #[serde(default = "default_busy_mode")]
     pub busy_input_mode: String, // "steer" | "queue"
     /// TUI rendering mode: `"fullscreen"` (default, 60fps TrueColor alt-screen app TUI with
-    /// Ctrl+B sidebar, centered modals, and interactive scrollbar) or `"inline"` (classic scrollback).
+    /// Ctrl+B sidebar, centered modals, and floating composer) or `"inline"` (classic scrollback).
     #[serde(default = "default_tui_mode", rename = "tuiMode", alias = "tui_mode")]
     pub tui_mode: String,
+    /// Enable SGR mouse reporting (top-bar buttons, wheel, scrollbar) when in `"fullscreen"` mode.
+    /// Matches OMP's `tui.fullscreenMouse` (default `true`; no `?1003h` or OSC 22): use
+    /// `Shift+Cmd+Click` for native Ghostty OSC 8 links and `Shift+Drag` for selection, or set
+    /// `false` / `/tui mouse off` to hand all mouse events to the terminal.
+    #[serde(
+        default = "default_true",
+        rename = "fullscreenMouse",
+        alias = "fullscreen_mouse"
+    )]
+    pub fullscreen_mouse: bool,
     #[serde(default = "default_language")]
     pub language: String, // "tr" | "en"
     /// Name the agent answers to in the identity block of the system prompt. Unset keeps the
@@ -1432,6 +1442,7 @@ fn default_user_config() -> SpavnUserConfig {
         fallback_cloud_model: default_model_key(),
         busy_input_mode: default_busy_mode(),
         tui_mode: default_tui_mode(),
+        fullscreen_mouse: true,
         language: if os_en { "en" } else { "tr" }.to_string(),
         agent_name: None,
         local_discovery_url: None,

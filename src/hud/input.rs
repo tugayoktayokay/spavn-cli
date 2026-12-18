@@ -440,12 +440,8 @@ pub fn read_bottom_dock_input(
                 full_resize_pending = true;
             }
             let total = coalesce_escape_continuation(&mut kbuf, carry + n_read as usize, 15);
-            // Pure hover motion only moves the OS pointer; rebuilding the frame on every mouse
-            // movement would re-render the whole transcript dozens of times per second.
-            if !super::fullscreen::is_pure_motion_batch(&kbuf[..total]) {
-                last_input_at = Instant::now();
-                needs_redraw = true;
-            }
+            last_input_at = Instant::now();
+            needs_redraw = true;
             total
         };
 
@@ -519,8 +515,6 @@ pub fn read_bottom_dock_input(
                                     {
                                         super::fullscreen::scroll_to_bottom();
                                         needs_redraw = true;
-                                    } else if super::fullscreen::open_link_at_click(col, row) {
-                                        needs_redraw = true;
                                     }
                                 }
                             }
@@ -529,9 +523,6 @@ pub fn read_bottom_dock_input(
                                 if super::fullscreen::handle_scrollbar_mouse(mouse_ev) {
                                     needs_redraw = true;
                                 }
-                            }
-                            super::fullscreen::SgrMouseEvent::Motion { col, row } => {
-                                super::fullscreen::update_hover_pointer(col, row);
                             }
                             super::fullscreen::SgrMouseEvent::Other => {}
                         }
@@ -1356,8 +1347,6 @@ impl LiveSpinner {
                                                                     > 0
                                                             {
                                                                 super::fullscreen::scroll_to_bottom();
-                                                            } else {
-                                                                let _ = super::fullscreen::open_link_at_click(col, row);
                                                             }
                                                         }
                                                     }
@@ -1369,14 +1358,6 @@ impl LiveSpinner {
                                                             super::fullscreen::handle_scrollbar_mouse(
                                                                 mouse_ev,
                                                             );
-                                                    }
-                                                    super::fullscreen::SgrMouseEvent::Motion {
-                                                        col,
-                                                        row,
-                                                    } => {
-                                                        super::fullscreen::update_hover_pointer(
-                                                            col, row,
-                                                        );
                                                     }
                                                     super::fullscreen::SgrMouseEvent::Other => {}
                                                 }
