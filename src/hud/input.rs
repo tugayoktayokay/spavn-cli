@@ -439,9 +439,14 @@ pub fn read_bottom_dock_input(
                 borrow_paint_pending = false;
                 full_resize_pending = true;
             }
-            last_input_at = Instant::now();
-            needs_redraw = true;
-            coalesce_escape_continuation(&mut kbuf, carry + n_read as usize, 15)
+            let total = coalesce_escape_continuation(&mut kbuf, carry + n_read as usize, 15);
+            // Pure hover motion only moves the OS pointer; rebuilding the frame on every mouse
+            // movement would re-render the whole transcript dozens of times per second.
+            if !super::fullscreen::is_pure_motion_batch(&kbuf[..total]) {
+                last_input_at = Instant::now();
+                needs_redraw = true;
+            }
+            total
         };
 
         if n == 1 && kbuf[0] == 27 {
@@ -524,6 +529,9 @@ pub fn read_bottom_dock_input(
                                 if super::fullscreen::handle_scrollbar_mouse(mouse_ev) {
                                     needs_redraw = true;
                                 }
+                            }
+                            super::fullscreen::SgrMouseEvent::Motion { col, row } => {
+                                super::fullscreen::update_hover_pointer(col, row);
                             }
                             super::fullscreen::SgrMouseEvent::Other => {}
                         }
@@ -1361,6 +1369,14 @@ impl LiveSpinner {
                                                             super::fullscreen::handle_scrollbar_mouse(
                                                                 mouse_ev,
                                                             );
+                                                    }
+                                                    super::fullscreen::SgrMouseEvent::Motion {
+                                                        col,
+                                                        row,
+                                                    } => {
+                                                        super::fullscreen::update_hover_pointer(
+                                                            col, row,
+                                                        );
                                                     }
                                                     super::fullscreen::SgrMouseEvent::Other => {}
                                                 }

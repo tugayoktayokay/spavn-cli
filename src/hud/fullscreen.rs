@@ -33,7 +33,21 @@ use crate::tools::AccessMode;
 
 /// Enable SGR mouse tracking (wheel + click + left-button drag) in full-screen mode.
 const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
-const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+/// Any-motion tracking (`?1003h`): reports hover so links can switch the OS pointer to a hand.
+/// Only enabled on terminals that honour OSC 22 pointer shapes; elsewhere it is pure overhead.
+const MOUSE_HOVER_ON: &str = "\x1b[?1003h";
+const MOUSE_OFF: &str = "\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+
+/// `true` while the OS pointer is shown as a hand because the mouse hovers a link.
+static POINTER_OVER_LINK: AtomicBool = AtomicBool::new(false);
+
+fn mouse_on_seq() -> String {
+    if supports_osc22_pointer() {
+        format!("{}{}", MOUSE_ON, MOUSE_HOVER_ON)
+    } else {
+        MOUSE_ON.to_string()
+    }
+}
 const PASTE_ON: &str = "\x1b[?2004h";
 const PASTE_OFF: &str = "\x1b[?2004l";
 
@@ -289,7 +303,7 @@ pub(crate) fn suspend_mouse_tracking() {
 /// Restores SGR mouse/paste reporting after a Full-Screen modal or picker exits.
 pub(crate) fn resume_mouse_tracking() {
     if is_fullscreen_active() {
-        print!("{}{}", MOUSE_ON, PASTE_ON);
+        print!("{}{}", mouse_on_seq(), PASTE_ON);
         let _ = io::stdout().flush();
     }
 }
@@ -302,7 +316,9 @@ pub fn enter_fullscreen() {
     invalidate_screen_diff();
     print!(
         "{}{}{}\x1b[r\x1b[2J\x1b[3J\x1b[H",
-        ALT_ENTER, MOUSE_ON, PASTE_ON
+        ALT_ENTER,
+        mouse_on_seq(),
+        PASTE_ON
     );
     let _ = io::stdout().flush();
 }
@@ -313,6 +329,11 @@ pub fn leave_fullscreen() {
         return;
     }
     invalidate_screen_diff();
+    // Never leave the shell with a hand/grab pointer stuck from a link hover or scrollbar drag.
+    if supports_osc22_pointer() {
+        print!("\x1b]22;default\x07");
+    }
+    POINTER_OVER_LINK.store(false, Ordering::Relaxed);
     print!(
         "{}{}{}\x1b[r\x1b[?2026l\x1b[?7h\x1b[?25h{}",
         MOUSE_OFF, PASTE_OFF, RESET, ALT_LEAVE
@@ -441,6 +462,8 @@ pub enum SgrMouseEvent {
     LeftDrag { col: usize, row: usize },
     /// Left mouse button release.
     LeftRelease,
+    /// Pointer moved with no button held (any-motion tracking) at 1-based `(col, row)`.
+    Motion { col: usize, row: usize },
     /// Other mouse events consumed silently.
     Other,
 }
@@ -466,6 +489,7 @@ pub fn parse_sgr_mouse_event(rem: &[u8]) -> Option<(usize, SgrMouseEvent)> {
                 (65, _) => SgrMouseEvent::Wheel(3),
                 (0, b'M') => SgrMouseEvent::LeftClick { col, row },
                 (32, b'M') => SgrMouseEvent::LeftDrag { col, row },
+                (35, b'M') => SgrMouseEvent::Motion { col, row },
                 (0, b'm') | (32, b'm') => SgrMouseEvent::LeftRelease,
                 _ => SgrMouseEvent::Other,
             };
@@ -521,6 +545,34 @@ fn set_pointer_shape(shape: &str) {
     }
 }
 
+/// `true` when `buf` holds nothing but complete SGR hover-motion reports, so the input loop can
+/// update the pointer without rebuilding the whole frame on every mouse movement.
+pub fn is_pure_motion_batch(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < buf.len() {
+        match parse_sgr_mouse_event(&buf[i..]) {
+            Some((consumed, SgrMouseEvent::Motion { .. })) => i += consumed,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Switches the OS pointer to a hand while hovering a clickable link and back to the default
+/// arrow elsewhere (OSC 22). Emits only on transitions, so continuous motion costs nothing.
+pub fn update_hover_pointer(col: usize, row: usize) {
+    if SCROLLBAR_DRAGGING.load(Ordering::Relaxed) {
+        return;
+    }
+    let over = link_at(col, row).is_some();
+    if POINTER_OVER_LINK.swap(over, Ordering::Relaxed) != over {
+        set_pointer_shape(if over { "pointer" } else { "default" });
+    }
+}
+
 /// Handles click-to-jump and click-and-drag on the right-edge scrollbar.
 /// Returns `true` if the event was consumed by the scrollbar (caller should redraw).
 pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
@@ -551,6 +603,7 @@ pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
         SgrMouseEvent::LeftRelease => {
             let was = SCROLLBAR_DRAGGING.swap(false, Ordering::Relaxed);
             if was {
+                POINTER_OVER_LINK.store(false, Ordering::Relaxed);
                 set_pointer_shape("default");
             }
             was
@@ -817,16 +870,20 @@ pub(crate) fn is_safe_direct_open_url(url: &str) -> bool {
         .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>'))
 }
 
-/// Opens the OSC 8 hyperlink under 1-based `(col, row)` in the system browser/handler.
-/// Returns `true` if a link was hit and launched.
-pub fn open_link_at_click(col: usize, row: usize) -> bool {
-    let hit = LAST_FRAME_LINKS.lock().ok().and_then(|links| {
+/// Returns the URL of the link drawn under 1-based `(col, row)` in the last rendered frame.
+fn link_at(col: usize, row: usize) -> Option<String> {
+    LAST_FRAME_LINKS.lock().ok().and_then(|links| {
         links
             .iter()
             .find(|(r, c0, c1, _)| *r == row && col >= *c0 && col <= *c1)
             .map(|(_, _, _, u)| u.clone())
-    });
-    let Some(url) = hit else {
+    })
+}
+
+/// Opens the OSC 8 hyperlink under 1-based `(col, row)` in the system browser/handler.
+/// Returns `true` if a link was hit and launched.
+pub fn open_link_at_click(col: usize, row: usize) -> bool {
+    let Some(url) = link_at(col, row) else {
         return false;
     };
     let trimmed = url.trim();
@@ -2903,6 +2960,25 @@ mod tests {
             parse_sgr_mouse_event(b"\x1b[<64;10;5M"),
             Some((11, SgrMouseEvent::Wheel(-3)))
         );
+    }
+
+    #[test]
+    fn hover_motion_is_parsed_and_pure_motion_batches_skip_redraw() {
+        // Button code 35 = motion with no button held; modifier bits (shift/alt/ctrl) are masked.
+        assert_eq!(
+            parse_sgr_mouse_event(b"\x1b[<35;40;7M"),
+            Some((11, SgrMouseEvent::Motion { col: 40, row: 7 }))
+        );
+        assert_eq!(
+            parse_sgr_mouse_event(b"\x1b[<39;40;7M"),
+            Some((11, SgrMouseEvent::Motion { col: 40, row: 7 }))
+        );
+        assert!(is_pure_motion_batch(b"\x1b[<35;40;7M\x1b[<35;41;7M"));
+        // A click, a keystroke or a split packet mixed in must still trigger a full redraw.
+        assert!(!is_pure_motion_batch(b"\x1b[<35;40;7M\x1b[<0;41;7M"));
+        assert!(!is_pure_motion_batch(b"\x1b[<35;40;7Ma"));
+        assert!(!is_pure_motion_batch(b"\x1b[<35;40"));
+        assert!(!is_pure_motion_batch(b""));
     }
 
     #[test]
