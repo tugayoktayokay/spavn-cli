@@ -646,6 +646,26 @@ fn extract_osc8_links_in_row(line: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// Returns true when `url` is a safe `http://`, `https://`, or `file://` URL suitable for
+/// direct `execve` (`open` / `xdg-open`, no shell) — preserves real-world query `&` and `%XX`
+/// percent-encoding while blocking control chars, whitespace, and non-web schemes.
+pub(crate) fn is_safe_direct_open_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("file://"))
+    {
+        return false;
+    }
+    if trimmed.len() > 4096 || trimmed.starts_with('-') {
+        return false;
+    }
+    !trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>'))
+}
+
 /// Opens the OSC 8 hyperlink under 1-based `(col, row)` in the system browser/handler.
 /// Returns `true` if a link was hit and launched.
 pub fn open_link_at_click(col: usize, row: usize) -> bool {
@@ -659,29 +679,42 @@ pub fn open_link_at_click(col: usize, row: usize) -> bool {
         return false;
     };
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("file://"))
-    {
+    if !is_safe_direct_open_url(trimmed) {
         return false;
     }
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        crate::hud::pickers::open_url_in_browser(trimmed);
-    } else {
+    let launched = {
         #[cfg(target_os = "macos")]
-        let _ = Command::new("open")
-            .arg(trimmed)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        {
+            Command::new("open")
+                .arg(trimmed)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+        }
         #[cfg(target_os = "linux")]
-        let _ = Command::new("xdg-open")
-            .arg(trimmed)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        {
+            Command::new("xdg-open")
+                .arg(trimmed)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if crate::hud::pickers::is_safe_browser_open_url(trimmed) {
+                crate::hud::pickers::open_url_in_browser(trimmed);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if !launched {
+        return false;
     }
     push_toast(&format!(
         "🔗 {}",
@@ -2884,5 +2917,48 @@ mod tests {
         );
         let cha_spans = extract_osc8_links_in_row(&cha_row);
         assert_eq!(cha_spans, vec![(40, 44, "https://spavn.dev".to_string())]);
+
+        // Real-world URLs with query `&` and percent-encoding `%` must be allowed for direct open.
+        assert!(is_safe_direct_open_url(
+            "https://www.mediamarkt.com.tr/tr/search.html?query=macbook%20pro&sort=price"
+        ));
+        assert!(is_safe_direct_open_url("file:///Users/me/app.rs"));
+        assert!(!is_safe_direct_open_url("javascript:alert(1)"));
+        assert!(!is_safe_direct_open_url("https://example.com/a b"));
+    }
+
+    #[test]
+    fn markdown_links_survive_chat_wrap_and_fit_width_for_click_index() {
+        let mut msg = ChatMessage::user(
+            "Buradan bak: [MediaMarkt](https://www.mediamarkt.com.tr/tr/search.html?query=macbook%20pro&sort=price) ve https://spavn.dev/docs\n\n| Site | Link |\n| --- | --- |\n| Trendyol | [MacBook](https://www.trendyol.com/sr?q=macbook%20m4&sst=PRICE_BY_ASC) |",
+        );
+        msg.role = "assistant".to_string();
+        let msgs = vec![msg];
+        let lines = build_chat_lines(&msgs, 100);
+        let mut found_urls: Vec<String> = Vec::new();
+        for l in &lines {
+            let fitted = fit_width(l, 100, "");
+            for (_, _, u) in extract_osc8_links_in_row(&fitted) {
+                found_urls.push(u);
+            }
+        }
+        assert!(
+            found_urls.iter().any(|u| u
+                == "https://www.mediamarkt.com.tr/tr/search.html?query=macbook%20pro&sort=price"),
+            "markdown link with & and % missing from indexed rows: {found_urls:?}"
+        );
+        assert!(
+            found_urls.iter().any(|u| u == "https://spavn.dev/docs"),
+            "bare URL missing from indexed rows: {found_urls:?}"
+        );
+        assert!(
+            found_urls
+                .iter()
+                .any(|u| u == "https://www.trendyol.com/sr?q=macbook%20m4&sst=PRICE_BY_ASC"),
+            "table cell link missing from indexed rows: {found_urls:?}"
+        );
+        for u in &found_urls {
+            assert!(is_safe_direct_open_url(u), "indexed URL rejected: {u}");
+        }
     }
 }

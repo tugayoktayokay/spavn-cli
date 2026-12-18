@@ -5,6 +5,90 @@ use super::*;
 /// next `read_bottom_dock_input` immediately reflows the viewport to the new width.
 static RESIZED_DURING_SPINNER: AtomicBool = AtomicBool::new(false);
 
+/// Shared carry-over buffer for split escape / SGR mouse sequences across `read()` boundaries
+/// AND across `LiveSpinner` <-> `read_bottom_dock_input` handoffs so trailing fragments like `3M`
+/// can never leak into the composer.
+static SHARED_PENDING_ESC: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+fn take_shared_pending_esc(dst: &mut [u8]) -> usize {
+    if let Ok(mut slot) = SHARED_PENDING_ESC.lock() {
+        let take = slot.len().min(64).min(dst.len());
+        if take > 0 {
+            dst[..take].copy_from_slice(&slot[..take]);
+            slot.clear();
+            return take;
+        }
+    }
+    0
+}
+
+fn save_shared_pending_esc(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Ok(mut slot) = SHARED_PENDING_ESC.lock() {
+        slot.clear();
+        let keep = bytes.len().min(64);
+        slot.extend_from_slice(&bytes[..keep]);
+    }
+}
+
+/// Polls stdin (`fd=0`) up to `timeout_ms` to coalesce split escape/SGR mouse tails that arrive
+/// milliseconds after `\x1b` or `\x1b[<...`.
+#[cfg(unix)]
+fn coalesce_escape_continuation(kbuf: &mut [u8], mut n: usize, timeout_ms: i32) -> usize {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    }
+    const POLLIN: i16 = 0x0001;
+    for _ in 0..4 {
+        if n >= kbuf.len() {
+            break;
+        }
+        // Only wait when the buffer ends in an incomplete ESC/CSI sequence.
+        let tail_start = kbuf[..n].iter().rposition(|&b| b == 27);
+        let Some(esc_pos) = tail_start else {
+            break;
+        };
+        if !is_incomplete_escape_tail(&kbuf[esc_pos..n]) {
+            break;
+        }
+        let mut pfd = PollFd {
+            fd: 0,
+            events: POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        if ready <= 0 || (pfd.revents & POLLIN) == 0 {
+            break;
+        }
+        let extra = unsafe {
+            read(
+                0,
+                kbuf[n..].as_mut_ptr() as *mut std::ffi::c_void,
+                kbuf.len() - n,
+            )
+        };
+        if extra <= 0 {
+            break;
+        }
+        n += extra as usize;
+    }
+    n
+}
+
+#[cfg(not(unix))]
+fn coalesce_escape_continuation(_kbuf: &mut [u8], n: usize, _timeout_ms: i32) -> usize {
+    n
+}
+
 /// Returns `true` when `rem` (starting with `0x1b` ESC) is an incomplete escape / CSI / SGR-mouse
 /// sequence split across two `read()` calls (e.g. `\x1b[`, `\x1b[<65;50;1`). Holding it in a
 /// carry-over buffer until the next `read()` prevents split SGR mouse fragments like `<65;50;13M`
@@ -95,7 +179,6 @@ pub fn read_bottom_dock_input(
     let mut hist_idx = history.len();
     let mut suggestion_idx: Option<usize> = None;
     let mut kbuf = [0u8; 4096];
-    let mut pending_esc: Vec<u8> = Vec::new();
     let mut in_paste = false;
     let mut paste_buf = String::new();
     let mut paste_store = super::edit::PasteStore::default();
@@ -316,11 +399,7 @@ pub fn read_bottom_dock_input(
                 needs_redraw = false;
             }
         }
-        let carry = pending_esc.len().min(64);
-        if carry > 0 {
-            kbuf[..carry].copy_from_slice(&pending_esc[..carry]);
-            pending_esc.clear();
-        }
+        let carry = take_shared_pending_esc(&mut kbuf);
         let n_read = unsafe {
             read(
                 0,
@@ -329,13 +408,15 @@ pub fn read_bottom_dock_input(
             )
         };
         let n = if n_read == 0 {
-            if carry > 0 && is_incomplete_escape_tail(&kbuf[..carry]) {
-                // Timed out with a dangling partial CSI; drop it rather than leaking bytes.
+            if carry > 0 {
+                // Keep the partial CSI across one more tick instead of discarding it and letting
+                // the trailing bytes (e.g. `3M`) leak as plain text on the next read.
+                save_shared_pending_esc(&kbuf[..carry]);
             }
             continue;
         } else if n_read < 0 {
             if carry > 0 {
-                pending_esc.extend_from_slice(&kbuf[..carry]);
+                save_shared_pending_esc(&kbuf[..carry]);
             }
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
@@ -360,7 +441,7 @@ pub fn read_bottom_dock_input(
             }
             last_input_at = Instant::now();
             needs_redraw = true;
-            carry + n_read as usize
+            coalesce_escape_continuation(&mut kbuf, carry + n_read as usize, 15)
         };
 
         if n == 1 && kbuf[0] == 27 {
@@ -382,7 +463,7 @@ pub fn read_bottom_dock_input(
             if b == 27 {
                 let rem = &kbuf[idx - 1..n];
                 if is_incomplete_escape_tail(rem) && (rem.len() > 1 || idx > 1) {
-                    pending_esc.extend_from_slice(rem);
+                    save_shared_pending_esc(rem);
                     break;
                 }
                 // Shift+Enter / Alt+Enter newline sequences across Ghostty, Kitty, WezTerm, iTerm2, VS Code:
@@ -1122,7 +1203,6 @@ impl LiveSpinner {
                 enter_raw_mode(&orig_termios, 0);
             }
             let mut kbuf = [0u8; 4096];
-            let mut pending_esc: Vec<u8> = Vec::new();
             let status_hdr = get_sticky_dock_status();
             let (_, mut last_cols) = term_size();
 
@@ -1149,11 +1229,7 @@ impl LiveSpinner {
                 }
                 let mut should_break = false;
                 if has_tty {
-                    let carry = pending_esc.len().min(64);
-                    if carry > 0 {
-                        kbuf[..carry].copy_from_slice(&pending_esc[..carry]);
-                        pending_esc.clear();
-                    }
+                    let carry = take_shared_pending_esc(&mut kbuf);
                     let n_read = unsafe {
                         read(
                             0,
@@ -1162,10 +1238,11 @@ impl LiveSpinner {
                         )
                     };
                     if n_read <= 0 && carry > 0 {
-                        pending_esc.extend_from_slice(&kbuf[..carry]);
+                        save_shared_pending_esc(&kbuf[..carry]);
                     }
                     if n_read > 0 {
-                        let n = carry + n_read as usize;
+                        let n =
+                            coalesce_escape_continuation(&mut kbuf, carry + n_read as usize, 15);
                         if let Ok(mut state) = SPINNER_SCREEN.lock() {
                             state.typing_cursor = state.typing_cursor.min(state.typing_buf.len());
                             if n == 1 && kbuf[0] == 27 {
@@ -1199,7 +1276,7 @@ impl LiveSpinner {
                                         if is_incomplete_escape_tail(rem)
                                             && (rem.len() > 1 || bi > 0)
                                         {
-                                            pending_esc.extend_from_slice(rem);
+                                            save_shared_pending_esc(rem);
                                             break;
                                         }
                                         // Shift+Enter / Alt+Enter multiline input while streaming
