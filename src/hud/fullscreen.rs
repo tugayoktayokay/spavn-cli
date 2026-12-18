@@ -722,8 +722,8 @@ fn index_frame_links(frame: &[String]) -> Vec<(usize, usize, usize, String)> {
             let mut spans: Vec<(usize, usize, usize)> = vec![(r + 1, start_col, first_end_col)];
 
             // If the URL reached the end of the non-space content on this row, check whether
-            // the following row(s) continue the wrapped URL (e.g. long MediaMarkt/Hepsiburada
-            // URLs wrapped inside ```text blocks).
+            // the following row(s) continue the wrapped URL (e.g. long URLs wrapped inside
+            // ```text blocks).
             let trailing_after = row_str[byte_end..].trim();
             let hit_row_edge = trailing_after.is_empty()
                 || trailing_after.starts_with('│')
@@ -3074,7 +3074,7 @@ mod tests {
     #[test]
     fn markdown_links_survive_chat_wrap_and_fit_width_for_click_index() {
         let mut msg = ChatMessage::user(
-            "Buradan bak: [MediaMarkt](https://www.mediamarkt.com.tr/tr/search.html?query=macbook%20pro&sort=price) ve https://spavn.dev/docs\n\n| Site | Link |\n| --- | --- |\n| Trendyol | [MacBook](https://www.trendyol.com/sr?q=macbook%20m4&sst=PRICE_BY_ASC) |",
+            "Check [Shop](https://example.com/search?query=laptop%20pro&sort=price) and https://spavn.dev/docs\n\n| Site | Link |\n| --- | --- |\n| Demo | [Go](https://example.org/sr?q=laptop%20m4&sst=PRICE_BY_ASC) |",
         );
         msg.role = "assistant".to_string();
         let msgs = vec![msg];
@@ -3087,8 +3087,9 @@ mod tests {
             }
         }
         assert!(
-            found_urls.iter().any(|u| u
-                == "https://www.mediamarkt.com.tr/tr/search.html?query=macbook%20pro&sort=price"),
+            found_urls
+                .iter()
+                .any(|u| u == "https://example.com/search?query=laptop%20pro&sort=price"),
             "markdown link with & and % missing from indexed rows: {found_urls:?}"
         );
         assert!(
@@ -3098,7 +3099,7 @@ mod tests {
         assert!(
             found_urls
                 .iter()
-                .any(|u| u == "https://www.trendyol.com/sr?q=macbook%20m4&sst=PRICE_BY_ASC"),
+                .any(|u| u == "https://example.org/sr?q=laptop%20m4&sst=PRICE_BY_ASC"),
             "table cell link missing from indexed rows: {found_urls:?}"
         );
         for u in &found_urls {
@@ -3110,12 +3111,13 @@ mod tests {
     fn wrapped_code_block_url_is_reassembled_and_clickable_on_both_rows() {
         let frame = vec![
             "    ``` text".to_string(),
-            "      https://www.mediamarkt.com.tr/tr/product/_apple-mhwu4tuamacbook-proapple-m6-islemci-12-cekirdek-cpu-1".to_string(),
-            "  2-cekirdek-gpu24gb-ram1tb-ssd14space-black-1258247.html".to_string(),
+            "      https://example.com/products/very-long-item-slug-with-specs-12-core-cpu-1"
+                .to_string(),
+            "  2-core-gpu-24gb-ram-1tb-ssd-14-space-black-1258247.html".to_string(),
             "    ```".to_string(),
         ];
         let links = index_frame_links(&frame);
-        let expected = "https://www.mediamarkt.com.tr/tr/product/_apple-mhwu4tuamacbook-proapple-m6-islemci-12-cekirdek-cpu-12-cekirdek-gpu24gb-ram1tb-ssd14space-black-1258247.html";
+        let expected = "https://example.com/products/very-long-item-slug-with-specs-12-core-cpu-12-core-gpu-24gb-ram-1tb-ssd-14-space-black-1258247.html";
         assert!(
             links
                 .iter()
