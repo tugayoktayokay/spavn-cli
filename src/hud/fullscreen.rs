@@ -646,6 +646,157 @@ fn extract_osc8_links_in_row(line: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+fn is_url_body_char(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !ch.is_control()
+        && !matches!(
+            ch,
+            '"' | '\''
+                | '`'
+                | '<'
+                | '>'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '│'
+                | '┃'
+                | '╭'
+                | '╰'
+                | '╮'
+                | '╯'
+        )
+}
+
+fn trim_trailing_url_punct(s: &str) -> &str {
+    s.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')'))
+}
+
+/// Scans the entire painted `frame` for BOTH OSC 8 hyperlinks AND plain-text `http(s)://` URLs
+/// (including URLs inside ```` ```text ```` code blocks and URLs soft-wrapped across 2+ rows).
+/// Returns `(row_1based, col_start_1based, col_end_1based, full_url)` entries.
+fn index_frame_links(frame: &[String]) -> Vec<(usize, usize, usize, String)> {
+    let mut links: Vec<(usize, usize, usize, String)> = Vec::new();
+    for (r_idx, row_line) in frame.iter().enumerate() {
+        if row_line.contains("\x1b]8;") {
+            for (c0, c1, url) in extract_osc8_links_in_row(row_line) {
+                links.push((r_idx + 1, c0, c1, url));
+            }
+        }
+    }
+
+    // Plain-text / code-block URL scan with multi-row wrapped URL reassembly.
+    let plain_rows: Vec<String> = frame
+        .iter()
+        .map(|l| crate::hud::toolcard::sanitize(l))
+        .collect();
+    let total_rows = plain_rows.len();
+    let mut r = 0usize;
+    while r < total_rows {
+        let row_str = &plain_rows[r];
+        let mut search_from = 0usize;
+        while search_from < row_str.len() {
+            let rest = &row_str[search_from..];
+            let next_https = rest.find("https://");
+            let next_http = rest.find("http://");
+            let rel_start = match (next_https, next_http) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => break,
+            };
+            let byte_start = search_from + rel_start;
+            let start_col = crate::ansi::visible_width(&row_str[..byte_start]) + 1;
+            let mut byte_end = byte_start;
+            for ch in row_str[byte_start..].chars() {
+                if !is_url_body_char(ch) {
+                    break;
+                }
+                byte_end += ch.len_utf8();
+            }
+            let first_piece = &row_str[byte_start..byte_end];
+            let first_end_col =
+                start_col + crate::ansi::visible_width(first_piece).saturating_sub(1);
+
+            let mut full_url = first_piece.to_string();
+            let mut spans: Vec<(usize, usize, usize)> = vec![(r + 1, start_col, first_end_col)];
+
+            // If the URL reached the end of the non-space content on this row, check whether
+            // the following row(s) continue the wrapped URL (e.g. long MediaMarkt/Hepsiburada
+            // URLs wrapped inside ```text blocks).
+            let trailing_after = row_str[byte_end..].trim();
+            let hit_row_edge = trailing_after.is_empty()
+                || trailing_after.starts_with('│')
+                || trailing_after.starts_with('┃');
+            let mut cont_r = r + 1;
+            let mut reached_edge = hit_row_edge;
+            while reached_edge && cont_r < total_rows {
+                let next_row = &plain_rows[cont_r];
+                let lead_bytes = next_row.bytes().take_while(|&b| b == b' ').count();
+                let after_lead = &next_row[lead_bytes..];
+                if after_lead.is_empty()
+                    || after_lead.starts_with("```")
+                    || after_lead.starts_with("http://")
+                    || after_lead.starts_with("https://")
+                    || after_lead.starts_with('(')
+                    || !after_lead.chars().next().is_some_and(is_url_body_char)
+                {
+                    break;
+                }
+                if lead_bytes > 8 {
+                    break;
+                }
+                let mut c_end = 0usize;
+                for ch in after_lead.chars() {
+                    if !is_url_body_char(ch) {
+                        break;
+                    }
+                    c_end += ch.len_utf8();
+                }
+                if c_end == 0 {
+                    break;
+                }
+                let piece = &after_lead[..c_end];
+                let looks_like_cont = piece.contains('-')
+                    || piece.contains('/')
+                    || piece.contains('_')
+                    || piece.contains('.')
+                    || piece.contains('=')
+                    || piece.contains('&')
+                    || piece.contains('%')
+                    || piece.chars().all(|c| c.is_ascii_alphanumeric());
+                if !looks_like_cont {
+                    break;
+                }
+                let c_start_col = lead_bytes + 1;
+                let c_end_col = c_start_col + crate::ansi::visible_width(piece).saturating_sub(1);
+                full_url.push_str(piece);
+                spans.push((cont_r + 1, c_start_col, c_end_col));
+                let rem_after = after_lead[c_end..].trim();
+                reached_edge = rem_after.is_empty()
+                    || rem_after.starts_with('│')
+                    || rem_after.starts_with('┃');
+                cont_r += 1;
+            }
+
+            let cleaned = trim_trailing_url_punct(&full_url).to_string();
+            if is_safe_direct_open_url(&cleaned) {
+                for (sr, c0, c1) in spans {
+                    let already = links
+                        .iter()
+                        .any(|(lr, lc0, lc1, _)| *lr == sr && *lc0 <= c0 && *lc1 >= c1);
+                    if !already {
+                        links.push((sr, c0, c1, cleaned.clone()));
+                    }
+                }
+            }
+            search_from = byte_end.max(byte_start + 1);
+        }
+        r += 1;
+    }
+    links
+}
+
 /// Returns true when `url` is a safe `http://`, `https://`, or `file://` URL suitable for
 /// direct `execve` (`open` / `xdg-open`, no shell) — preserves real-world query `&` and `%XX`
 /// percent-encoding while blocking control chars, whitespace, and non-web schemes.
@@ -2127,17 +2278,10 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
     // Overlay any active floating toast notification in the top-right corner below Top Bar.
     overlay_toast_on_frame(&mut frame, cols, top_h);
 
-    // Index clickable OSC 8 hyperlinks on this frame so LeftClick opens them directly even while
-    // mouse reporting is active in Ghostty / iTerm2 / Kitty.
+    // Index clickable OSC 8 hyperlinks AND plain-text / wrapped code-block URLs on this frame
+    // so LeftClick opens them directly even while mouse reporting is active.
     if let Ok(mut links) = LAST_FRAME_LINKS.lock() {
-        links.clear();
-        for (r_idx, row_line) in frame.iter().enumerate() {
-            if row_line.contains("\x1b]8;") {
-                for (c0, c1, url) in extract_osc8_links_in_row(row_line) {
-                    links.push((r_idx + 1, c0, c1, url));
-                }
-            }
-        }
+        *links = index_frame_links(&frame);
     }
 
     // Emit row-level differential frame inside DEC synchronized output.
@@ -2960,5 +3104,29 @@ mod tests {
         for u in &found_urls {
             assert!(is_safe_direct_open_url(u), "indexed URL rejected: {u}");
         }
+    }
+
+    #[test]
+    fn wrapped_code_block_url_is_reassembled_and_clickable_on_both_rows() {
+        let frame = vec![
+            "    ``` text".to_string(),
+            "      https://www.mediamarkt.com.tr/tr/product/_apple-mhwu4tuamacbook-proapple-m6-islemci-12-cekirdek-cpu-1".to_string(),
+            "  2-cekirdek-gpu24gb-ram1tb-ssd14space-black-1258247.html".to_string(),
+            "    ```".to_string(),
+        ];
+        let links = index_frame_links(&frame);
+        let expected = "https://www.mediamarkt.com.tr/tr/product/_apple-mhwu4tuamacbook-proapple-m6-islemci-12-cekirdek-cpu-12-cekirdek-gpu24gb-ram1tb-ssd14space-black-1258247.html";
+        assert!(
+            links
+                .iter()
+                .any(|(r, c0, c1, u)| *r == 2 && *c0 <= 12 && *c1 >= 12 && u == expected),
+            "row 2 click missed: {links:?}"
+        );
+        assert!(
+            links
+                .iter()
+                .any(|(r, c0, c1, u)| *r == 3 && *c0 <= 10 && *c1 >= 10 && u == expected),
+            "row 3 click missed: {links:?}"
+        );
     }
 }
