@@ -303,8 +303,8 @@ pub fn trailing_ansi_state(s: &str) -> (Option<String>, String) {
                     }
                 }
             }
-            Some(']') => {
-                chars.next();
+            Some(']' | '_' | 'P' | '^' | 'X') => {
+                let is_osc = chars.next() == Some(']');
                 let mut body = String::new();
                 while let Some(c) = chars.next() {
                     if c == '\x07' {
@@ -314,14 +314,18 @@ pub fn trailing_ansi_state(s: &str) -> (Option<String>, String) {
                         chars.next();
                         break;
                     }
-                    body.push(c);
+                    if is_osc {
+                        body.push(c);
+                    }
                 }
-                if let Some(rest) = body.strip_prefix("8;") {
-                    if let Some((_, uri)) = rest.split_once(';') {
-                        if uri.is_empty() {
-                            osc8_open = None;
-                        } else {
-                            osc8_open = Some(format!("\x1b]{}\x07", body));
+                if is_osc {
+                    if let Some(rest) = body.strip_prefix("8;") {
+                        if let Some((_, uri)) = rest.split_once(';') {
+                            if uri.is_empty() {
+                                osc8_open = None;
+                            } else {
+                                osc8_open = Some(format!("\x1b]{}\x07", body));
+                            }
                         }
                     }
                 }

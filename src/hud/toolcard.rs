@@ -56,8 +56,11 @@ pub fn sanitize(text: &str) -> String {
                             break;
                         }
                         if c == '\x1b' {
-                            chars.next();
-                            break;
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                            continue;
                         }
                     }
                 }

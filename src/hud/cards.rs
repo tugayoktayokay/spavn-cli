@@ -26,35 +26,7 @@ fn cached_git_branch(cwd: &str) -> Option<String> {
 }
 
 pub fn strip_internal_tags_for_display(raw: &str) -> String {
-    let mut s = raw.trim();
-    loop {
-        if let Some(start) = s.find("<spavn_knowledge_artifacts>") {
-            if let Some(end) = s[start..].find("</spavn_knowledge_artifacts>") {
-                s = s[start + end + "</spavn_knowledge_artifacts>".len()..].trim();
-                continue;
-            }
-        }
-        if let Some(start) = s.find("<active_skill") {
-            if let Some(end) = s[start..].find("</active_skill>") {
-                s = s[start + end + "</active_skill>".len()..].trim();
-                continue;
-            }
-        }
-        if s.starts_with("[SPAVN ROLE:")
-            || s.starts_with("[ROLE:")
-            || s.starts_with("[SPAVN PHASE:")
-        {
-            if let Some(nl) = s.find("\n\n") {
-                s = s[nl + 2..].trim();
-                continue;
-            } else if let Some(nl) = s.find('\n') {
-                s = s[nl + 1..].trim();
-                continue;
-            }
-        }
-        break;
-    }
-    s.to_string()
+    crate::session::strip_spavn_internal_blocks(raw)
 }
 
 pub enum PromptEvent {
@@ -355,13 +327,7 @@ pub fn redraw_full_viewport(
             continue;
         };
         if m.role == "user" {
-            if raw_content.starts_with("[SPAVN VERIFICATION GATE]")
-                || raw_content.starts_with("[SPAVN Auto-Compact")
-                || raw_content.starts_with("[SPAVN Semantic Context Handoff")
-                || raw_content.starts_with("[LIVE USER STEERING")
-                || raw_content.starts_with("[SPAVN FOCUS GATE")
-                || raw_content.starts_with("[Self-Correction")
-            {
+            if crate::session::is_internal_synthetic_user_message(raw_content) {
                 continue;
             }
             let clean = strip_internal_tags_for_display(raw_content);
@@ -426,13 +392,7 @@ pub fn render_resize_borrow_viewport(
             continue;
         };
         if m.role == "user" {
-            if raw_content.starts_with("[SPAVN VERIFICATION GATE]")
-                || raw_content.starts_with("[SPAVN Auto-Compact")
-                || raw_content.starts_with("[SPAVN Semantic Context Handoff")
-                || raw_content.starts_with("[LIVE USER STEERING")
-                || raw_content.starts_with("[SPAVN FOCUS GATE")
-                || raw_content.starts_with("[Self-Correction")
-            {
+            if crate::session::is_internal_synthetic_user_message(raw_content) {
                 continue;
             }
             let clean = strip_internal_tags_for_display(raw_content);
@@ -849,7 +809,10 @@ pub fn render_session_resume_preview(session_path: &Path, messages: &[ChatMessag
             (m.role == "user" || m.role == "assistant")
                 && m.content
                     .as_deref()
-                    .map(|s| !strip_internal_tags_for_display(s).is_empty())
+                    .map(|s| {
+                        !(m.role == "user" && crate::session::is_internal_synthetic_user_message(s))
+                            && !strip_internal_tags_for_display(s).is_empty()
+                    })
                     .unwrap_or(false)
         })
         .collect();
@@ -985,5 +948,17 @@ mod recap_tests {
         let bar = crate::format_live_tasks_compact_bar(100).expect("should render task bar");
         assert!(bar.contains("[1/3]"));
         crate::clear_live_tasks();
+    }
+
+    #[test]
+    fn strip_internal_tags_preserves_user_text_before_trailing_active_skill() {
+        let raw = "<spavn_knowledge_artifacts>\n- memo\n</spavn_knowledge_artifacts>\n\nbunu duzeltelim ayrica telya kalan neler var\n\n<active_skill name=\"telya\" path=\"/tmp/telya.md\">\n# Skill: telya\n</active_skill>";
+        assert_eq!(
+            super::strip_internal_tags_for_display(raw),
+            "bunu duzeltelim ayrica telya kalan neler var"
+        );
+
+        let wrapped = "<active_skill name=\"x\" path=\"/tmp/x.md\">\nbody\n</active_skill>\n(The above @x skill was loaded into the session.)\n\nmerhaba";
+        assert_eq!(super::strip_internal_tags_for_display(wrapped), "merhaba");
     }
 }

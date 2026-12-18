@@ -254,6 +254,8 @@ impl Drop for TermiosGuard {
         if super::fullscreen::is_fullscreen_active() {
             let mut raw = self.0;
             raw.c_lflag &= !(ICANON | ECHO | ECHOCTL);
+            raw.c_cc[VMIN_IDX] = 0;
+            raw.c_cc[VTIME_IDX] = 0;
             unsafe {
                 tcsetattr(0, TCSANOW, &raw);
             }
@@ -1133,7 +1135,7 @@ pub(crate) fn render_inline_dock(
     if let Some(patch) = diff_patch {
         if !patch.is_empty() || *prev_cursor_col != cursor_col {
             print!(
-                "\x1b[?2026h\x1b[?25l\x1b[?7l\x1b[{}A\r{}\x1b[?7h\x1b[{}A\r\x1b[{}G\x1b[?2026l",
+                "\x1b[?2026h\x1b[?25l\x1b[?7l\x1b[{}A\r{}\x1b[?7h\x1b[{}A\r\x1b[{}G\x1b[?25h\x1b[?2026l",
                 geometry.up_to_start, patch, geometry.lines_below_cursor, cursor_col
             );
             let _ = io::stdout().flush();

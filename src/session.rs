@@ -405,25 +405,8 @@ pub struct SessionSummary {
 }
 
 fn clean_user_preview(raw: &str) -> String {
-    let mut s = raw;
-    while let Some(start) = s.find("<active_skill") {
-        if let Some(end) = s[start..].find("</active_skill>") {
-            s = &s[start + end + "</active_skill>".len()..];
-        } else {
-            break;
-        }
-    }
-    let collapsed: String = s
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| {
-            !l.is_empty()
-                && !l.starts_with("[SPAVN")
-                && !l.starts_with("<spavn_knowledge")
-                && !l.starts_with("</spavn_knowledge")
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let cleaned = strip_spavn_internal_blocks(raw);
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -744,18 +727,59 @@ pub const USER_MSG_HEAD_CHARS: usize = 400;
 pub const USER_MSG_TRUNC_SUFFIX: &str = "… [kısaltıldı: tamamı oturum dosyasında]";
 pub const KEEP_LAST_VERBATIM_COUNT: usize = 8;
 
+/// Returns `true` for synthetic `role: "user"` messages injected by SPAVN itself
+/// (verification gates, loop redirects, async completions, compaction handoffs, live steering).
+pub fn is_internal_synthetic_user_message(raw: &str) -> bool {
+    let s = raw.trim_start();
+    s.starts_with("[SPAVN VERIFICATION GATE]")
+        || s.starts_with("[SPAVN AUTO TEST RUN")
+        || s.starts_with("[SPAVN VISUAL VERIFICATION]")
+        || s.starts_with("[SPAVN Auto-Compact")
+        || s.starts_with("[SPAVN Semantic Context Handoff")
+        || s.starts_with("[SPAVN FOCUS GATE")
+        || s.starts_with("[SPAVN ASYNC JOB COMPLETED")
+        || s.starts_with("[SPAVN TOOL-CALL LOOP REDIRECT")
+        || s.starts_with("[SPAVN INVESTIGATION BUDGET STOP]")
+        || s.starts_with("[SPAVN TTSR RULE WARNING")
+        || s.starts_with("[SPAVN LENGTH-STOP RECOVERY]")
+        || s.starts_with("[SPAVN PHANTOM-EDIT RECOVERY]")
+        || s.starts_with("[SPAVN UNEXPECTED-STOP")
+        || s.starts_with("[Self-Correction")
+        || s.starts_with("[LIVE USER STEERING")
+}
+
+fn find_xml_open_tag(haystack: &str, tag: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(tag) {
+        let pos = offset + rel;
+        let after = pos + tag.len();
+        if let Some(next_ch) = haystack[after..].chars().next() {
+            if next_ch == '>' || next_ch.is_whitespace() {
+                return Some(pos);
+            }
+        }
+        offset = after;
+    }
+    None
+}
+
 pub fn strip_spavn_internal_blocks(raw: &str) -> String {
     let mut s = raw.to_string();
-    while let Some(start) = s.find("<spavn_knowledge_artifacts") {
+    let mut search_from = 0usize;
+    while let Some(rel) = find_xml_open_tag(&s[search_from..], "<spavn_knowledge_artifacts") {
+        let start = search_from + rel;
         if let Some(end) = s[start..].find("</spavn_knowledge_artifacts>") {
             let after_idx = start + end + "</spavn_knowledge_artifacts>".len();
             s = format!("{}{}", &s[..start], &s[after_idx..]);
+            search_from = start;
         } else {
-            s = s[..start].to_string();
-            break;
+            // Never delete trailing user text if the user literally typed an unclosed tag name.
+            search_from = start + "<spavn_knowledge_artifacts".len();
         }
     }
-    while let Some(start) = s.find("<active_skill") {
+    let mut search_from = 0usize;
+    while let Some(rel) = find_xml_open_tag(&s[search_from..], "<active_skill") {
+        let start = search_from + rel;
         if let Some(end) = s[start..].find("</active_skill>") {
             let mut after_idx = start + end + "</active_skill>".len();
             let after_slice = &s[after_idx..];
@@ -767,9 +791,10 @@ pub fn strip_spavn_internal_blocks(raw: &str) -> String {
                 }
             }
             s = format!("{}{}", &s[..start], &s[after_idx..]);
+            search_from = start;
         } else {
-            s = s[..start].to_string();
-            break;
+            // Never delete trailing user text if the user literally typed an unclosed tag name.
+            search_from = start + "<active_skill".len();
         }
     }
     let mut trimmed = s.trim();
@@ -778,10 +803,7 @@ pub fn strip_spavn_internal_blocks(raw: &str) -> String {
             || trimmed.starts_with("[ROLE:")
             || trimmed.starts_with("[SPAVN PHASE:")
         {
-            if let Some(nl) = trimmed.find("\n\n") {
-                trimmed = trimmed[nl + 2..].trim();
-                continue;
-            } else if let Some(nl) = trimmed.find('\n') {
+            if let Some(nl) = trimmed.find('\n') {
                 trimmed = trimmed[nl + 1..].trim();
                 continue;
             } else {
@@ -2311,6 +2333,23 @@ mod tests {
             clean_user_message(raw_with_both),
             Some("canlıya al".to_string())
         );
+
+        // Unclosed literal tag names must not truncate the user's message.
+        let unclosed = "what is <active_skill in spavn and why does it break?";
+        assert_eq!(strip_spavn_internal_blocks(unclosed), unclosed);
+
+        // Single-newline role header must strip only its own line, never the first paragraph.
+        let single_nl = "[ROLE: CODER]\nfirst paragraph\n\nsecond paragraph";
+        assert_eq!(
+            strip_spavn_internal_blocks(single_nl),
+            "first paragraph\n\nsecond paragraph"
+        );
+
+        // clean_user_preview must preserve user text before trailing <active_skill>.
+        let preview = clean_user_preview(
+            "telya kalan neler var\n\n<active_skill name=\"telya\" path=\"/tmp/telya.md\">\n# Skill\n</active_skill>",
+        );
+        assert_eq!(preview, "telya kalan neler var");
 
         let gate_verification = "[SPAVN VERIFICATION GATE]: You modified file(s)...";
         assert_eq!(clean_user_message(gate_verification), None);

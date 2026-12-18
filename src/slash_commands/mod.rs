@@ -435,11 +435,14 @@ fn cmd_reload(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
                         .map(|c| c.contains("DSML") && c.contains("invoke"))
                         .unwrap_or(false))
             });
-            if !messages.is_empty() {
-                messages[0] =
-                    ChatMessage::system(cached_system_prompt(cwd, endpoint.wants_compact_prompt()));
-                rewrite_session(session_file, messages);
+            let sys_msg =
+                ChatMessage::system(cached_system_prompt(cwd, endpoint.wants_compact_prompt()));
+            if messages.first().is_some_and(|m| m.role == "system") {
+                messages[0] = sys_msg;
+            } else {
+                messages.insert(0, sys_msg);
             }
+            rewrite_session(session_file, messages);
         }
         reset_scroll_region();
         let skill_count = discover_skills().len();

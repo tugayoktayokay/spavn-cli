@@ -37,9 +37,12 @@ pub(super) fn cmd_lang(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome
     let messages = &mut *c.messages;
     if matches!(input, "/lang" | "/language" | "/dil") {
         if let Some(chosen_lang) = interactive_select_language() {
-            if !messages.is_empty() {
-                messages[0] =
-                    ChatMessage::system(cached_system_prompt(cwd, endpoint.wants_compact_prompt()));
+            let sys_msg =
+                ChatMessage::system(cached_system_prompt(cwd, endpoint.wants_compact_prompt()));
+            if messages.first().is_some_and(|m| m.role == "system") {
+                messages[0] = sys_msg;
+            } else {
+                messages.insert(0, sys_msg);
             }
             let label = if chosen_lang == "en" {
                 "🇬🇧 English (EN)"
@@ -70,9 +73,12 @@ pub(super) fn cmd_lang_switch(c: &mut SlashCtx<'_>, input: &str) -> Option<Slash
     if input == "/en" || input == "/tr" {
         let lang = input.trim_start_matches('/').to_string();
         let _ = config::update_user_config(|cfg| cfg.language = lang);
-        if !messages.is_empty() {
-            messages[0] =
-                ChatMessage::system(cached_system_prompt(cwd, endpoint.wants_compact_prompt()));
+        let sys_msg =
+            ChatMessage::system(cached_system_prompt(cwd, endpoint.wants_compact_prompt()));
+        if messages.first().is_some_and(|m| m.role == "system") {
+            messages[0] = sys_msg;
+        } else {
+            messages.insert(0, sys_msg);
         }
         println!(
             "\n{}🌐 {}: {}{}{}",
@@ -559,6 +565,7 @@ pub(super) fn cmd_resume(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutco
                 }
                 crate::clear_live_tasks();
                 crate::clear_queued_messages();
+                crate::clear_steer_messages();
                 crate::session_title::reset_session_title();
                 hud::clear_window_topic();
                 let topic = messages
@@ -587,6 +594,7 @@ pub(super) fn cmd_new(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome>
     if input == "/new" || input == "/n" {
         crate::clear_live_tasks();
         crate::clear_queued_messages();
+        crate::clear_steer_messages();
         crate::session_title::reset_session_title();
         hud::clear_window_topic();
         *session_file = new_session_path();
@@ -738,6 +746,7 @@ pub(super) fn cmd_clear(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcom
     if input == "/clear" {
         crate::clear_live_tasks();
         crate::clear_queued_messages();
+        crate::clear_steer_messages();
         crate::session_title::reset_session_title();
         hud::clear_window_topic();
         crate::memory::invalidate_system_prompt_cache();

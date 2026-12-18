@@ -64,6 +64,7 @@ pub(crate) static LAST_TERM_COLS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static STICKY_DOCK_STATUS: std::sync::Mutex<Option<String>> =
     std::sync::Mutex::new(None);
 pub(crate) static SPINNER_PAUSED: AtomicBool = AtomicBool::new(false);
+pub(crate) static SPINNER_PAUSE_DEPTH: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static SPINNER_PAUSE_ACK: AtomicBool = AtomicBool::new(false);
 pub(crate) static IDLE_RECAP_ENABLED: AtomicBool = AtomicBool::new(true);
 pub(crate) static USED_CONTEXT_TOKENS: AtomicUsize = AtomicUsize::new(1_200);
@@ -126,11 +127,7 @@ pub fn build_session_recap_line(
     for m in messages.iter().skip(1) {
         if m.role == "user" {
             if let Some(ref raw) = m.content {
-                if raw.starts_with("[SPAVN VERIFICATION GATE]")
-                    || raw.starts_with("[SPAVN Auto-Compact")
-                    || raw.starts_with("[SPAVN Semantic Context Handoff")
-                    || raw.starts_with("[LIVE USER STEERING")
-                {
+                if crate::session::is_internal_synthetic_user_message(raw) {
                     continue;
                 }
                 let cleaned = strip_internal_tags_for_display(raw);
@@ -696,7 +693,7 @@ fn partial_screen_push(state: &mut SpinnerScreenState, ch: char) -> (usize, bool
         state.partial_line.push(ch);
         if ch == '[' {
             state.partial_esc = 2;
-        } else if ch == ']' {
+        } else if matches!(ch, ']' | '_' | 'P' | '^' | 'X') {
             state.partial_esc = 3;
         } else {
             state.partial_esc = 0;
@@ -779,7 +776,7 @@ fn partial_screen_recount(state: &mut SpinnerScreenState) {
         if esc == 1 {
             esc = if ch == '[' {
                 2
-            } else if ch == ']' {
+            } else if matches!(ch, ']' | '_' | 'P' | '^' | 'X') {
                 3
             } else {
                 0
@@ -1516,7 +1513,8 @@ pub fn notify_tool_call_streaming_args(tool_name: &str, partial_args: &str, arg_
 }
 
 pub fn pause_active_spinner() {
-    if !SPINNER_PAUSED.swap(true, Ordering::SeqCst) {
+    let prev_depth = SPINNER_PAUSE_DEPTH.fetch_add(1, Ordering::SeqCst);
+    if prev_depth == 0 && !SPINNER_PAUSED.swap(true, Ordering::SeqCst) {
         let was_active = if let Ok(mut state) = SPINNER_SCREEN.lock() {
             if fullscreen::is_fullscreen_active() {
                 if state.active {
@@ -1559,7 +1557,11 @@ pub fn pause_active_spinner() {
 }
 
 pub fn resume_active_spinner() {
-    if SPINNER_PAUSED.swap(false, Ordering::SeqCst) {
+    let prev = SPINNER_PAUSE_DEPTH.try_update(Ordering::SeqCst, Ordering::SeqCst, |d| {
+        Some(d.saturating_sub(1))
+    });
+    let should_resume = matches!(prev, Ok(1));
+    if should_resume && SPINNER_PAUSED.swap(false, Ordering::SeqCst) {
         SPINNER_PAUSE_ACK.store(false, Ordering::SeqCst);
         if fullscreen::is_fullscreen_active() {
             if let Ok(mut state) = SPINNER_SCREEN.lock() {

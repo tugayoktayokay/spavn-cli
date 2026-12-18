@@ -88,15 +88,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn strip_artifacts_prefix(s: &str) -> &str {
-    let mut cur = s.trim();
-    if let Some(start) = cur.find("<spavn_knowledge_artifacts>") {
-        if let Some(end) = cur[start..].find("</spavn_knowledge_artifacts>") {
-            let after = &cur[start + end + "</spavn_knowledge_artifacts>".len()..];
-            cur = after.trim();
-        }
-    }
-    cur
+fn strip_artifacts_prefix(s: &str) -> String {
+    crate::session::strip_spavn_internal_blocks(s)
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -206,7 +199,7 @@ fn op_sessions(dir: &Path, query: &str, limit: usize) -> String {
             let role = r.get("role").and_then(|v| v.as_str()).unwrap_or("");
             if role == "user" {
                 let raw = r.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                let clean = collapse_ws(strip_artifacts_prefix(raw));
+                let clean = collapse_ws(&strip_artifacts_prefix(raw));
                 if !clean.is_empty() {
                     user_turns += 1;
                     if first_user.is_empty() {
@@ -464,7 +457,7 @@ fn op_transcript(dir: &Path, session_id: &str, budget: usize, args: &Value) -> S
             match role {
                 "user" => {
                     flush_tools(&mut block, &mut folded_tools);
-                    let clean = collapse_ws(strip_artifacts_prefix(content));
+                    let clean = collapse_ws(&strip_artifacts_prefix(content));
                     block.push_str(&format!("USER: {}\n", truncate_chars(&clean, 400)));
                 }
                 "assistant" => {

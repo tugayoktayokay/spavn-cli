@@ -406,10 +406,12 @@ pub(crate) fn run_agent_turn(
         let steered = pop_steer_messages();
         if !steered.is_empty() {
             for sm in steered {
-                println!(
-                    "\n{}⚡ [Live Steer Injected Into Active Turn]: {}{}{}",
-                    YELLOW, BOLD, sm, RESET
-                );
+                if !quiet {
+                    println!(
+                        "\n{}⚡ [Live Steer Injected Into Active Turn]: {}{}{}",
+                        YELLOW, BOLD, sm, RESET
+                    );
+                }
                 let steer_msg = ChatMessage::user(format!(
                     "[LIVE USER STEERING INSTRUCTION — Prioritize this immediately]: {}",
                     sm

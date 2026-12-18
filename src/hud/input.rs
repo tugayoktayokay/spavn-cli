@@ -1157,7 +1157,7 @@ impl LiveSpinner {
             }
             let mut kbuf = [0u8; 4096];
             let status_hdr = get_sticky_dock_status();
-            let (_, mut last_cols) = term_size();
+            let (mut last_rows, mut last_cols) = term_size();
 
             while !flag_clone.load(Ordering::Relaxed) {
                 if SPINNER_PAUSED.load(Ordering::Relaxed) {
@@ -1196,6 +1196,7 @@ impl LiveSpinner {
                     if n_read > 0 {
                         let n =
                             coalesce_escape_continuation(&mut kbuf, carry + n_read as usize, 30);
+                        let mut open_queue_mgr = false;
                         if let Ok(mut state) = SPINNER_SCREEN.lock() {
                             state.typing_cursor = state.typing_cursor.min(state.typing_buf.len());
                             if n == 1 && kbuf[0] == 27 {
@@ -1703,22 +1704,7 @@ impl LiveSpinner {
                                                         trimmed.as_str(),
                                                         "/queue" | "/qlist" | "/qedit"
                                                     ) {
-                                                        if let super::QueueAction::EditMessage(
-                                                            msg_to_edit,
-                                                        ) = super::interactive_queue_manager()
-                                                        {
-                                                            state.typing_buf =
-                                                                msg_to_edit.chars().collect();
-                                                            state.typing_cursor =
-                                                                state.typing_buf.len();
-                                                            state.typing_sel_anchor = None;
-                                                            state.is_typing =
-                                                                !state.typing_buf.is_empty();
-                                                        }
-                                                        if super::fullscreen::is_fullscreen_active()
-                                                        {
-                                                            super::fullscreen::invalidate_screen_diff();
-                                                        }
+                                                        open_queue_mgr = true;
                                                     } else if matches!(
                                                         trimmed.as_str(),
                                                         "/qclear"
@@ -1938,24 +1924,42 @@ impl LiveSpinner {
                                 };
                             }
                         }
+                        if open_queue_mgr {
+                            let action = super::interactive_queue_manager();
+                            if let Ok(mut state) = SPINNER_SCREEN.lock() {
+                                if let super::QueueAction::EditMessage(msg_to_edit) = action {
+                                    state.typing_buf = msg_to_edit.chars().collect();
+                                    state.typing_cursor = state.typing_buf.len();
+                                    state.typing_sel_anchor = None;
+                                    state.is_typing = !state.typing_buf.is_empty();
+                                }
+                            }
+                            if super::fullscreen::is_fullscreen_active() {
+                                super::fullscreen::invalidate_screen_diff();
+                            }
+                        }
                     }
                 }
                 if should_break {
                     break;
                 }
-                let (_, mut cols) = term_size();
-                if cols != last_cols || crate::take_resized() {
+                let (mut rows, mut cols) = term_size();
+                if rows != last_rows || cols != last_cols || crate::take_resized() {
+                    let mut stable_rows = rows;
                     let mut stable_cols = cols;
                     for _ in 0..8 {
                         thread::sleep(Duration::from_millis(20));
                         let _ = crate::take_resized();
-                        let (_, next_cols) = term_size();
-                        if next_cols == stable_cols {
+                        let (next_rows, next_cols) = term_size();
+                        if next_rows == stable_rows && next_cols == stable_cols {
                             break;
                         }
+                        stable_rows = next_rows;
                         stable_cols = next_cols;
                     }
+                    rows = stable_rows;
                     cols = stable_cols;
+                    last_rows = rows;
                     last_cols = cols;
                     if !super::fullscreen::is_fullscreen_active() {
                         RESIZED_DURING_SPINNER.store(true, Ordering::Relaxed);

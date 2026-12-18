@@ -187,10 +187,12 @@ fn ensure_ticker() {
 
 /// One display line, banner-free, at most [`MAX_TOPIC_CHARS`] characters.
 fn derive_topic(raw: &str) -> String {
-    let cleaned = sanitize(raw);
+    let unwrapped = crate::session::strip_spavn_internal_blocks(raw);
+    let cleaned = sanitize(&unwrapped);
     let line = cleaned.lines().map(str::trim).find(|line| {
         !line.is_empty()
             && !line.starts_with("[SPAVN")
+            && !line.starts_with("[ROLE:")
             && !line.starts_with('<')
             && !line.starts_with("```")
     });

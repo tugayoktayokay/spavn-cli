@@ -982,6 +982,10 @@ fn visible_cells_in_row(line: &str) -> Vec<(usize, char, usize)> {
             if w > 0 {
                 out.push((col, ch, w));
                 col += w;
+            } else if !ch.is_control() && !out.is_empty() {
+                // Keep zero-width combining marks, ZWJ, and variation selectors attached
+                // to the previous cell so copied text preserves diacritics and emoji.
+                out.push((col.saturating_sub(1).max(1), ch, 0));
             }
             i += ch.len_utf8();
         } else {
@@ -1055,7 +1059,7 @@ fn highlight_row_selection(line: &str, col_lo: usize, col_hi: usize) -> String {
                     out.push_str("\x1b[7m");
                 }
                 continue;
-            } else if bytes[i + 1] == b']' {
+            } else if matches!(bytes[i + 1], b']' | b'_' | b'P' | b'^' | b'X') {
                 i += 2;
                 while i < len {
                     if bytes[i] == 0x07 {
@@ -1068,6 +1072,11 @@ fn highlight_row_selection(line: &str, col_lo: usize, col_hi: usize) -> String {
                     }
                     i += 1;
                 }
+                out.push_str(&line[esc_start..i]);
+                continue;
+            } else {
+                // 2-byte escape sequence (e.g. DECSC `\x1b7`, DECRC `\x1b8`).
+                i += 2;
                 out.push_str(&line[esc_start..i]);
                 continue;
             }
@@ -1331,8 +1340,12 @@ fn fit_width(line: &str, width: usize, bg: &str) -> String {
     if bg.is_empty() {
         format!("{}{}{}", clipped, RESET, " ".repeat(pad))
     } else {
-        // Re-apply bg after any mid-line reset so surfaces stay solid across the row.
-        let patched = clipped.replace("\x1b[0m", &format!("\x1b[0m{}", bg));
+        // Re-apply bg after any mid-line reset (`\x1b[0m` or short `\x1b[m`) so surfaces stay solid.
+        let bg_reset_0 = format!("\x1b[0m{}", bg);
+        let bg_reset_s = format!("\x1b[m{}", bg);
+        let patched = clipped
+            .replace("\x1b[0m", &bg_reset_0)
+            .replace("\x1b[m", &bg_reset_s);
         format!("{}{}{}{}", bg, patched, " ".repeat(pad), RESET)
     }
 }
@@ -1348,7 +1361,11 @@ fn fit_width_eol(line: &str, width: usize, bg: &str) -> String {
     }
     let (clipped, vw) = truncate_ansi_to_width(line, width);
     let pad = width.saturating_sub(vw);
-    let patched = clipped.replace("\x1b[0m", &format!("\x1b[0m{}", bg));
+    let bg_reset_0 = format!("\x1b[0m{}", bg);
+    let bg_reset_s = format!("\x1b[m{}", bg);
+    let patched = clipped
+        .replace("\x1b[0m", &bg_reset_0)
+        .replace("\x1b[m", &bg_reset_s);
     format!("{}{}{}\x1b[K{}", bg, patched, " ".repeat(pad), RESET)
 }
 
@@ -1553,8 +1570,13 @@ fn build_top_bar(
     // All live telemetry (mode, phase, context usage, speed, tasks, hotkeys) lives exclusively
     // in the single bottom OMP status footer — zero duplication across the screen.
     let max_model_w = if cols >= 90 { 32 } else { 20 };
-    let model_short = if meta.model_key.len() > max_model_w {
-        format!("{}…", &meta.model_key[..max_model_w.saturating_sub(1)])
+    let model_short = if meta.model_key.chars().count() > max_model_w {
+        let head: String = meta
+            .model_key
+            .chars()
+            .take(max_model_w.saturating_sub(1))
+            .collect();
+        format!("{}…", head)
     } else {
         meta.model_key.clone()
     };
@@ -2346,13 +2368,7 @@ fn build_chat_lines(messages: &[ChatMessage], main_w: usize) -> Vec<String> {
             continue;
         };
         if m.role == "user" {
-            if raw_content.starts_with("[SPAVN VERIFICATION GATE]")
-                || raw_content.starts_with("[SPAVN Auto-Compact")
-                || raw_content.starts_with("[SPAVN Semantic Context Handoff")
-                || raw_content.starts_with("[LIVE USER STEERING")
-                || raw_content.starts_with("[SPAVN FOCUS GATE")
-                || raw_content.starts_with("[Self-Correction")
-            {
+            if crate::session::is_internal_synthetic_user_message(raw_content) {
                 continue;
             }
             let clean = strip_internal_tags_for_display(raw_content);
@@ -2886,11 +2902,11 @@ fn build_composer(
         let mut cursor_r = 0usize;
         let mut cursor_x = 0usize;
         for (i, &ch) in c.chars.iter().enumerate() {
-            if i == c.cursor_pos {
-                cursor_r = lines_out.len();
-                cursor_x = cur_w;
-            }
             if ch == '\n' {
+                if i == c.cursor_pos {
+                    cursor_r = lines_out.len();
+                    cursor_x = cur_w;
+                }
                 lines_out.push(std::mem::take(&mut cur_line));
                 cur_w = 0;
                 continue;
@@ -2900,12 +2916,17 @@ fn build_composer(
                 lines_out.push(std::mem::take(&mut cur_line));
                 cur_w = 0;
             }
+            if i == c.cursor_pos {
+                cursor_r = lines_out.len();
+                cursor_x = cur_w;
+            }
             let in_sel = c.selection.is_some_and(|(s, e)| i >= s && i < e);
             if in_sel {
                 cur_line.push_str(t.surface_subtle);
                 cur_line.push(ch);
                 cur_line.push_str(RESET);
                 cur_line.push_str(t.composer_bg);
+                cur_line.push_str(t.text);
             } else {
                 cur_line.push(ch);
             }

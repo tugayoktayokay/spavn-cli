@@ -86,7 +86,12 @@ pub fn discover_skills() -> Vec<SkillEntry> {
         }
     }
 
-    list.sort_by(|a, b| a.source.cmp(b.source).then_with(|| a.name.cmp(&b.name)));
+    list.sort_by(|a, b| {
+        let rank = |s: &str| if s == "spavn" { 0u8 } else { 1u8 };
+        rank(&a.source)
+            .cmp(&rank(&b.source))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     list
 }
 
@@ -142,10 +147,20 @@ pub fn save_skill_with_description(
 }
 
 pub fn remove_custom_skill(name: &str) -> Result<(), String> {
-    let clean_name = name.trim().trim_start_matches('@');
-    let path = spavn_skills_dir().join(format!("{}.md", clean_name));
+    let raw = name.trim().trim_start_matches('@');
+    if raw.is_empty()
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains("..")
+        || !raw
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("Invalid skill name: '{}'.", raw));
+    }
+    let path = spavn_skills_dir().join(format!("{}.md", raw));
     if !path.exists() {
-        return Err(format!("~/.spavn/skills/{}.md not found.", clean_name));
+        return Err(format!("~/.spavn/skills/{}.md not found.", raw));
     }
     fs::remove_file(&path).map_err(|e| e.to_string())
 }
@@ -170,7 +185,8 @@ pub fn load_skill_content(name: &str) -> Option<(SkillEntry, String)> {
 pub fn inline_skill_tokens(user_input: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for token in user_input.split_whitespace() {
-        let Some(tag) = token.strip_prefix('@') else {
+        let trimmed = token.trim_start_matches(|c: char| matches!(c, '(' | '[' | '{' | '"' | '\'' | '`'));
+        let Some(tag) = trimmed.strip_prefix('@') else {
             continue;
         };
         let clean: String = tag
@@ -205,7 +221,12 @@ pub fn expand_inline_skills(user_input: &str) -> (String, Vec<String>) {
         if let Some((entry, content)) = load_skill_content(&name) {
             if !activated.contains(&entry.name) {
                 activated.push(entry.name.clone());
-                let capped: String = content.chars().take(2_000).collect();
+                let capped = if content.chars().count() > 2_000 {
+                    let head: String = content.chars().take(2_000).collect();
+                    format!("{}\n… [skill truncated at 2000 chars]", head)
+                } else {
+                    content
+                };
                 extra_blocks.push_str(&format!(
                     "\n\n<active_skill name=\"{}\" path=\"{}\">\n{}\n</active_skill>",
                     entry.name,
@@ -312,5 +333,18 @@ mod tests {
             inline_skill_tokens("@gog_validate"),
             vec!["gog_validate".to_string()]
         );
+        // Wrapped tokens in parens, quotes, or backticks still activate.
+        assert_eq!(
+            inline_skill_tokens("(@vitest) \"@rust\" `@telya`"),
+            vec!["vitest".to_string(), "rust".to_string(), "telya".to_string()]
+        );
+    }
+
+    #[test]
+    fn remove_custom_skill_rejects_path_traversal() {
+        assert!(remove_custom_skill("../../etc/passwd").is_err());
+        assert!(remove_custom_skill("a/b").is_err());
+        assert!(remove_custom_skill("..").is_err());
+        assert!(remove_custom_skill("").is_err());
     }
 }
