@@ -9,13 +9,13 @@ pub(crate) fn reset_dock_frame_cache() {
     }
 }
 
-/// Switches the controlling tty to non-canonical, no-echo mode with the given read timeout.
+/// Switches the controlling tty to non-canonical, no-echo, no-ECHOCTL mode with the given read timeout.
 ///
 /// Callers must own a `TermiosGuard` built from the *original* termios so the tty is
 /// always restored, including on panic or early return.
 pub(crate) fn enter_raw_mode(orig_termios: &Termios, vtime: u8) {
     let mut raw = *orig_termios;
-    raw.c_lflag &= !(ICANON | ECHO);
+    raw.c_lflag &= !(ICANON | ECHO | ECHOCTL);
     raw.c_cc[VMIN_IDX] = 0;
     raw.c_cc[VTIME_IDX] = vtime;
     unsafe {
@@ -236,17 +236,34 @@ pub(crate) const ICANON: TcFlag = 0x0000_0100;
 pub(crate) const ICANON: TcFlag = 0x0000_0002;
 
 pub(crate) const ECHO: TcFlag = 0x0000_0008;
+#[cfg(target_os = "macos")]
+pub(crate) const ECHOCTL: TcFlag = 0x0000_0040;
+#[cfg(not(target_os = "macos"))]
+pub(crate) const ECHOCTL: TcFlag = 0x0000_0200;
 pub(crate) const TCSANOW: i32 = 0;
 
 /// Restores the saved termios on drop, so a missed return path or a panic never leaves the tty raw.
+///
+/// While Full-Screen mode is active, keeps `ICANON | ECHO | ECHOCTL` disabled and preserves
+/// bracketed paste so mouse wheel events arriving between `LiveSpinner` / composer / modal
+/// transitions can never be echoed by the PTY kernel as `^[[<65;65;18M` over the viewport.
 pub(crate) struct TermiosGuard(pub(crate) Termios);
 
 impl Drop for TermiosGuard {
     fn drop(&mut self) {
-        unsafe {
-            tcsetattr(0, TCSANOW, &self.0);
+        if super::fullscreen::is_fullscreen_active() {
+            let mut raw = self.0;
+            raw.c_lflag &= !(ICANON | ECHO | ECHOCTL);
+            unsafe {
+                tcsetattr(0, TCSANOW, &raw);
+            }
+            print!("\x1b[?7h\x1b[?25h");
+        } else {
+            unsafe {
+                tcsetattr(0, TCSANOW, &self.0);
+            }
+            print!("\x1b[?2004l\x1b[?7h\x1b[?25h");
         }
-        print!("\x1b[?2004l\x1b[?7h\x1b[?25h");
         let _ = io::stdout().flush();
     }
 }

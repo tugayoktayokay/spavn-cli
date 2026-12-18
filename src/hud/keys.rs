@@ -10,6 +10,7 @@
 
 use std::io;
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 /// A navigation key recognised inside a raw read buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,18 +48,47 @@ pub(crate) enum PickerRead {
     Eof,
 }
 
+/// Maximum lifetime of an incomplete escape tail in `SHARED_PENDING_ESC`.
+/// Real split terminal sequences arrive within a few milliseconds (even over SSH/tmux well
+/// under 150ms); expiring older fragments guarantees a stray `\x1b[` / `\x1b]` / `\x1b_` can
+/// never wedge the keyboard and swallow subsequent typed text.
+const PENDING_ESC_TTL: Duration = Duration::from_millis(150);
+
+struct PendingEsc {
+    bytes: Vec<u8>,
+    saved_at: Option<Instant>,
+    taken_at: Option<Instant>,
+}
+
 /// Shared carry-over buffer for split escape / mouse / OSC / UTF-8 tails across `read()`
 /// boundaries AND across `LiveSpinner` <-> `read_bottom_dock_input` <-> modal handoffs.
-static SHARED_PENDING_ESC: LazyLock<Mutex<Vec<u8>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static SHARED_PENDING_ESC: LazyLock<Mutex<PendingEsc>> = LazyLock::new(|| {
+    Mutex::new(PendingEsc {
+        bytes: Vec::new(),
+        saved_at: None,
+        taken_at: None,
+    })
+});
 
 pub(crate) fn take_shared_pending_esc(dst: &mut [u8]) -> usize {
     if let Ok(mut slot) = SHARED_PENDING_ESC.lock() {
-        let take = slot.len().min(128).min(dst.len());
+        let expired = slot
+            .saved_at
+            .is_some_and(|ts| ts.elapsed() > PENDING_ESC_TTL);
+        if expired {
+            slot.bytes.clear();
+            slot.saved_at = None;
+            slot.taken_at = None;
+            return 0;
+        }
+        let take = slot.bytes.len().min(128).min(dst.len());
         if take > 0 {
-            dst[..take].copy_from_slice(&slot[..take]);
-            slot.clear();
+            dst[..take].copy_from_slice(&slot.bytes[..take]);
+            slot.bytes.clear();
+            slot.taken_at = slot.saved_at.take();
             return take;
         }
+        slot.taken_at = None;
     }
     0
 }
@@ -68,9 +98,48 @@ pub(crate) fn save_shared_pending_esc(bytes: &[u8]) {
         return;
     }
     if let Ok(mut slot) = SHARED_PENDING_ESC.lock() {
-        slot.clear();
+        let ts = slot.taken_at.take().unwrap_or_else(Instant::now);
+        if ts.elapsed() > PENDING_ESC_TTL {
+            slot.bytes.clear();
+            slot.saved_at = None;
+            return;
+        }
+        slot.bytes.clear();
         let keep = bytes.len().min(128);
-        slot.extend_from_slice(&bytes[..keep]);
+        slot.bytes.extend_from_slice(&bytes[..keep]);
+        slot.saved_at = Some(ts);
+    }
+}
+
+/// Re-saves unchanged carry-over bytes across an empty `read()` tick without extending the TTL.
+pub(crate) fn requeue_shared_pending_esc(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Ok(mut slot) = SHARED_PENDING_ESC.lock() {
+        let Some(ts) = slot.taken_at.take() else {
+            return;
+        };
+        if ts.elapsed() > PENDING_ESC_TTL {
+            slot.bytes.clear();
+            slot.saved_at = None;
+            return;
+        }
+        slot.bytes.clear();
+        let keep = bytes.len().min(128);
+        slot.bytes.extend_from_slice(&bytes[..keep]);
+        slot.saved_at = Some(ts);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_shared_pending_esc_for_test(bytes: &[u8], age: Duration) {
+    if let Ok(mut slot) = SHARED_PENDING_ESC.lock() {
+        slot.bytes.clear();
+        slot.bytes.extend_from_slice(bytes);
+        let ts = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+        slot.saved_at = if bytes.is_empty() { None } else { Some(ts) };
+        slot.taken_at = None;
     }
 }
 
@@ -491,7 +560,7 @@ pub(crate) fn read_picker_events(kbuf: &mut [u8], timeout_ms: i32) -> PickerRead
     }
     if n_read < 0 {
         if carry > 0 {
-            save_shared_pending_esc(&kbuf[..carry]);
+            requeue_shared_pending_esc(&kbuf[..carry]);
         }
         let err = io::Error::last_os_error();
         return if err.kind() == io::ErrorKind::Interrupted
@@ -655,5 +724,23 @@ mod tests {
         let (evs, pend) = parse_picker_events(b"[<65;42;12M<64;10;5mqwen");
         assert_eq!(evs, vec![PickerEvent::Text("qwen".to_string())]);
         assert!(pend.is_empty());
+    }
+
+    #[test]
+    fn shared_pending_esc_expires_after_ttl_so_stale_osc_cannot_eat_typing() {
+        let mut dst = [0u8; 64];
+        reset_shared_pending_esc_for_test(b"\x1b]", Duration::from_millis(10));
+        assert_eq!(take_shared_pending_esc(&mut dst), 2);
+        assert_eq!(&dst[..2], b"\x1b]");
+        // Requeue preserves the original timestamp instead of resetting TTL.
+        requeue_shared_pending_esc(b"\x1b]");
+        assert_eq!(take_shared_pending_esc(&mut dst), 2);
+
+        // Already-expired tail is dropped immediately on take.
+        reset_shared_pending_esc_for_test(b"\x1b]1337;half", Duration::from_millis(200));
+        assert_eq!(take_shared_pending_esc(&mut dst), 0);
+
+        // Clear for subsequent tests.
+        reset_shared_pending_esc_for_test(b"", Duration::ZERO);
     }
 }

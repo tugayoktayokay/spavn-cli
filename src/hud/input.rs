@@ -1,7 +1,8 @@
 use super::edit::{delete_word_backward, jump_left, jump_right, selection_range};
 use super::keys::{
     coalesce_escape_continuation, consume_escape_sequence, is_incomplete_escape_tail,
-    match_orphaned_sgr_mouse_fragment, save_shared_pending_esc, take_shared_pending_esc,
+    match_orphaned_sgr_mouse_fragment, requeue_shared_pending_esc, save_shared_pending_esc,
+    take_shared_pending_esc,
 };
 use super::*;
 
@@ -303,14 +304,14 @@ pub fn read_bottom_dock_input(
         };
         let n = if n_read == 0 {
             if carry > 0 {
-                // Keep the partial CSI across one more tick instead of discarding it and letting
-                // the trailing bytes (e.g. `3M`) leak as plain text on the next read.
-                save_shared_pending_esc(&kbuf[..carry]);
+                // Keep the partial CSI across ticks until its TTL expires instead of discarding
+                // immediately or extending the TTL indefinitely.
+                requeue_shared_pending_esc(&kbuf[..carry]);
             }
             continue;
         } else if n_read < 0 {
             if carry > 0 {
-                save_shared_pending_esc(&kbuf[..carry]);
+                requeue_shared_pending_esc(&kbuf[..carry]);
             }
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
@@ -1190,7 +1191,7 @@ impl LiveSpinner {
                         )
                     };
                     if n_read <= 0 && carry > 0 {
-                        save_shared_pending_esc(&kbuf[..carry]);
+                        requeue_shared_pending_esc(&kbuf[..carry]);
                     }
                     if n_read > 0 {
                         let n =
@@ -2115,9 +2116,10 @@ fn edit_composer_in_external_editor(initial: &str, orig_termios: &Termios) -> Op
     let _ = io::stdout().flush();
     if was_fullscreen {
         super::fullscreen::leave_fullscreen();
-    }
-    unsafe {
-        tcsetattr(0, TCSANOW, orig_termios);
+    } else {
+        unsafe {
+            tcsetattr(0, TCSANOW, orig_termios);
+        }
     }
 
     let status = std::process::Command::new(prog)

@@ -11,7 +11,7 @@ pub(crate) fn prompt_inline_line(prompt_label: &str) -> Option<String> {
     print!("{}{}{}: {}", CYAN, BOLD, prompt_label, RESET);
     let _ = io::stdout().flush();
     let mut line = String::new();
-    let read_res = io::stdin().read_line(&mut line).ok();
+    let read_res = super::fullscreen::with_cooked_termios(|| io::stdin().read_line(&mut line).ok());
     if is_fs {
         super::fullscreen::resume_mouse_tracking();
         super::fullscreen::invalidate_screen_diff();

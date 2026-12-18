@@ -457,9 +457,68 @@ pub(crate) fn suspend_mouse_tracking() {
 /// Restores SGR mouse/paste reporting after a Full-Screen modal or picker exits.
 pub(crate) fn resume_mouse_tracking() {
     if is_fullscreen_active() {
+        engage_fullscreen_termios();
         print!("{}{}", mouse_on_seq(), PASTE_ON);
         let _ = io::stdout().flush();
     }
+}
+
+/// Original termios captured on `enter_fullscreen()` and restored on `leave_fullscreen()`.
+/// Holding `-ICANON -ECHO -ECHOCTL` continuously for the entire fullscreen session prevents
+/// the PTY kernel from ever echoing SGR mouse packets as `^[[<65;65;18M` between
+/// `read_bottom_dock_input`, `LiveSpinner`, and modal/tool transitions.
+static FS_ORIG_TERMIOS: LazyLock<Mutex<Option<crate::hud::dock::Termios>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn engage_fullscreen_termios() {
+    #[cfg(not(test))]
+    {
+        let mut orig = crate::hud::dock::empty_termios();
+        if unsafe { crate::hud::dock::tcgetattr(0, &mut orig) == 0 } {
+            if let Ok(mut slot) = FS_ORIG_TERMIOS.lock() {
+                if slot.is_none() {
+                    *slot = Some(orig);
+                }
+            }
+            crate::hud::dock::enter_raw_mode(&orig, 0);
+        }
+    }
+}
+
+fn restore_fullscreen_termios() {
+    #[cfg(not(test))]
+    {
+        if let Ok(mut slot) = FS_ORIG_TERMIOS.lock() {
+            if let Some(orig) = slot.take() {
+                unsafe {
+                    crate::hud::dock::tcsetattr(0, crate::hud::dock::TCSANOW, &orig);
+                }
+            }
+        }
+    }
+}
+
+/// Temporarily restores the user's cooked/echo termios for canonical line prompts
+/// (`read_line`) while mouse tracking is suspended, then re-engages fullscreen raw mode.
+pub(crate) fn with_cooked_termios<T>(f: impl FnOnce() -> T) -> T {
+    if !is_fullscreen_active() {
+        return f();
+    }
+    let saved = FS_ORIG_TERMIOS.lock().ok().and_then(|s| *s);
+    if let Some(orig) = saved {
+        unsafe {
+            crate::hud::dock::tcsetattr(0, crate::hud::dock::TCSANOW, &orig);
+        }
+    }
+    let res = f();
+    if is_fullscreen_active() {
+        if let Some(orig) = saved {
+            crate::hud::dock::enter_raw_mode(&orig, 0);
+        } else {
+            engage_fullscreen_termios();
+        }
+    }
+    res
 }
 
 /// Enters the full-screen alternate screen buffer with SGR mouse scroll & bracketed paste.
@@ -467,6 +526,7 @@ pub fn enter_fullscreen() {
     if FULLSCREEN_ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
+    engage_fullscreen_termios();
     invalidate_screen_diff();
     print!(
         "{}{}{}\x1b[r\x1b[2J\x1b[3J\x1b[H",
@@ -488,6 +548,7 @@ pub fn leave_fullscreen() {
         MOUSE_OFF, PASTE_OFF, RESET, ALT_LEAVE
     );
     let _ = io::stdout().flush();
+    restore_fullscreen_termios();
 }
 
 /// RAII guard guaranteeing the terminal leaves full-screen mode on normal return or panic.
