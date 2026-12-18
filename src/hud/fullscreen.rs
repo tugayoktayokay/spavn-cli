@@ -3064,7 +3064,7 @@ mod tests {
 
         // Real-world URLs with query `&` and percent-encoding `%` must be allowed for direct open.
         assert!(is_safe_direct_open_url(
-            "https://www.mediamarkt.com.tr/tr/search.html?query=macbook%20pro&sort=price"
+            "https://example.com/search?query=laptop%20pro&sort=price"
         ));
         assert!(is_safe_direct_open_url("file:///Users/me/app.rs"));
         assert!(!is_safe_direct_open_url("javascript:alert(1)"));
