@@ -608,9 +608,23 @@ impl BrowserSession {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn kill(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    /// Closes the bridge gracefully so its `rl.on("close")` cleanup kills the headless Chrome
+    /// it spawned. A bare SIGKILL skips that handler and orphans an invisible Chrome that then
+    /// swallows every `open <url>` LaunchServices routes to the same bundle id.
+    fn kill(self) {
+        let Self {
+            mut child, stdin, ..
+        } = self;
+        drop(stdin);
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        while std::time::Instant::now() < deadline {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 

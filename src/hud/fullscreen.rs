@@ -834,25 +834,29 @@ pub fn open_link_at_click(col: usize, row: usize) -> bool {
         return false;
     }
     let launched = {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            Command::new("open")
+            let opener = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            match Command::new(opener)
                 .arg(trimmed)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .is_ok()
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Command::new("xdg-open")
-                .arg(trimmed)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .is_ok()
+            {
+                Ok(mut child) => {
+                    // Reap the opener so repeated clicks never pile up <defunct> zombies.
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    true
+                }
+                Err(_) => false,
+            }
         }
         #[cfg(target_os = "windows")]
         {
