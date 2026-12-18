@@ -94,6 +94,9 @@ struct ScreenDiff {
 
 static SCREEN_DIFF: LazyLock<Mutex<ScreenDiff>> =
     LazyLock::new(|| Mutex::new(ScreenDiff::default()));
+/// Clickable OSC 8 hyperlinks `(row_1based, col_start_1based, col_end_1based, url)` on the last painted frame.
+static LAST_FRAME_LINKS: LazyLock<Mutex<Vec<(usize, usize, usize, String)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// Cached git status (`branch`, `dirty_count`) refreshed at most every 5 seconds.
 static GIT_INFO_CACHE: LazyLock<Mutex<Option<(String, Instant, String, usize)>>> =
@@ -530,6 +533,128 @@ pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
         }
         _ => false,
     }
+}
+
+/// Scans a rendered ANSI row for OSC 8 hyperlinks (`\x1b]8;params;url\x07...\x1b]8;;\x07`)
+/// and returns `(col_start_1based, col_end_1based, url)` spans in terminal cells.
+fn extract_osc8_links_in_row(line: &str) -> Vec<(usize, usize, String)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut col = 1usize;
+    let mut active_url: Option<(usize, String)> = None;
+    let mut out = Vec::new();
+    while i < len {
+        if bytes[i] == 0x1b && i + 1 < len {
+            if bytes[i + 1] == b'[' {
+                i += 2;
+                while i < len && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+                continue;
+            } else if bytes[i + 1] == b']' {
+                let start = i + 2;
+                let mut end = start;
+                let mut term_len = 0usize;
+                while end < len {
+                    if bytes[end] == 0x07 {
+                        term_len = 1;
+                        break;
+                    }
+                    if bytes[end] == 0x1b && end + 1 < len && bytes[end + 1] == b'\\' {
+                        term_len = 2;
+                        break;
+                    }
+                    end += 1;
+                }
+                if term_len > 0 {
+                    if let Ok(osc) = std::str::from_utf8(&bytes[start..end]) {
+                        if let Some(rest) = osc.strip_prefix("8;") {
+                            if let Some((_, url)) = rest.split_once(';') {
+                                if url.is_empty() {
+                                    if let Some((start_col, u)) = active_url.take() {
+                                        if col > start_col {
+                                            out.push((start_col, col - 1, u));
+                                        }
+                                    }
+                                } else {
+                                    if let Some((start_col, u)) = active_url.take() {
+                                        if col > start_col {
+                                            out.push((start_col, col - 1, u));
+                                        }
+                                    }
+                                    active_url = Some((col, url.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    i = end + term_len;
+                    continue;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            col += crate::ansi::char_display_width(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if let Some((start_col, u)) = active_url {
+        if col > start_col {
+            out.push((start_col, col - 1, u));
+        }
+    }
+    out
+}
+
+/// Opens the OSC 8 hyperlink under 1-based `(col, row)` in the system browser/handler.
+/// Returns `true` if a link was hit and launched.
+pub fn open_link_at_click(col: usize, row: usize) -> bool {
+    let hit = LAST_FRAME_LINKS.lock().ok().and_then(|links| {
+        links
+            .iter()
+            .find(|(r, c0, c1, _)| *r == row && col >= *c0 && col <= *c1)
+            .map(|(_, _, _, u)| u.clone())
+    });
+    let Some(url) = hit else {
+        return false;
+    };
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("file://"))
+    {
+        return false;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        crate::hud::pickers::open_url_in_browser(trimmed);
+    } else {
+        #[cfg(target_os = "macos")]
+        let _ = Command::new("open")
+            .arg(trimmed)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        #[cfg(target_os = "linux")]
+        let _ = Command::new("xdg-open")
+            .arg(trimmed)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    push_toast(&format!(
+        "🔗 {}",
+        crate::config::tr_en("Bağlantı açıldı", "Opened link")
+    ));
+    true
 }
 
 /// Parses an SGR mouse wheel sequence (`\x1b[<btn;col;rowM` or `m`) at the start of `rem`.
@@ -1930,6 +2055,19 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
     // Overlay any active floating toast notification in the top-right corner below Top Bar.
     overlay_toast_on_frame(&mut frame, cols, top_h);
 
+    // Index clickable OSC 8 hyperlinks on this frame so LeftClick opens them directly even while
+    // mouse reporting is active in Ghostty / iTerm2 / Kitty.
+    if let Ok(mut links) = LAST_FRAME_LINKS.lock() {
+        links.clear();
+        for (r_idx, row_line) in frame.iter().enumerate() {
+            if row_line.contains("\x1b]8;") {
+                for (c0, c1, url) in extract_osc8_links_in_row(row_line) {
+                    links.push((r_idx + 1, c0, c1, url));
+                }
+            }
+        }
+    }
+
     // Emit row-level differential frame inside DEC synchronized output.
     let cursor_abs_row = (composer_start_row + cursor_rel_row + 1).min(rows);
     let cursor_abs_col = cursor_col.clamp(1, cols);
@@ -2688,5 +2826,16 @@ mod tests {
             row: 3
         }));
         SCROLLBAR_COL.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn extract_osc8_links_maps_exact_column_spans() {
+        let row = format!(
+            "  see {} now",
+            crate::ansi::osc8_link("https://spavn.dev/docs", "docs")
+        );
+        let spans = extract_osc8_links_in_row(&row);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0], (7, 10, "https://spavn.dev/docs".to_string()));
     }
 }

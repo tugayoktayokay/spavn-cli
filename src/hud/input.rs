@@ -410,6 +410,8 @@ pub fn read_bottom_dock_input(
                                     {
                                         super::fullscreen::scroll_to_bottom();
                                         needs_redraw = true;
+                                    } else if super::fullscreen::open_link_at_click(col, row) {
+                                        needs_redraw = true;
                                     }
                                 }
                             }
@@ -1214,6 +1216,8 @@ impl LiveSpinner {
                                                                     > 0
                                                             {
                                                                 super::fullscreen::scroll_to_bottom();
+                                                            } else {
+                                                                let _ = super::fullscreen::open_link_at_click(col, row);
                                                             }
                                                         }
                                                     }
