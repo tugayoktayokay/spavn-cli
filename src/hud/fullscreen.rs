@@ -37,9 +37,9 @@ const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 const PASTE_ON: &str = "\x1b[?2004h";
 const PASTE_OFF: &str = "\x1b[?2004l";
 
-/// Minimum terminal width to auto-display the right telemetry sidebar.
-pub const SIDEBAR_MIN_COLS: usize = 98;
-/// Fixed width of the right telemetry sidebar when open.
+/// Minimum terminal width to display the right telemetry sidebar (`Ctrl+B`).
+pub const SIDEBAR_MIN_COLS: usize = 78;
+/// Default width of the right telemetry sidebar when open.
 pub const SIDEBAR_WIDTH: usize = 32;
 
 static FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1748,7 +1748,15 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
     let t = theme();
 
     let sidebar_open = is_sidebar_enabled() && cols >= SIDEBAR_MIN_COLS;
-    let sidebar_w = if sidebar_open { SIDEBAR_WIDTH } else { 0 };
+    let sidebar_w = if sidebar_open {
+        if cols >= 108 {
+            SIDEBAR_WIDTH
+        } else {
+            26
+        }
+    } else {
+        0
+    };
     let main_w = if sidebar_open {
         cols.saturating_sub(sidebar_w + 1).max(24)
     } else {

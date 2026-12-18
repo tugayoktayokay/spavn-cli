@@ -819,7 +819,15 @@ pub fn read_bottom_dock_input(
                 }
                 2 => {
                     if super::fullscreen::is_fullscreen_active() {
-                        let _ = super::fullscreen::toggle_sidebar();
+                        let (_, cur_cols) = term_size();
+                        if cur_cols < super::fullscreen::SIDEBAR_MIN_COLS {
+                            super::fullscreen::push_toast(tr_en(
+                                "Sağ panel için pencereyi biraz genişletin",
+                                "Widen window slightly for telemetry sidebar",
+                            ));
+                        } else {
+                            let _ = super::fullscreen::toggle_sidebar();
+                        }
                         needs_redraw = true;
                     } else {
                         sel_anchor = None;
@@ -1573,6 +1581,20 @@ impl LiveSpinner {
                                         1 => {
                                             state.typing_sel_anchor = None;
                                             state.typing_cursor = 0;
+                                            bi += 1;
+                                        }
+                                        2 => {
+                                            if super::fullscreen::is_fullscreen_active() {
+                                                let (_, cur_cols) = term_size();
+                                                if cur_cols < super::fullscreen::SIDEBAR_MIN_COLS {
+                                                    super::fullscreen::push_toast(tr_en(
+                                                        "Sağ panel için pencereyi biraz genişletin",
+                                                        "Widen window slightly for telemetry sidebar",
+                                                    ));
+                                                } else {
+                                                    let _ = super::fullscreen::toggle_sidebar();
+                                                }
+                                            }
                                             bi += 1;
                                         }
                                         5 => {
