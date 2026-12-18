@@ -471,6 +471,14 @@ fn jump_scroll_to_viewport_row(row: usize) {
     SCROLL_OFFSET.store(target_off.min(max_off), Ordering::Relaxed);
 }
 
+fn set_pointer_shape(shape: &str) {
+    // OSC 22 pointer shape (supported by Kitty, Ghostty, WezTerm, Foot; safely ignored by others).
+    if is_fullscreen_active() {
+        print!("\x1b]22;{}\x07", shape);
+        let _ = io::stdout().flush();
+    }
+}
+
 /// Handles click-to-jump and click-and-drag on the right-edge scrollbar.
 /// Returns `true` if the event was consumed by the scrollbar (caller should redraw).
 pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
@@ -485,6 +493,7 @@ pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
                 && row < 3 + body_h
             {
                 SCROLLBAR_DRAGGING.store(true, Ordering::Relaxed);
+                set_pointer_shape("grabbing");
                 jump_scroll_to_viewport_row(row);
                 return true;
             }
@@ -497,7 +506,13 @@ pub fn handle_scrollbar_mouse(ev: SgrMouseEvent) -> bool {
             }
             false
         }
-        SgrMouseEvent::LeftRelease => SCROLLBAR_DRAGGING.swap(false, Ordering::Relaxed),
+        SgrMouseEvent::LeftRelease => {
+            let was = SCROLLBAR_DRAGGING.swap(false, Ordering::Relaxed);
+            if was {
+                set_pointer_shape("default");
+            }
+            was
+        }
         _ => false,
     }
 }
@@ -1796,8 +1811,13 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
             let line = slice.get(r).map(String::as_str).unwrap_or("");
             let fitted = fit_width(line, text_w, "");
             if show_bar {
+                let dragging = SCROLLBAR_DRAGGING.load(Ordering::Relaxed);
                 let bar_ch = if r >= thumb_top && r < thumb_top + thumb_h {
-                    format!("{}┃{}", t.accent_soft, RESET)
+                    if dragging {
+                        format!("{}█{}", t.accent, RESET)
+                    } else {
+                        format!("{}┃{}", t.accent_soft, RESET)
+                    }
                 } else {
                     format!("{}│{}", t.subtle, RESET)
                 };
@@ -1853,7 +1873,15 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
     // Emit row-level differential frame inside DEC synchronized output.
     let cursor_abs_row = (composer_start_row + cursor_rel_row + 1).min(rows);
     let cursor_abs_col = cursor_col.clamp(1, cols);
-    emit_diff_frame(&frame, rows, cols, cursor_abs_row, cursor_abs_col, true);
+    let show_cursor = !SCROLLBAR_DRAGGING.load(Ordering::Relaxed);
+    emit_diff_frame(
+        &frame,
+        rows,
+        cols,
+        cursor_abs_row,
+        cursor_abs_col,
+        show_cursor,
+    );
 }
 
 fn overlay_toast_on_frame(frame: &mut [String], cols: usize, top_h: usize) {
