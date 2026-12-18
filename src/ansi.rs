@@ -68,8 +68,9 @@ pub(crate) fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) 
                     break;
                 }
             }
-        } else if next_c == ']' {
-            // OSC sequence (\x1b]...\x07 or \x1b]...\x1b\\): zero printable width.
+        } else if matches!(next_c, ']' | '_' | 'P' | '^' | 'X') {
+            // OSC/APC/DCS/PM/SOS sequences (e.g. OSC 8 links, Kitty graphics `\x1b_G...\x1b\\`):
+            // zero printable width until ST (`\x1b\\`) or BEL (`\x07`).
             chars.next();
             while let Some(c) = chars.next() {
                 if c == '\x07' {
@@ -376,7 +377,8 @@ pub fn truncate_ansi_to_width(s: &str, max_cols: usize) -> (String, usize) {
                             break;
                         }
                     }
-                } else if next_c == ']' {
+                } else if matches!(next_c, ']' | '_' | 'P' | '^' | 'X') {
+                    let is_osc = next_c == ']';
                     if let Some(c) = chars.next() {
                         out.push(c);
                     }
@@ -392,11 +394,15 @@ pub fn truncate_ansi_to_width(s: &str, max_cols: usize) -> (String, usize) {
                             }
                             break;
                         }
-                        osc_body.push(c);
+                        if is_osc {
+                            osc_body.push(c);
+                        }
                     }
-                    if let Some(rest) = osc_body.strip_prefix("8;") {
-                        if let Some((_, uri)) = rest.split_once(';') {
-                            in_osc8 = !uri.is_empty();
+                    if is_osc {
+                        if let Some(rest) = osc_body.strip_prefix("8;") {
+                            if let Some((_, uri)) = rest.split_once(';') {
+                                in_osc8 = !uri.is_empty();
+                            }
                         }
                     }
                 } else if let Some(c) = chars.next() {
@@ -860,5 +866,20 @@ mod tests {
         let (osc2, sgr2) = trailing_ansi_state(&closed);
         assert_eq!(osc2, None);
         assert_eq!(sgr2, "");
+    }
+
+    #[test]
+    fn kitty_graphics_apc_and_dcs_have_zero_width_and_survive_truncation() {
+        let payload = "A".repeat(256);
+        let kitty = format!(
+            "\x1b7\x1b[11A  \x1b_Ga=T,f=100,c=54,r=12,C=1,q=2,m=1;{}\x1b\\\x1b_Gm=0;BBBB\x1b\\\x1b8",
+            payload
+        );
+        assert_eq!(visible_width(&kitty), 2);
+        let (out, used) = truncate_ansi_to_width(&kitty, 40);
+        assert_eq!(used, 2);
+        assert!(out.contains(&format!("m=1;{}\x1b\\", payload)));
+        assert!(out.contains("\x1b_Gm=0;BBBB\x1b\\"));
+        assert!(out.contains("\x1b8"));
     }
 }

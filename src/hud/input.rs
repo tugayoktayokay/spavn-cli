@@ -1,116 +1,13 @@
 use super::edit::{delete_word_backward, jump_left, jump_right, selection_range};
+use super::keys::{
+    coalesce_escape_continuation, consume_escape_sequence, is_incomplete_escape_tail,
+    match_orphaned_sgr_mouse_fragment, save_shared_pending_esc, take_shared_pending_esc,
+};
 use super::*;
 
 /// Set when the terminal is resized while `LiveSpinner` owns the screen in inline mode, so the
 /// next `read_bottom_dock_input` immediately reflows the viewport to the new width.
 static RESIZED_DURING_SPINNER: AtomicBool = AtomicBool::new(false);
-
-/// Shared carry-over buffer for split escape / SGR mouse sequences across `read()` boundaries
-/// AND across `LiveSpinner` <-> `read_bottom_dock_input` handoffs so trailing fragments like `3M`
-/// can never leak into the composer.
-static SHARED_PENDING_ESC: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
-
-fn take_shared_pending_esc(dst: &mut [u8]) -> usize {
-    if let Ok(mut slot) = SHARED_PENDING_ESC.lock() {
-        let take = slot.len().min(64).min(dst.len());
-        if take > 0 {
-            dst[..take].copy_from_slice(&slot[..take]);
-            slot.clear();
-            return take;
-        }
-    }
-    0
-}
-
-fn save_shared_pending_esc(bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    if let Ok(mut slot) = SHARED_PENDING_ESC.lock() {
-        slot.clear();
-        let keep = bytes.len().min(64);
-        slot.extend_from_slice(&bytes[..keep]);
-    }
-}
-
-/// Polls stdin (`fd=0`) up to `timeout_ms` to coalesce split escape/SGR mouse tails that arrive
-/// milliseconds after `\x1b` or `\x1b[<...`.
-#[cfg(unix)]
-fn coalesce_escape_continuation(kbuf: &mut [u8], mut n: usize, timeout_ms: i32) -> usize {
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
-    extern "C" {
-        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
-    }
-    const POLLIN: i16 = 0x0001;
-    for _ in 0..4 {
-        if n >= kbuf.len() {
-            break;
-        }
-        // Only wait when the buffer ends in an incomplete ESC/CSI sequence.
-        let tail_start = kbuf[..n].iter().rposition(|&b| b == 27);
-        let Some(esc_pos) = tail_start else {
-            break;
-        };
-        if !is_incomplete_escape_tail(&kbuf[esc_pos..n]) {
-            break;
-        }
-        let mut pfd = PollFd {
-            fd: 0,
-            events: POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { poll(&mut pfd, 1, timeout_ms) };
-        if ready <= 0 || (pfd.revents & POLLIN) == 0 {
-            break;
-        }
-        let extra = unsafe {
-            read(
-                0,
-                kbuf[n..].as_mut_ptr() as *mut std::ffi::c_void,
-                kbuf.len() - n,
-            )
-        };
-        if extra <= 0 {
-            break;
-        }
-        n += extra as usize;
-    }
-    n
-}
-
-#[cfg(not(unix))]
-fn coalesce_escape_continuation(_kbuf: &mut [u8], n: usize, _timeout_ms: i32) -> usize {
-    n
-}
-
-/// Returns `true` when `rem` (starting with `0x1b` ESC) is an incomplete escape / CSI / SGR-mouse
-/// sequence split across two `read()` calls (e.g. `\x1b[`, `\x1b[<65;50;1`). Holding it in a
-/// carry-over buffer until the next `read()` prevents split SGR mouse fragments like `<65;50;13M`
-/// from leaking into the composer as literal typed characters.
-pub(crate) fn is_incomplete_escape_tail(rem: &[u8]) -> bool {
-    if rem.is_empty() || rem[0] != 27 {
-        return false;
-    }
-    if rem.len() == 1 {
-        return true;
-    }
-    match rem[1] {
-        b'[' => {
-            if rem.len() >= 32 {
-                return false;
-            }
-            !rem[2..].iter().any(|&c| (b'@'..=b'~').contains(&c))
-        }
-        b'O' => rem.len() < 3,
-        _ => false,
-    }
-}
 
 fn erase_inline_dock(prev_top_w: Option<usize>, _prev_cursor_col: usize) {
     if super::fullscreen::is_fullscreen_active() {
@@ -436,7 +333,7 @@ pub fn read_bottom_dock_input(
                 borrow_paint_pending = false;
                 full_resize_pending = true;
             }
-            let total = coalesce_escape_continuation(&mut kbuf, carry + n_read as usize, 15);
+            let total = coalesce_escape_continuation(&mut kbuf, carry + n_read as usize, 30);
             last_input_at = Instant::now();
             needs_redraw = true;
             total
@@ -463,6 +360,14 @@ pub fn read_bottom_dock_input(
                 if is_incomplete_escape_tail(rem) && (rem.len() > 1 || idx > 1) {
                     save_shared_pending_esc(rem);
                     break;
+                }
+                if matches!(rem.get(1), Some(b']' | b'P' | b'_' | b'X' | b'^')) {
+                    idx += consume_escape_sequence(rem) - 1;
+                    continue;
+                }
+                if rem.starts_with(b"\x1b[M") {
+                    idx += 6usize.min(rem.len()) - 1;
+                    continue;
                 }
                 // Shift+Enter / Alt+Enter newline sequences across Ghostty, Kitty, WezTerm, iTerm2, VS Code:
                 // `\x1b\r`, `\x1b\n`, `\x1b[13;2u` (Kitty/CSI u), `\x1b[27;2;13~` (xterm modifyOtherKeys).
@@ -765,10 +670,8 @@ pub fn read_bottom_dock_input(
                             sel_anchor = None;
                             cursor_pos = chars.len();
                         }
-                        b'3' => {
-                            if idx < n && kbuf[idx] == b'~' {
-                                idx += 1;
-                            }
+                        b'3' if idx < n && kbuf[idx] == b'~' => {
+                            idx += 1;
                             if let Some(a) = sel_anchor.take() {
                                 let s = a.min(cursor_pos);
                                 let e = a.max(cursor_pos);
@@ -786,10 +689,8 @@ pub fn read_bottom_dock_input(
                                 chars.remove(cursor_pos);
                             }
                         }
-                        b'1' | b'7' => {
-                            if idx < n && kbuf[idx] == b'~' {
-                                idx += 1;
-                            }
+                        b'1' | b'7' if idx < n && kbuf[idx] == b'~' => {
+                            idx += 1;
                             if super::fullscreen::is_fullscreen_active() && chars.is_empty() {
                                 super::fullscreen::scroll_to_top();
                                 needs_redraw = true;
@@ -798,10 +699,8 @@ pub fn read_bottom_dock_input(
                                 cursor_pos = 0;
                             }
                         }
-                        b'4' | b'8' => {
-                            if idx < n && kbuf[idx] == b'~' {
-                                idx += 1;
-                            }
+                        b'4' | b'8' if idx < n && kbuf[idx] == b'~' => {
+                            idx += 1;
                             if super::fullscreen::is_fullscreen_active() && chars.is_empty() {
                                 super::fullscreen::scroll_to_bottom();
                                 needs_redraw = true;
@@ -820,7 +719,14 @@ pub fn read_bottom_dock_input(
                 continue;
             }
 
-            // Also strip any orphaned `[200~` or `[201~` if ESC was read in a prior chunk
+            // Also strip any orphaned `[200~` / `[201~` or SGR mouse fragment (`[<65;42;12M` /
+            // `<65;42;12m`) if ESC was separated by a slow read boundary.
+            if !in_paste && matches!(b, b'[' | b'<') {
+                if let Some(consumed) = match_orphaned_sgr_mouse_fragment(&kbuf[idx - 1..n]) {
+                    idx += consumed - 1;
+                    continue;
+                }
+            }
             if b == b'[' && idx + 3 < n && &kbuf[idx..idx + 4] == b"200~" {
                 in_paste = true;
                 idx += 4;
@@ -1288,7 +1194,7 @@ impl LiveSpinner {
                     }
                     if n_read > 0 {
                         let n =
-                            coalesce_escape_continuation(&mut kbuf, carry + n_read as usize, 15);
+                            coalesce_escape_continuation(&mut kbuf, carry + n_read as usize, 30);
                         if let Ok(mut state) = SPINNER_SCREEN.lock() {
                             state.typing_cursor = state.typing_cursor.min(state.typing_buf.len());
                             if n == 1 && kbuf[0] == 27 {
@@ -1324,6 +1230,17 @@ impl LiveSpinner {
                                         {
                                             save_shared_pending_esc(rem);
                                             break;
+                                        }
+                                        if matches!(
+                                            rem.get(1),
+                                            Some(b']' | b'P' | b'_' | b'X' | b'^')
+                                        ) {
+                                            bi += consume_escape_sequence(rem);
+                                            continue;
+                                        }
+                                        if rem.starts_with(b"\x1b[M") {
+                                            bi += 6usize.min(rem.len());
+                                            continue;
                                         }
                                         // Shift+Enter / Alt+Enter multiline input while streaming
                                         if rem.starts_with(b"\x1b\r") || rem.starts_with(b"\x1b\n")
@@ -1723,6 +1640,16 @@ impl LiveSpinner {
                                             }
                                         }
                                         continue;
+                                    }
+                                    // Strip any orphaned SGR mouse fragment (`[<65;42;12M` or
+                                    // `<65;42;12m`) if ESC was separated by a slow read boundary.
+                                    if matches!(b, b'[' | b'<') {
+                                        if let Some(consumed) =
+                                            match_orphaned_sgr_mouse_fragment(&kbuf[bi..n])
+                                        {
+                                            bi += consumed;
+                                            continue;
+                                        }
                                     }
                                     match b {
                                         b'\t' => {

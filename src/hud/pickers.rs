@@ -57,71 +57,56 @@ pub(crate) fn prompt_secret_line(prompt_label: &str) -> Option<String> {
         print!("\x1b[2J\x1b[H\x1b[?25h");
     }
     let _term_guard = TermiosGuard(orig_termios);
-    enter_raw_mode(&orig_termios, 0);
+    enter_raw_mode(&orig_termios, 1);
 
     print!("{}{}{}: {}", CYAN, BOLD, prompt_label, RESET);
     let _ = io::stdout().flush();
 
-    let mut stdin = io::stdin();
     let mut buf = String::new();
-    let mut kbuf = [0u8; 128];
+    let mut kbuf = [0u8; 4096];
     let mut out_val = None;
     loop {
-        let Ok(n) = stdin.read(&mut kbuf) else {
-            println!();
-            break;
+        let events = match super::keys::read_picker_events(&mut kbuf, 30) {
+            super::keys::PickerRead::Retry | super::keys::PickerRead::Interrupted => continue,
+            super::keys::PickerRead::Eof => {
+                println!();
+                break;
+            }
+            super::keys::PickerRead::Events(evs) => evs,
         };
-        if n == 0 {
-            println!();
-            break;
-        }
-        match kbuf[0] {
-            b'\r' | b'\n' => {
-                println!();
-                let trimmed = buf.trim().to_string();
-                if !trimmed.is_empty() {
-                    out_val = Some(trimmed);
-                }
-                break;
-            }
-            3 => {
-                println!();
-                break;
-            }
-            27 => {
-                if n == 1 {
-                    enter_raw_mode(&orig_termios, 1);
-                    let mut seq = [0u8; 8];
-                    let sn = stdin.read(&mut seq).unwrap_or(0);
-                    enter_raw_mode(&orig_termios, 0);
-                    if sn == 0 {
-                        println!();
-                        break;
+        let mut should_exit = false;
+        for ev in events {
+            match ev {
+                super::keys::PickerEvent::Enter => {
+                    println!();
+                    let trimmed = buf.trim().to_string();
+                    if !trimmed.is_empty() {
+                        out_val = Some(trimmed);
                     }
+                    should_exit = true;
+                    break;
                 }
-            }
-            127 | 8 => {
-                buf.pop();
-                let masked = mask_secret_preview(&buf);
-                print!(
-                    "\r\x1b[2K{}{}{}: {}{}{}{}",
-                    CYAN, BOLD, prompt_label, RESET, GREEN, masked, RESET
-                );
-                let _ = io::stdout().flush();
-            }
-            21 => {
-                buf.clear();
-                print!("\r\x1b[2K{}{}{}: {}", CYAN, BOLD, prompt_label, RESET);
-                let _ = io::stdout().flush();
-            }
-            b if b >= 32 => {
-                if let Ok(text) = std::str::from_utf8(&kbuf[..n]) {
-                    let mut newline_hit = false;
+                super::keys::PickerEvent::CtrlC | super::keys::PickerEvent::Esc => {
+                    println!();
+                    should_exit = true;
+                    break;
+                }
+                super::keys::PickerEvent::Backspace => {
+                    buf.pop();
+                    let masked = mask_secret_preview(&buf);
+                    print!(
+                        "\r\x1b[2K{}{}{}: {}{}{}{}",
+                        CYAN, BOLD, prompt_label, RESET, GREEN, masked, RESET
+                    );
+                    let _ = io::stdout().flush();
+                }
+                super::keys::PickerEvent::CtrlU => {
+                    buf.clear();
+                    print!("\r\x1b[2K{}{}{}: {}", CYAN, BOLD, prompt_label, RESET);
+                    let _ = io::stdout().flush();
+                }
+                super::keys::PickerEvent::Text(text) => {
                     for ch in text.chars() {
-                        if ch == '\r' || ch == '\n' {
-                            newline_hit = true;
-                            break;
-                        }
                         if !ch.is_control() {
                             buf.push(ch);
                         }
@@ -132,17 +117,12 @@ pub(crate) fn prompt_secret_line(prompt_label: &str) -> Option<String> {
                         CYAN, BOLD, prompt_label, RESET, GREEN, masked, RESET
                     );
                     let _ = io::stdout().flush();
-                    if newline_hit {
-                        println!();
-                        let trimmed = buf.trim().to_string();
-                        if !trimmed.is_empty() {
-                            out_val = Some(trimmed);
-                        }
-                        break;
-                    }
                 }
+                _ => {}
             }
-            _ => {}
+        }
+        if should_exit {
+            break;
         }
     }
     drop(_term_guard);

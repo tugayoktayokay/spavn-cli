@@ -4,7 +4,7 @@ use crate::config::{
 };
 use crate::router::{ChatMessage, ModelEndpoint};
 use crate::tools::AccessMode;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

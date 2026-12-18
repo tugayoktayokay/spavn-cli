@@ -753,7 +753,8 @@ fn extract_osc8_links_in_row(line: &str) -> Vec<(usize, usize, String)> {
                     i += 1;
                 }
                 continue;
-            } else if bytes[i + 1] == b']' {
+            } else if matches!(bytes[i + 1], b']' | b'_' | b'P' | b'^' | b'X') {
+                let is_osc = bytes[i + 1] == b']';
                 let osc_start = i + 2;
                 i += 2;
                 let mut osc_end = i;
@@ -770,17 +771,19 @@ fn extract_osc8_links_in_row(line: &str) -> Vec<(usize, usize, String)> {
                     }
                     i += 1;
                 }
-                if let Ok(osc) = std::str::from_utf8(&bytes[osc_start..osc_end]) {
-                    if let Some(rest) = osc.strip_prefix("8;") {
-                        if let Some((_, url)) = rest.split_once(';') {
-                            if url.is_empty() {
-                                if let Some((start_col, u)) = active_url.take() {
-                                    if col > start_col {
-                                        out.push((start_col, col - 1, u));
+                if is_osc {
+                    if let Ok(osc) = std::str::from_utf8(&bytes[osc_start..osc_end]) {
+                        if let Some(rest) = osc.strip_prefix("8;") {
+                            if let Some((_, url)) = rest.split_once(';') {
+                                if url.is_empty() {
+                                    if let Some((start_col, u)) = active_url.take() {
+                                        if col > start_col {
+                                            out.push((start_col, col - 1, u));
+                                        }
                                     }
+                                } else {
+                                    active_url = Some((col, url.to_string()));
                                 }
-                            } else {
-                                active_url = Some((col, url.to_string()));
                             }
                         }
                     }
@@ -897,7 +900,7 @@ fn visible_cells_in_row(line: &str) -> Vec<(usize, char, usize)> {
                     i += 1;
                 }
                 continue;
-            } else if bytes[i + 1] == b']' {
+            } else if matches!(bytes[i + 1], b']' | b'_' | b'P' | b'^' | b'X') {
                 i += 2;
                 while i < len {
                     if bytes[i] == 0x07 {
@@ -1334,7 +1337,7 @@ pub fn wrap_ansi_line(line: &str, max_w: usize) -> Vec<String> {
                 if i < bytes.len() {
                     i += 1;
                 }
-            } else if i < bytes.len() && bytes[i] == b']' {
+            } else if i < bytes.len() && matches!(bytes[i], b']' | b'_' | b'P' | b'^' | b'X') {
                 i += 1;
                 while i < bytes.len() {
                     if bytes[i] == 0x07 {
@@ -2150,12 +2153,18 @@ fn supports_any_inline_images() -> bool {
     supports_kitty_inline_images() || supports_iterm2_inline_images()
 }
 
+const INLINE_IMAGE_ROWS: usize = 12;
+
+fn is_inline_image_payload(line: &str) -> bool {
+    line.contains("\x1b_Ga=T,") || line.contains("\x1b]1337;File=inline=1;")
+}
+
 /// OMP-style reserved-row inline image block for Ghostty/Kitty (Kitty Graphics Protocol) and
 /// iTerm2/WezTerm (OSC 1337): reserves `rows - 1` blank non-plain rows and emits the image from
 /// the bottom row via `DECSC (\x1b7) + CUU (\x1b[{rows-1}A) + <graphic> + DECRC (\x1b8)` so
 /// row-diffing never overwrites the graphic.
 fn build_inline_image_rows(img: &crate::router::DraggedImage, max_w: usize) -> Vec<String> {
-    let img_rows: usize = 12;
+    let img_rows: usize = INLINE_IMAGE_ROWS;
     let img_cols: usize = max_w.saturating_sub(4).clamp(24, 54);
     let mut rows = Vec::with_capacity(img_rows);
     for _ in 0..(img_rows - 1) {
@@ -2533,7 +2542,14 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
         // Align short chats to the top for natural reading flow.
         for r in 0..body_rows {
             let line = slice.get(r).map(String::as_str).unwrap_or("");
-            let fitted = fit_width(line, text_w, "");
+            // Avoid emitting `CUU (\x1b[11A)` when the top of an inline image has scrolled
+            // above the viewport — otherwise the graphic paints over the top header bar.
+            let safe_line = if r < INLINE_IMAGE_ROWS - 1 && is_inline_image_payload(line) {
+                ""
+            } else {
+                line
+            };
+            let fitted = fit_width(safe_line, text_w, "");
             raw_viewport_rows.push(fitted.clone());
             let painted = if let Some(sel) = active_sel {
                 let ((sc, sr), (ec, er)) = normalize_selection(sel.anchor, sel.focus);
@@ -2941,6 +2957,24 @@ fn emit_diff_frame(
     let full_repaint = if let Ok(mut diff) = SCREEN_DIFF.lock() {
         let resized =
             diff.rows != rows || diff.cols != cols || diff.prev_lines.len() != frame.len();
+        let prev_kitty_rows: Vec<usize> = diff
+            .prev_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.contains("\x1b_Ga=T,").then_some(i))
+            .collect();
+        let cur_kitty_rows: Vec<usize> = frame
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.contains("\x1b_Ga=T,").then_some(i))
+            .collect();
+        // Clear stale Kitty Graphics placements only when an image row moved, appeared, left
+        // the viewport, or a resize cleared the screen so screenshots never linger as ghosts.
+        let kitty_layout_changed =
+            prev_kitty_rows != cur_kitty_rows || (resized && !prev_kitty_rows.is_empty());
+        if kitty_layout_changed && supports_kitty_inline_images() {
+            out.push_str("\x1b_Ga=d,d=a,q=2\x1b\\");
+        }
         if resized {
             out.push_str("\x1b[r\x1b[2J\x1b[3J\x1b[H");
             for (r, line) in frame.iter().enumerate() {
@@ -2954,7 +2988,8 @@ fn emit_diff_frame(
             true
         } else {
             for (r, line) in frame.iter().enumerate() {
-                if diff.prev_lines[r] != *line {
+                let force_kitty = kitty_layout_changed && line.contains("\x1b_Ga=T,");
+                if diff.prev_lines[r] != *line || force_kitty {
                     out.push_str(&format!("\x1b[{};1H\x1b[0m\x1b[2K{}\x1b[0m", r + 1, line));
                     diff.prev_lines[r] = line.clone();
                 }
@@ -3053,7 +3088,6 @@ pub fn ask_approval_modal(
     if !is_fullscreen_active() {
         return None;
     }
-    use std::io::Read;
     let t = theme();
     let (rows, cols) = term_size();
     let modal_w = cols.saturating_sub(6).clamp(38, 76);
@@ -3130,24 +3164,54 @@ pub fn ask_approval_modal(
     let mut orig = crate::hud::dock::empty_termios();
     let has_tty = unsafe { crate::hud::dock::tcgetattr(0, &mut orig) == 0 };
     let _guard = has_tty.then(|| crate::hud::dock::TermiosGuard(orig));
+    suspend_mouse_tracking();
     if has_tty {
         crate::hud::dock::enter_raw_mode(&orig, 1);
     }
-    let mut buf = [0u8; 32];
+    let mut buf = [0u8; 4096];
     let choice = loop {
-        match io::stdin().read(&mut buf) {
-            Ok(0) | Err(_) => break 'h',
-            Ok(n) => {
-                // Ignore multi-byte escape sequences (e.g. residual SGR mouse or arrow keys)
-                // so a stray mouse wheel tick never silently denies an approval prompt.
-                if n > 1 && buf[0] == 27 {
-                    continue;
+        match crate::hud::keys::read_picker_events(&mut buf, 30) {
+            crate::hud::keys::PickerRead::Retry | crate::hud::keys::PickerRead::Interrupted => {
+                continue;
+            }
+            crate::hud::keys::PickerRead::Eof => break 'h',
+            crate::hud::keys::PickerRead::Events(events) => {
+                let mut picked = None;
+                for ev in events {
+                    match ev {
+                        crate::hud::keys::PickerEvent::Text(s) => {
+                            for ch in s.chars() {
+                                match ch {
+                                    'e' | 'E' | 'y' | 'Y' => {
+                                        picked = Some('e');
+                                        break;
+                                    }
+                                    's' | 'S' => {
+                                        picked = Some('s');
+                                        break;
+                                    }
+                                    'h' | 'H' | 'n' | 'N' => {
+                                        picked = Some('h');
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        crate::hud::keys::PickerEvent::Enter
+                        | crate::hud::keys::PickerEvent::Esc
+                        | crate::hud::keys::PickerEvent::CtrlC => {
+                            picked = Some('h');
+                        }
+                        // Ignore stray scroll/arrow/mouse events so they never silently deny.
+                        _ => {}
+                    }
+                    if picked.is_some() {
+                        break;
+                    }
                 }
-                match buf[0] {
-                    b'e' | b'E' | b'y' | b'Y' => break 'e',
-                    b's' | b'S' => break 's',
-                    b'h' | b'H' | b'n' | b'N' | b'\r' | b'\n' | 27 | 3 => break 'h',
-                    _ => continue,
+                if let Some(c) = picked {
+                    break c;
                 }
             }
         }

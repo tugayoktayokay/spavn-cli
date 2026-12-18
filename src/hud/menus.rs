@@ -1,4 +1,4 @@
-use super::keys::{decode_nav_key, NavKey};
+use super::keys::{read_picker_events, NavKey, PickerEvent, PickerRead};
 use super::*;
 
 #[derive(Clone, Debug)]
@@ -162,8 +162,7 @@ pub fn select_interactive_menu(
         }
     }
 
-    let mut stdin = io::stdin();
-    let mut kbuf = [0u8; 8];
+    let mut kbuf = [0u8; 4096];
     let mut result: Option<String> = None;
     let _ = crate::take_resized();
     let (mut last_rows, mut last_cols) = term_size();
@@ -325,87 +324,100 @@ pub fn select_interactive_menu(
             needs_redraw = false;
         }
 
-        let n = match stdin.read(&mut kbuf) {
-            Ok(0) => continue,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+        let events = match read_picker_events(&mut kbuf, 30) {
+            PickerRead::Retry => continue,
+            PickerRead::Interrupted => {
                 needs_redraw = true;
                 continue;
             }
-            Err(_) => break,
-            Ok(mut n) => {
-                if n == 1 && kbuf[0] == 27 {
-                    thread::sleep(Duration::from_millis(25));
-                    if let Ok(n2) = stdin.read(&mut kbuf[1..]) {
-                        n += n2;
-                    }
-                }
-                needs_redraw = true;
-                n
-            }
+            PickerRead::Eof => break,
+            PickerRead::Events(evs) => evs,
         };
 
-        if n == 1 && kbuf[0] == 27 {
-            if query.is_empty() {
-                break;
-            }
-            // First Esc clears the active filter, a second one closes the menu.
-            query.clear();
-            sel_pos = 0;
+        let mut should_exit = false;
+        for ev in events {
             needs_redraw = true;
-            continue;
-        }
-        if let Some(nav) = decode_nav_key(&kbuf[..n]) {
-            match nav {
-                NavKey::Up | NavKey::BackTab => {
+            match ev {
+                PickerEvent::Esc => {
+                    if query.is_empty() {
+                        should_exit = true;
+                        break;
+                    }
+                    // First Esc clears the active filter, a second one closes the menu.
+                    query.clear();
+                    sel_pos = 0;
+                }
+                PickerEvent::Nav(NavKey::Up | NavKey::BackTab) => {
                     if let Some(cur) = matched.get(sel_pos).copied() {
                         if let Some(prev) = step_in_visible(&matched, cur, false) {
                             sel_pos = matched.iter().position(|&i| i == prev).unwrap_or(0);
                         }
                     }
                 }
-                NavKey::Down => {
+                PickerEvent::Nav(NavKey::Down) => {
                     if let Some(cur) = matched.get(sel_pos).copied() {
                         if let Some(next) = step_in_visible(&matched, cur, true) {
                             sel_pos = matched.iter().position(|&i| i == next).unwrap_or(0);
                         }
                     }
                 }
-                _ => {}
-            }
-            continue;
-        }
-
-        match kbuf[0] {
-            b'\r' | b'\n' => {
-                if let Some(&gi) = matched.get(sel_pos) {
-                    result = Some(items[gi].key.clone());
+                PickerEvent::PageUp => {
+                    sel_pos = sel_pos.saturating_sub(max_vis_items.saturating_sub(1).max(1));
                 }
-                break;
-            }
-            127 | 8 => {
-                if !query.is_empty() {
-                    query.pop();
-                    sel_pos = 0;
-                }
-            }
-            3 => break,
-            b'\t' => {
-                if let Some(cur) = matched.get(sel_pos).copied() {
-                    if let Some(next) = step_in_visible(&matched, cur, true) {
-                        sel_pos = matched.iter().position(|&i| i == next).unwrap_or(0);
+                PickerEvent::PageDown => {
+                    if !matched.is_empty() {
+                        sel_pos = (sel_pos + max_vis_items.saturating_sub(1).max(1))
+                            .min(matched.len() - 1);
                     }
                 }
-            }
-            b if b >= 32 => {
-                if let Ok(text) = std::str::from_utf8(&kbuf[..n]) {
-                    let typed: String = text.chars().filter(|c| !c.is_control()).collect();
-                    if !typed.is_empty() {
-                        query.push_str(&typed);
+                PickerEvent::Nav(NavKey::Home) => {
+                    sel_pos = 0;
+                }
+                PickerEvent::Nav(NavKey::End) => {
+                    sel_pos = matched.len().saturating_sub(1);
+                }
+                PickerEvent::Enter => {
+                    if let Some(&gi) = matched.get(sel_pos) {
+                        result = Some(items[gi].key.clone());
+                    }
+                    should_exit = true;
+                    break;
+                }
+                PickerEvent::Backspace => {
+                    if !query.is_empty() {
+                        query.pop();
                         sel_pos = 0;
                     }
                 }
+                PickerEvent::CtrlU => {
+                    if !query.is_empty() {
+                        query.clear();
+                        sel_pos = 0;
+                    }
+                }
+                PickerEvent::CtrlC => {
+                    should_exit = true;
+                    break;
+                }
+                PickerEvent::Tab => {
+                    if let Some(cur) = matched.get(sel_pos).copied() {
+                        if let Some(next) = step_in_visible(&matched, cur, true) {
+                            sel_pos = matched.iter().position(|&i| i == next).unwrap_or(0);
+                        }
+                    }
+                }
+                PickerEvent::Text(typed) => {
+                    let clean: String = typed.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        query.push_str(&clean);
+                        sel_pos = 0;
+                    }
+                }
+                PickerEvent::Nav(NavKey::Left | NavKey::Right) => {}
             }
-            _ => {}
+        }
+        if should_exit {
+            break;
         }
     }
 
@@ -985,8 +997,7 @@ pub fn interactive_select_model(current_key: &str, local_first: bool) -> Option<
         }
     }
 
-    let mut stdin = io::stdin();
-    let mut kbuf = [0u8; 8];
+    let mut kbuf = [0u8; 4096];
     let mut result: Option<String> = None;
     let _ = crate::take_resized();
     let (mut last_rows, mut last_cols) = term_size();
@@ -1215,46 +1226,38 @@ pub fn interactive_select_model(current_key: &str, local_first: bool) -> Option<
             needs_redraw = false;
         }
 
-        let n = match stdin.read(&mut kbuf) {
-            Ok(0) => continue,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+        let events = match read_picker_events(&mut kbuf, 30) {
+            PickerRead::Retry => continue,
+            PickerRead::Interrupted => {
                 needs_redraw = true;
                 continue;
             }
-            Err(_) => break,
-            Ok(mut n) => {
-                if n == 1 && kbuf[0] == 27 {
-                    thread::sleep(Duration::from_millis(25));
-                    if let Ok(n2) = stdin.read(&mut kbuf[1..]) {
-                        n += n2;
-                    }
-                }
-                needs_redraw = true;
-                n
-            }
+            PickerRead::Eof => break,
+            PickerRead::Events(evs) => evs,
         };
 
-        if n == 1 && kbuf[0] == 27 {
-            if !prov_query.is_empty() || !model_query.is_empty() {
-                // First Esc clears the active filter, a second one closes the picker.
-                prov_query.clear();
-                model_query.clear();
-                needs_redraw = true;
-                continue;
-            }
-            break;
-        }
-
-        if let Some(nav) = decode_nav_key(&kbuf[..n]) {
-            match nav {
+        let mut should_exit = false;
+        for ev in events {
+            needs_redraw = true;
+            match ev {
+                PickerEvent::Esc => {
+                    if !prov_query.is_empty() || !model_query.is_empty() {
+                        // First Esc clears the active filter, a second one closes the picker.
+                        prov_query.clear();
+                        model_query.clear();
+                    } else {
+                        should_exit = true;
+                        break;
+                    }
+                }
                 // Left/Right are absolute, not a toggle: Right enters the model column, Left
                 // returns to the provider column, matching the header hints
                 // (`PROVIDER (← Back)` / `MODELS (→ Right arrow to focus)`). Tab is the only
                 // explicit toggle. None of them wrap at the edge.
-                NavKey::Left | NavKey::Right | NavKey::BackTab => {
+                PickerEvent::Nav(nav @ (NavKey::Left | NavKey::Right | NavKey::BackTab)) => {
                     focus_right = step_column(nav, focus_right);
                 }
-                NavKey::Up | NavKey::Down => {
+                PickerEvent::Nav(nav @ (NavKey::Up | NavKey::Down)) => {
                     let forward = nav == NavKey::Down;
                     if !focus_right {
                         let vis = filter_provider_rows(&providers, &prov_query);
@@ -1279,77 +1282,134 @@ pub fn interactive_select_model(current_key: &str, local_first: bool) -> Option<
                         }
                     }
                 }
-                NavKey::Home | NavKey::End => {}
-            }
-            continue;
-        }
-
-        match kbuf[0] {
-            b'\r' | b'\n' => {
-                if !focus_right {
-                    // Apply the provider filter selection, then move into the model column.
-                    let vis = filter_provider_rows(&providers, &prov_query);
-                    if !vis.is_empty() {
-                        let pos = vis.iter().position(|&i| i == prov_idx).unwrap_or(0);
-                        prov_idx = vis[pos];
-                    }
-                    focus_right = true;
-                } else {
-                    let cur_models = &providers[prov_idx].1;
-                    let vis = filter_model_picker_rows(cur_models, &model_query);
-                    let chosen = if vis.is_empty() {
-                        None
+                PickerEvent::PageUp | PickerEvent::PageDown => {
+                    let step = body_rows.saturating_sub(2).max(1);
+                    let forward = matches!(ev, PickerEvent::PageDown);
+                    if !focus_right {
+                        let vis = filter_provider_rows(&providers, &prov_query);
+                        if !vis.is_empty() {
+                            let pos = vis.iter().position(|&i| i == prov_idx).unwrap_or(0);
+                            let next_pos = if forward {
+                                (pos + step).min(vis.len() - 1)
+                            } else {
+                                pos.saturating_sub(step)
+                            };
+                            prov_idx = vis[next_pos];
+                        }
                     } else {
-                        let cur = model_indices[prov_idx].min(cur_models.len().saturating_sub(1));
-                        let pos = vis.iter().position(|&i| i == cur).unwrap_or(0);
-                        cur_models.get(vis[pos])
-                    };
-                    if let Some(m) = chosen {
-                        let collides_in_earlier_group =
-                            providers[..prov_idx].iter().any(|(_, items)| {
-                                items
-                                    .iter()
-                                    .any(|other| other.key.eq_ignore_ascii_case(&m.key))
-                            });
-                        if collides_in_earlier_group {
-                            if let Some(Some(pid)) = prov_ids.get(prov_idx) {
-                                result = Some(format!("{}:{}", pid, m.key));
+                        let vis = filter_model_picker_rows(&providers[prov_idx].1, &model_query);
+                        if !vis.is_empty() {
+                            let cur = model_indices[prov_idx];
+                            let pos = vis.iter().position(|&i| i == cur).unwrap_or(0);
+                            let next_pos = if forward {
+                                (pos + step).min(vis.len() - 1)
+                            } else {
+                                pos.saturating_sub(step)
+                            };
+                            model_indices[prov_idx] = vis[next_pos];
+                        }
+                    }
+                }
+                PickerEvent::Nav(NavKey::Home) => {
+                    if !focus_right {
+                        if let Some(&first) = filter_provider_rows(&providers, &prov_query).first()
+                        {
+                            prov_idx = first;
+                        }
+                    } else if let Some(&first) =
+                        filter_model_picker_rows(&providers[prov_idx].1, &model_query).first()
+                    {
+                        model_indices[prov_idx] = first;
+                    }
+                }
+                PickerEvent::Nav(NavKey::End) => {
+                    if !focus_right {
+                        if let Some(&last) = filter_provider_rows(&providers, &prov_query).last() {
+                            prov_idx = last;
+                        }
+                    } else if let Some(&last) =
+                        filter_model_picker_rows(&providers[prov_idx].1, &model_query).last()
+                    {
+                        model_indices[prov_idx] = last;
+                    }
+                }
+                PickerEvent::Enter => {
+                    if !focus_right {
+                        // Apply the provider filter selection, then move into the model column.
+                        let vis = filter_provider_rows(&providers, &prov_query);
+                        if !vis.is_empty() {
+                            let pos = vis.iter().position(|&i| i == prov_idx).unwrap_or(0);
+                            prov_idx = vis[pos];
+                        }
+                        focus_right = true;
+                    } else {
+                        let cur_models = &providers[prov_idx].1;
+                        let vis = filter_model_picker_rows(cur_models, &model_query);
+                        let chosen = if vis.is_empty() {
+                            None
+                        } else {
+                            let cur = model_indices[prov_idx].min(cur_models.len().saturating_sub(1));
+                            let pos = vis.iter().position(|&i| i == cur).unwrap_or(0);
+                            cur_models.get(vis[pos])
+                        };
+                        if let Some(m) = chosen {
+                            let collides_in_earlier_group =
+                                providers[..prov_idx].iter().any(|(_, items)| {
+                                    items
+                                        .iter()
+                                        .any(|other| other.key.eq_ignore_ascii_case(&m.key))
+                                });
+                            if collides_in_earlier_group {
+                                if let Some(Some(pid)) = prov_ids.get(prov_idx) {
+                                    result = Some(format!("{}:{}", pid, m.key));
+                                } else {
+                                    result = Some(m.key.clone());
+                                }
                             } else {
                                 result = Some(m.key.clone());
                             }
-                        } else {
-                            result = Some(m.key.clone());
                         }
+                        should_exit = true;
+                        break;
                     }
+                }
+                PickerEvent::Tab => {
+                    focus_right = !focus_right;
+                }
+                PickerEvent::Backspace => {
+                    // Backspace edits the search box of the focused column.
+                    if focus_right {
+                        model_query.pop();
+                    } else {
+                        prov_query.pop();
+                    }
+                }
+                PickerEvent::CtrlU => {
+                    if focus_right {
+                        model_query.clear();
+                    } else {
+                        prov_query.clear();
+                    }
+                }
+                PickerEvent::CtrlC => {
+                    should_exit = true;
                     break;
                 }
-            }
-            b'\t' => {
-                focus_right = !focus_right;
-            }
-            127 | 8 => {
-                // Backspace edits the search box of the focused column.
-                if focus_right {
-                    model_query.pop();
-                } else {
-                    prov_query.pop();
-                }
-            }
-            3 => break,
-            // Any other printable bytes become a live filter for the focused column.
-            b if b >= 32 => {
-                if let Ok(text) = std::str::from_utf8(&kbuf[..n]) {
-                    let typed: String = text.chars().filter(|c| !c.is_control()).collect();
-                    if !typed.is_empty() {
+                // Any other printable text becomes a live filter for the focused column.
+                PickerEvent::Text(typed) => {
+                    let clean: String = typed.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
                         if focus_right {
-                            model_query.push_str(&typed);
+                            model_query.push_str(&clean);
                         } else {
-                            prov_query.push_str(&typed);
+                            prov_query.push_str(&clean);
                         }
                     }
                 }
             }
-            _ => {}
+        }
+        if should_exit {
+            break;
         }
     }
 
