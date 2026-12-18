@@ -901,7 +901,7 @@ pub fn read_bottom_dock_input(
                             tcsetattr(0, TCSANOW, &orig_termios);
                         }
                         let picked = super::menus::interactive_select_slash_command();
-                        enter_raw_mode(&orig_termios, 0);
+                        enter_raw_mode(&orig_termios, 1);
                         if let Some(cmd) = picked {
                             print!("\x1b[?2004l");
                             erase_inline_dock(prev_top_w, prev_cursor_col);

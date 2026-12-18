@@ -1518,16 +1518,28 @@ fn render_omp_user_bubble(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+fn supports_kitty_inline_images() -> bool {
+    let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    term_prog.eq_ignore_ascii_case("ghostty")
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || term_prog.eq_ignore_ascii_case("kitty")
+}
+
 fn supports_iterm2_inline_images() -> bool {
     let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default();
     term_prog == "iTerm.app" || term_prog == "WezTerm" || lc_term == "iTerm2"
 }
 
-/// OMP-style reserved-row inline image block for iTerm2/WezTerm (OSC 1337):
-/// reserves `rows - 1` blank non-plain rows and emits the image from the bottom row via
-/// `DECSC (\x1b7) + CUU (\x1b[{rows-1}A) + OSC 1337 + DECRC (\x1b8)` so row-diffing never
-/// overwrites the graphic.
+fn supports_any_inline_images() -> bool {
+    supports_kitty_inline_images() || supports_iterm2_inline_images()
+}
+
+/// OMP-style reserved-row inline image block for Ghostty/Kitty (Kitty Graphics Protocol) and
+/// iTerm2/WezTerm (OSC 1337): reserves `rows - 1` blank non-plain rows and emits the image from
+/// the bottom row via `DECSC (\x1b7) + CUU (\x1b[{rows-1}A) + <graphic> + DECRC (\x1b8)` so
+/// row-diffing never overwrites the graphic.
 fn build_inline_image_rows(img: &crate::router::DraggedImage, max_w: usize) -> Vec<String> {
     let img_rows: usize = 12;
     let img_cols: usize = max_w.saturating_sub(4).clamp(24, 54);
@@ -1535,13 +1547,38 @@ fn build_inline_image_rows(img: &crate::router::DraggedImage, max_w: usize) -> V
     for _ in 0..(img_rows - 1) {
         rows.push("\x1b[0m".to_string());
     }
-    rows.push(format!(
-        "\x1b7\x1b[{}A  \x1b]1337;File=inline=1;width={};height={};preserveAspectRatio=1:{}\x07\x1b8",
-        img_rows - 1,
-        img_cols,
-        img_rows,
-        img.base64
-    ));
+    if supports_kitty_inline_images() && img.mime.eq_ignore_ascii_case("image/png") {
+        let b64 = img.base64.trim();
+        let bytes = b64.as_bytes();
+        let mut seq = format!("\x1b7\x1b[{}A  ", img_rows - 1);
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let end = (offset + 4096).min(bytes.len());
+            let chunk = &b64[offset..end];
+            let more = if end < bytes.len() { 1 } else { 0 };
+            if offset == 0 {
+                seq.push_str(&format!(
+                    "\x1b_Ga=T,f=100,c={},r={},C=1,q=2,m={};{}\x1b\\",
+                    img_cols, img_rows, more, chunk
+                ));
+            } else {
+                seq.push_str(&format!("\x1b_Gm={};{}\x1b\\", more, chunk));
+            }
+            offset = end;
+        }
+        seq.push_str("\x1b8");
+        rows.push(seq);
+    } else if supports_iterm2_inline_images() {
+        rows.push(format!(
+            "\x1b7\x1b[{}A  \x1b]1337;File=inline=1;width={};height={};preserveAspectRatio=1:{}\x07\x1b8",
+            img_rows - 1,
+            img_cols,
+            img_rows,
+            img.base64
+        ));
+    } else {
+        rows.clear();
+    }
     rows
 }
 
@@ -1550,7 +1587,7 @@ fn build_chat_lines(messages: &[ChatMessage], main_w: usize) -> Vec<String> {
     let t = theme();
     let content_w = main_w.saturating_sub(2).max(16);
     let mut raw_lines: Vec<String> = Vec::new();
-    let allow_inline_imgs = supports_iterm2_inline_images();
+    let allow_inline_imgs = supports_any_inline_images();
     // Budget cap (OMP-style): render inline graphics only for the most recent 4 user messages
     // containing images so memory & frame bytes stay bounded.
     let img_msg_cutoff = messages.len().saturating_sub(8);

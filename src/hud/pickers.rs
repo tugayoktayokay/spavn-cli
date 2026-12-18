@@ -3,10 +3,20 @@ use super::*;
 use crate::config::{is_en, update_user_config};
 
 pub(crate) fn prompt_inline_line(prompt_label: &str) -> Option<String> {
+    let is_fs = super::fullscreen::is_fullscreen_active();
+    if is_fs {
+        super::fullscreen::suspend_mouse_tracking();
+        print!("\x1b[2J\x1b[H\x1b[?25h");
+    }
     print!("{}{}{}: {}", CYAN, BOLD, prompt_label, RESET);
     let _ = io::stdout().flush();
     let mut line = String::new();
-    if io::stdin().read_line(&mut line).ok()? == 0 {
+    let read_res = io::stdin().read_line(&mut line).ok();
+    if is_fs {
+        super::fullscreen::resume_mouse_tracking();
+        super::fullscreen::invalidate_screen_diff();
+    }
+    if read_res? == 0 {
         return None;
     }
     let trimmed = line.trim().to_string();
@@ -40,6 +50,11 @@ pub(crate) fn prompt_secret_line(prompt_label: &str) -> Option<String> {
     let mut orig_termios = empty_termios();
     if unsafe { tcgetattr(0, &mut orig_termios) } != 0 {
         return prompt_inline_line(prompt_label);
+    }
+    let is_fs = super::fullscreen::is_fullscreen_active();
+    if is_fs {
+        super::fullscreen::suspend_mouse_tracking();
+        print!("\x1b[2J\x1b[H\x1b[?25h");
     }
     let _term_guard = TermiosGuard(orig_termios);
     enter_raw_mode(&orig_termios, 0);
@@ -133,6 +148,10 @@ pub(crate) fn prompt_secret_line(prompt_label: &str) -> Option<String> {
     drop(_term_guard);
     unsafe {
         tcsetattr(0, TCSANOW, &orig_termios);
+    }
+    if is_fs {
+        super::fullscreen::resume_mouse_tracking();
+        super::fullscreen::invalidate_screen_diff();
     }
     out_val
 }

@@ -746,7 +746,29 @@ pub fn render_inline_image_preview(img: &crate::router::DraggedImage) {
     );
     let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default();
-    if term_prog == "iTerm.app" || term_prog == "WezTerm" || lc_term == "iTerm2" {
+    let supports_kitty = term_prog.eq_ignore_ascii_case("ghostty")
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || term_prog.eq_ignore_ascii_case("kitty");
+    if supports_kitty && img.mime.eq_ignore_ascii_case("image/png") {
+        let b64 = img.base64.trim();
+        let bytes = b64.as_bytes();
+        print!("{}│{} ", CYAN, RESET);
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let end = (offset + 4096).min(bytes.len());
+            let chunk = &b64[offset..end];
+            let more = if end < bytes.len() { 1 } else { 0 };
+            if offset == 0 {
+                print!("\x1b_Ga=T,f=100,c=46,r=12,q=2,m={};{}\x1b\\", more, chunk);
+            } else {
+                print!("\x1b_Gm={};{}\x1b\\", more, chunk);
+            }
+            offset = end;
+        }
+        println!();
+        let _ = io::stdout().flush();
+    } else if term_prog == "iTerm.app" || term_prog == "WezTerm" || lc_term == "iTerm2" {
         println!(
             "{}│{} \x1b]1337;File=inline=1;width=46;height=12;preserveAspectRatio=1:{}\x07",
             CYAN, RESET, img.base64
