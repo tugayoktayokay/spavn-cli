@@ -479,6 +479,10 @@ pub struct SpavnUserConfig {
     pub fallback_cloud_model: String,
     #[serde(default = "default_busy_mode")]
     pub busy_input_mode: String, // "steer" | "queue"
+    /// TUI rendering mode: `"inline"` (default, uses native terminal scrollback & OS scrollbar
+    /// like Claude Code / OMP) or `"fullscreen"` (alt-screen 60fps compositor with Ctrl+B sidebar).
+    #[serde(default = "default_tui_mode", rename = "tuiMode", alias = "tui_mode")]
+    pub tui_mode: String,
     #[serde(default = "default_language")]
     pub language: String, // "tr" | "en"
     /// Name the agent answers to in the identity block of the system prompt. Unset keeps the
@@ -627,6 +631,10 @@ fn default_bash_auto_bg_sec() -> u64 {
 
 fn default_busy_mode() -> String {
     "queue".to_string()
+}
+
+fn default_tui_mode() -> String {
+    "inline".to_string()
 }
 
 fn default_language() -> String {
@@ -1423,6 +1431,7 @@ fn default_user_config() -> SpavnUserConfig {
         default_model: default_model_key(),
         fallback_cloud_model: default_model_key(),
         busy_input_mode: default_busy_mode(),
+        tui_mode: default_tui_mode(),
         language: if os_en { "en" } else { "tr" }.to_string(),
         agent_name: None,
         local_discovery_url: None,
