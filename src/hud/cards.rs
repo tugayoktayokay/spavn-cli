@@ -245,12 +245,46 @@ pub fn render_welcome_header(
 
     let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default();
+    let supports_kitty_gfx = term_prog.eq_ignore_ascii_case("ghostty")
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || term_prog.eq_ignore_ascii_case("kitty");
     let supports_osc1337 =
         term_prog == "iTerm.app" || term_prog == "WezTerm" || lc_term == "iTerm2";
 
     let (_, cols) = term_size();
     println!();
-    if supports_osc1337 {
+    if supports_kitty_gfx {
+        const LOGO_PNG_B64: &str = include_str!("logo_b64.txt");
+        let b64 = LOGO_PNG_B64.trim();
+        let info_w = cols.saturating_sub(11).max(20);
+        let (r1, _) = truncate_ansi_to_width(&row1_info, info_w);
+        let (r2, _) = truncate_ansi_to_width(&row2_info, info_w);
+        let (r3, _) = truncate_ansi_to_width(&row3_info, info_w);
+        // Kitty Graphics Protocol (Ghostty / Kitty): transmit PNG in <=4096B chunks with
+        // `c=6,r=3` cell box, `C=1` (keep cursor on top row), and `q=2` (suppress OK reply).
+        let mut seq = String::from("  ");
+        let bytes = b64.as_bytes();
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let end = (offset + 4096).min(bytes.len());
+            let chunk = &b64[offset..end];
+            let more = if end < bytes.len() { 1 } else { 0 };
+            if offset == 0 {
+                seq.push_str(&format!(
+                    "\x1b_Ga=T,f=100,c=6,r=3,C=1,q=2,m={};{}\x1b\\",
+                    more, chunk
+                ));
+            } else {
+                seq.push_str(&format!("\x1b_Gm={};{}\x1b\\", more, chunk));
+            }
+            offset = end;
+        }
+        print!(
+            "{}\x1b[10G{}\r\n\x1b[10G{}\r\n\x1b[10G{}\r\n",
+            seq, r1, r2, r3
+        );
+    } else if supports_osc1337 {
         const LOGO_PNG_B64: &str = include_str!("logo_b64.txt");
         let info_w = cols.saturating_sub(11).max(20);
         let (r1, _) = truncate_ansi_to_width(&row1_info, info_w);
