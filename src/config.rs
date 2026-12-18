@@ -479,8 +479,8 @@ pub struct SpavnUserConfig {
     pub fallback_cloud_model: String,
     #[serde(default = "default_busy_mode")]
     pub busy_input_mode: String, // "steer" | "queue"
-    /// TUI rendering mode: `"inline"` (default, uses native terminal scrollback & OS scrollbar
-    /// like Claude Code / OMP) or `"fullscreen"` (alt-screen 60fps compositor with Ctrl+B sidebar).
+    /// TUI rendering mode: `"fullscreen"` (default, 60fps TrueColor alt-screen app TUI with
+    /// Ctrl+B sidebar, centered modals, and interactive scrollbar) or `"inline"` (classic scrollback).
     #[serde(default = "default_tui_mode", rename = "tuiMode", alias = "tui_mode")]
     pub tui_mode: String,
     #[serde(default = "default_language")]
@@ -634,7 +634,7 @@ fn default_busy_mode() -> String {
 }
 
 fn default_tui_mode() -> String {
-    "inline".to_string()
+    "fullscreen".to_string()
 }
 
 fn default_language() -> String {

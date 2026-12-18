@@ -173,12 +173,10 @@ pub fn render_sparkline(samples: &[f64]) -> String {
         .collect()
 }
 
-/// Returns whether full-screen alt-screen TUI mode is requested by env or config.
+/// Returns whether full-screen alt-screen TUI mode is enabled by env or config.
 ///
-/// Default is `false` (`inline` mode, matching Claude Code / OMP / Codex CLI) so the host
-/// terminal's native OS scrollbar, pointer cursor, text selection, and `Cmd+F` scrollback work
-/// natively. Opt into full-screen via `SPAVN_TUI_MODE=fullscreen` (or `SPAVN_TUI=fullscreen`)
-/// or `"tuiMode": "fullscreen"` in `~/.spavn/config.json`.
+/// Default is `true` (`fullscreen` 60fps TrueColor App TUI). Opt out via
+/// `SPAVN_TUI_MODE=inline` (or `SPAVN_TUI=inline`) or `"tuiMode": "inline"` in `~/.spavn/config.json`.
 pub fn wants_fullscreen_tui() -> bool {
     if !crate::hud::stdin_is_tty() {
         return false;
@@ -198,7 +196,10 @@ pub fn wants_fullscreen_tui() -> bool {
         .tui_mode
         .trim()
         .to_ascii_lowercase();
-    matches!(cfg_mode.as_str(), "fullscreen" | "full" | "alt")
+    !matches!(
+        cfg_mode.as_str(),
+        "inline" | "classic" | "off" | "0" | "false"
+    )
 }
 
 /// Returns whether the full-screen alternate-screen compositor is currently active.
