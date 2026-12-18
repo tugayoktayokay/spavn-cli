@@ -1,6 +1,10 @@
 use super::edit::{delete_word_backward, jump_left, jump_right, selection_range};
 use super::*;
 
+/// Set when the terminal is resized while `LiveSpinner` owns the screen in inline mode, so the
+/// next `read_bottom_dock_input` immediately reflows the viewport to the new width.
+static RESIZED_DURING_SPINNER: AtomicBool = AtomicBool::new(false);
+
 fn erase_inline_dock(prev_top_w: Option<usize>, _prev_cursor_col: usize) {
     if super::fullscreen::is_fullscreen_active() {
         return;
@@ -77,7 +81,7 @@ pub fn read_bottom_dock_input(
     let mut resize_burst = super::frame::ResizeBurst::new();
     let mut alt_guard = super::frame::AltScreenGuard::new();
     let mut needs_redraw = true;
-    let mut full_resize_pending = false;
+    let mut full_resize_pending = !is_fs && RESIZED_DURING_SPINNER.swap(false, Ordering::Relaxed);
     let mut borrow_paint_pending = false;
     let busy_mode = load_user_config().busy_input_mode;
     let mut prev_top_w: Option<usize> = None;
@@ -1752,6 +1756,9 @@ impl LiveSpinner {
                     }
                     cols = stable_cols;
                     last_cols = cols;
+                    if !super::fullscreen::is_fullscreen_active() {
+                        RESIZED_DURING_SPINNER.store(true, Ordering::Relaxed);
+                    }
                 }
                 let max_w = cols.saturating_sub(6).max(20);
 
