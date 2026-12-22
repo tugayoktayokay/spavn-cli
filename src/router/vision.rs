@@ -88,6 +88,60 @@ pub fn extract_dragged_images_info(text: &str) -> Vec<DraggedImage> {
     results
 }
 
+static DISK_IMAGE_CACHE: std::sync::LazyLock<
+    Mutex<
+        std::collections::HashMap<
+            std::path::PathBuf,
+            (u64, Option<std::time::SystemTime>, DraggedImage),
+        >,
+    >,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn load_cached_dragged_image(
+    expanded: &std::path::Path,
+    raw_span: &str,
+    mime: &'static str,
+) -> Option<DraggedImage> {
+    let meta = std::fs::metadata(expanded).ok()?;
+    if !meta.is_file() || meta.len() > 15 * 1024 * 1024 {
+        return None;
+    }
+    let len = meta.len();
+    let mtime = meta.modified().ok();
+    if let Ok(cache) = DISK_IMAGE_CACHE.lock() {
+        if let Some((c_len, c_mtime, cached)) = cache.get(expanded) {
+            if *c_len == len && *c_mtime == mtime && cached.mime == mime {
+                let mut cloned = cached.clone();
+                cloned.raw_span = raw_span.to_string();
+                return Some(cloned);
+            }
+        }
+    }
+    let bytes = std::fs::read(expanded).ok()?;
+    if bytes.len() > 15 * 1024 * 1024 {
+        return None;
+    }
+    let fname = expanded
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| expanded.to_string_lossy().to_string());
+    let img = DraggedImage {
+        raw_span: raw_span.to_string(),
+        path: expanded.to_string_lossy().to_string(),
+        filename: fname,
+        mime,
+        size_bytes: bytes.len(),
+        base64: base64_encode(&bytes),
+    };
+    if let Ok(mut cache) = DISK_IMAGE_CACHE.lock() {
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(expanded.to_path_buf(), (len, mtime, img.clone()));
+    }
+    Some(img)
+}
+
 pub(crate) fn extract_dragged_images_raw(text: &str) -> Vec<DraggedImage> {
     let mut results = Vec::new();
     let exts = [
@@ -135,24 +189,9 @@ pub(crate) fn extract_dragged_images_raw(text: &str) -> Vec<DraggedImage> {
                     .trim_matches(|c| c == '\'' || c == '"')
                     .replace("\\ ", " ");
                 let expanded = crate::config::expand_user_path(&raw_path);
-                if expanded.is_file() {
-                    if let Ok(bytes) = std::fs::read(&expanded) {
-                        if bytes.len() <= 15 * 1024 * 1024 {
-                            let fname = expanded
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| raw_path.clone());
-                            results.push(DraggedImage {
-                                raw_span: full_span.to_string(),
-                                path: expanded.to_string_lossy().to_string(),
-                                filename: fname,
-                                mime,
-                                size_bytes: bytes.len(),
-                                base64: base64_encode(&bytes),
-                            });
-                            break;
-                        }
-                    }
+                if let Some(img) = load_cached_dragged_image(&expanded, full_span, mime) {
+                    results.push(img);
+                    break;
                 }
             }
         }

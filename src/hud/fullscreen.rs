@@ -2246,14 +2246,25 @@ fn is_inline_image_payload(line: &str) -> bool {
 /// iTerm2/WezTerm (OSC 1337): reserves `rows - 1` blank non-plain rows and emits the image from
 /// the bottom row via `DECSC (\x1b7) + CUU (\x1b[{rows-1}A) + <graphic> + DECRC (\x1b8)` so
 /// row-diffing never overwrites the graphic.
+static INLINE_IMAGE_ROWS_CACHE: LazyLock<
+    Mutex<std::collections::HashMap<(String, usize, usize, bool), Vec<String>>>,
+> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
 fn build_inline_image_rows(img: &crate::router::DraggedImage, max_w: usize) -> Vec<String> {
     let img_rows: usize = INLINE_IMAGE_ROWS;
     let img_cols: usize = max_w.saturating_sub(4).clamp(24, 54);
+    let is_kitty = supports_kitty_inline_images() && img.mime.eq_ignore_ascii_case("image/png");
+    let cache_key = (img.path.clone(), img.size_bytes, img_cols, is_kitty);
+    if let Ok(cache) = INLINE_IMAGE_ROWS_CACHE.lock() {
+        if let Some(hit) = cache.get(&cache_key) {
+            return hit.clone();
+        }
+    }
     let mut rows = Vec::with_capacity(img_rows);
     for _ in 0..(img_rows - 1) {
         rows.push("\x1b[0m".to_string());
     }
-    if supports_kitty_inline_images() && img.mime.eq_ignore_ascii_case("image/png") {
+    if is_kitty {
         let b64 = img.base64.trim();
         let bytes = b64.as_bytes();
         let mut seq = format!("\x1b7\x1b[{}A  ", img_rows - 1);
@@ -2284,6 +2295,12 @@ fn build_inline_image_rows(img: &crate::router::DraggedImage, max_w: usize) -> V
         ));
     } else {
         rows.clear();
+    }
+    if let Ok(mut cache) = INLINE_IMAGE_ROWS_CACHE.lock() {
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(cache_key, rows.clone());
     }
     rows
 }

@@ -208,9 +208,10 @@ pub fn expand_inline_skills(user_input: &str) -> (String, Vec<String>) {
         .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
         .filter(|w| w.len() >= 3)
         .collect();
-    for s in discover_skills() {
+    let all_skills = discover_skills();
+    for s in &all_skills {
         if s.source == "spavn" && words.contains(&s.name.to_lowercase().as_str()) {
-            candidate_names.push(s.name);
+            candidate_names.push(s.name.clone());
         }
     }
 
@@ -218,22 +219,27 @@ pub fn expand_inline_skills(user_input: &str) -> (String, Vec<String>) {
     let mut extra_blocks = String::new();
 
     for name in candidate_names {
-        if let Some((entry, content)) = load_skill_content(&name) {
-            if !activated.contains(&entry.name) {
-                activated.push(entry.name.clone());
-                let capped = if content.chars().count() > 2_000 {
-                    let head: String = content.chars().take(2_000).collect();
-                    format!("{}\n… [skill truncated at 2000 chars]", head)
-                } else {
-                    content
-                };
-                extra_blocks.push_str(&format!(
-                    "\n\n<active_skill name=\"{}\" path=\"{}\">\n{}\n</active_skill>",
-                    entry.name,
-                    entry.path.display(),
-                    capped.trim()
-                ));
-            }
+        let clean = name.trim().trim_start_matches('@').to_lowercase();
+        let Some(entry) = all_skills.iter().find(|s| s.name.to_lowercase() == clean) else {
+            continue;
+        };
+        if activated.contains(&entry.name) {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&entry.path) {
+            activated.push(entry.name.clone());
+            let capped = if content.chars().count() > 2_000 {
+                let head: String = content.chars().take(2_000).collect();
+                format!("{}\n… [skill truncated at 2000 chars]", head)
+            } else {
+                content
+            };
+            extra_blocks.push_str(&format!(
+                "\n\n<active_skill name=\"{}\" path=\"{}\">\n{}\n</active_skill>",
+                entry.name,
+                entry.path.display(),
+                capped.trim()
+            ));
         }
     }
 

@@ -1155,16 +1155,16 @@ fn main() {
                 .map(|r| r.badge())
                 .unwrap_or_else(|| active_role.badge())
         };
-        let dragged_imgs = spavn::router::extract_dragged_images_info(&input);
-        let mut display_input = input.clone();
-        for img in &dragged_imgs {
-            let escaped = img.path.replace(' ', "\\ ");
-            display_input = display_input
-                .replace(&escaped, &format!("[🖼️ {}]", img.filename))
-                .replace(&img.path, &format!("[🖼️ {}]", img.filename));
-        }
-        let (_, term_cols) = hud::term_size();
         if !hud::is_fullscreen_active() {
+            let dragged_imgs = spavn::router::extract_dragged_images_info(&input);
+            let mut display_input = input.clone();
+            for img in &dragged_imgs {
+                let escaped = img.path.replace(' ', "\\ ");
+                display_input = display_input
+                    .replace(&escaped, &format!("[🖼️ {}]", img.filename))
+                    .replace(&img.path, &format!("[🖼️ {}]", img.filename));
+            }
+            let (_, term_cols) = hud::term_size();
             print!(
                 "{}",
                 hud::render_user_message_block(
@@ -1208,6 +1208,16 @@ fn main() {
                 &cwd,
                 &session_name,
                 &messages,
+            );
+            // Flush the cleared composer and newly submitted user bubble immediately before
+            // entering context compaction / turn setup so Enter feels instantaneous.
+            hud::fullscreen::render_live_spinner_fullscreen(
+                spavn::config::tr_en("Düşünülüyor", "Thinking"),
+                0.0,
+                &[],
+                0,
+                queued_message_count(),
+                None,
             );
         }
         ctx.session_path = Some(session_file.clone());
