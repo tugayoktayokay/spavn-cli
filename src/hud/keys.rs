@@ -262,7 +262,11 @@ pub(crate) fn match_orphaned_sgr_mouse_fragment(rem: &[u8]) -> Option<usize> {
 /// Polls stdin (`fd=0`) up to `timeout_ms` to coalesce split escape/mouse/OSC tails that
 /// arrive milliseconds after `\x1b` or `\x1b[...`.
 #[cfg(unix)]
-pub(crate) fn coalesce_escape_continuation(kbuf: &mut [u8], mut n: usize, timeout_ms: i32) -> usize {
+pub(crate) fn coalesce_escape_continuation(
+    kbuf: &mut [u8],
+    mut n: usize,
+    timeout_ms: i32,
+) -> usize {
     #[repr(C)]
     struct PollFd {
         fd: i32,
@@ -371,10 +375,9 @@ fn decode_csi_or_ss3_event(seq: &[u8]) -> Option<PickerEvent> {
     // Modified CSI arrows / Home / End: `\x1b[1;<mod><final>` or `\x1b[<mod><final>`.
     let body = &seq[2..seq.len() - 1];
     let final_b = seq[seq.len() - 1];
-    let is_mod_arrow = (body.starts_with(b"1;")
-        && body.len() == 3
-        && matches!(body[2], b'2'..=b'9'))
-        || (body.len() == 1 && matches!(body[0], b'2'..=b'9'));
+    let is_mod_arrow =
+        (body.starts_with(b"1;") && body.len() == 3 && matches!(body[2], b'2'..=b'9'))
+            || (body.len() == 1 && matches!(body[0], b'2'..=b'9'));
     if is_mod_arrow {
         return match final_b {
             b'A' => Some(PickerEvent::Nav(NavKey::Up)),
@@ -699,7 +702,8 @@ mod tests {
 
     #[test]
     fn decodes_modified_arrows_and_page_keys() {
-        let (evs, pend) = parse_picker_events(b"\x1b[1;2A\x1b[1;5B\x1b[5~\x1b[6~\x1b[1;5u\x1b[3;5~");
+        let (evs, pend) =
+            parse_picker_events(b"\x1b[1;2A\x1b[1;5B\x1b[5~\x1b[6~\x1b[1;5u\x1b[3;5~");
         assert_eq!(
             evs,
             vec![

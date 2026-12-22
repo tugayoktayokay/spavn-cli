@@ -1348,7 +1348,8 @@ pub fn interactive_select_model(current_key: &str, local_first: bool) -> Option<
                         let chosen = if vis.is_empty() {
                             None
                         } else {
-                            let cur = model_indices[prov_idx].min(cur_models.len().saturating_sub(1));
+                            let cur =
+                                model_indices[prov_idx].min(cur_models.len().saturating_sub(1));
                             let pos = vis.iter().position(|&i| i == cur).unwrap_or(0);
                             cur_models.get(vis[pos])
                         };

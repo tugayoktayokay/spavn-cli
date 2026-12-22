@@ -185,7 +185,8 @@ pub fn load_skill_content(name: &str) -> Option<(SkillEntry, String)> {
 pub fn inline_skill_tokens(user_input: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for token in user_input.split_whitespace() {
-        let trimmed = token.trim_start_matches(|c: char| matches!(c, '(' | '[' | '{' | '"' | '\'' | '`'));
+        let trimmed =
+            token.trim_start_matches(|c: char| matches!(c, '(' | '[' | '{' | '"' | '\'' | '`'));
         let Some(tag) = trimmed.strip_prefix('@') else {
             continue;
         };
@@ -342,7 +343,11 @@ mod tests {
         // Wrapped tokens in parens, quotes, or backticks still activate.
         assert_eq!(
             inline_skill_tokens("(@vitest) \"@rust\" `@telya`"),
-            vec!["vitest".to_string(), "rust".to_string(), "telya".to_string()]
+            vec![
+                "vitest".to_string(),
+                "rust".to_string(),
+                "telya".to_string()
+            ]
         );
     }
 
