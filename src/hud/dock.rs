@@ -451,6 +451,13 @@ pub fn compute_input_suggestions(input_buf: &str) -> Vec<(String, String)> {
             ),
             ("/new", tr_en("/new (Yeni Oturum)", "/new (New Session)")),
             (
+                "/name",
+                tr_en(
+                    "/name (Ajan İsmini Değiştir: /name Neo · /name reset)",
+                    "/name (Set Agent Name: /name Neo · /name reset)",
+                ),
+            ),
+            (
                 "/theme",
                 tr_en(
                     "/theme (TUI Teması: obsidian · tokyo · catppuccin · vesper · light)",

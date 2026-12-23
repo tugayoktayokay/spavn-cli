@@ -1,8 +1,8 @@
-                                                                        
-  Merhaba, bir markdown örneği göster                                   
-                                                                        
+ ┃                                                                      
+ ┃ Merhaba, bir markdown örneği göster                                  
+ ┃                                                                      
 
-  ✦ <agent>
+  ✦ <agent> <rule>
   
     ▎ Başlık
   

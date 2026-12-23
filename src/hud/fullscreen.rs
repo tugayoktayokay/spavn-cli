@@ -356,14 +356,7 @@ pub fn push_toast(text: &str) {
 }
 
 fn agent_display_name() -> String {
-    let cfg = crate::config::load_user_config();
-    if let Some(name) = cfg.agent_name {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    "spavn".to_string()
+    crate::config::agent_display_name()
 }
 
 /// Renders a compact Unicode block sparkline (`▁▂▃▄▅▆▇█`) from positive throughput samples.
@@ -1676,7 +1669,8 @@ fn build_top_bar(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "~".to_string());
 
-    let brand = format!("{}{}{}", BOLD, gradient_text("◆ SPAVN"), RESET);
+    let brand_label = format!("◆ {}", agent_display_name().to_uppercase());
+    let brand = format!("{}{}{}", BOLD, gradient_text(&brand_label), RESET);
     let project_seg = if branch.is_empty() {
         format!(" {}{}{}", t.muted, dir_name, RESET)
     } else if dirty > 0 {
@@ -2036,9 +2030,15 @@ fn build_welcome_canvas(meta: &FullScreenMeta, main_w: usize, body_rows: usize) 
     let t = theme();
     let mut content: Vec<String> = Vec::new();
 
-    // Minimalist geometric header
-    let title = format!("{}◆  S P A V N{}", BOLD, RESET);
-    let title_colored = format!("{}{}", BOLD, gradient_text("◆  S P A V N"));
+    // Minimalist geometric header — honours custom `agentName` (set via `/name`).
+    let agent_name = agent_display_name();
+    let spaced_brand: String = agent_name
+        .to_uppercase()
+        .chars()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title_colored = format!("{}{}", BOLD, gradient_text(&format!("◆  {}", spaced_brand)));
     let update_suffix = match crate::update::current_auto_update_banner() {
         Some(b) => match b.phase {
             crate::update::AutoUpdatePhase::Checking
@@ -2078,7 +2078,6 @@ fn build_welcome_canvas(meta: &FullScreenMeta, main_w: usize, body_rows: usize) 
     };
 
     content.push(center(&format!("{}{}", title_colored, RESET), main_w));
-    let _ = title;
     content.push(center(&subtitle, main_w));
     content.push(String::new());
 
@@ -2117,8 +2116,8 @@ fn build_welcome_canvas(meta: &FullScreenMeta, main_w: usize, body_rows: usize) 
                     "obsidian · tokyo · catppuccin · vesper · light",
                     t.accent_soft,
                 ),
+                ("/name", "Ajan ismini değiştir (ör. /name Neo)", t.success),
                 ("/resume", "Önceki oturuma devam et", t.text),
-                ("@dosya", "Dosyayı bağlama ekle", t.text),
                 ("Ctrl+B", "Sağ telemetri panelini aç/kapa", t.muted),
             ],
             card_w,
@@ -2317,23 +2316,22 @@ fn build_omp_status_footer(meta: &FullScreenMeta, cols: usize, sidebar_open: boo
     }
 }
 
-/// OMP-style headless user message bubble: full-width subtle `user_bg` surface with 1-row
-/// vertical breathing room and clean horizontal padding — the fill itself identifies the user.
+/// User message surface: elevated `user_bg` fill anchored by a crisp left accent rail (`┃`)
+/// so sent prompts stand out immediately even on pure-black terminals.
 fn render_omp_user_bubble(text: &str, width: usize) -> Vec<String> {
     let t = theme();
     let w = width.max(20);
-    let inner = w.saturating_sub(4).max(12);
+    let inner = w.saturating_sub(6).max(12);
+    let rail = format!(" {}┃{} ", t.user_bar, RESET);
     let mut out = Vec::new();
-    // Top breathing row inside the subtle surface
-    out.push(fit_width("", w, t.user_bg));
+    out.push(fit_width(&rail, w, t.user_bg));
     for raw_line in text.lines() {
         for wrapped in wrap_ansi_line(raw_line, inner) {
-            let line = format!("  {}{}", t.text, wrapped);
+            let line = format!("{}{}{}", rail, t.text, wrapped);
             out.push(fit_width(&line, w, t.user_bg));
         }
     }
-    // Bottom breathing row inside the subtle surface
-    out.push(fit_width("", w, t.user_bg));
+    out.push(fit_width(&rail, w, t.user_bg));
     out
 }
 
@@ -2531,10 +2529,17 @@ fn build_chat_lines(messages: &[ChatMessage], main_w: usize) -> Vec<String> {
                 continue;
             }
             let agent_name = agent_display_name();
-            raw_lines.push(format!(
-                "  {}✦{} {}{}{}{}",
+            let label = format!(
+                "  {}✦{} {}{}{}{} ",
                 t.accent, RESET, BOLD, t.text, agent_name, RESET
-            ));
+            );
+            let rule_len = content_w.saturating_sub(visible_width(&label));
+            let rule = if rule_len > 0 {
+                format!("{}{}{}", t.border, "─".repeat(rule_len), RESET)
+            } else {
+                String::new()
+            };
+            raw_lines.push(format!("{}{}", label, rule));
             raw_lines.extend(render_chat_markdown_lines(clean, content_w));
             raw_lines.push(String::new());
         }
@@ -3824,7 +3829,14 @@ mod tests {
         let agent = agent_display_name();
         let actual = rows
             .iter()
-            .map(|r| super::super::menus::strip_ansi(r).replace(&agent, "<agent>"))
+            .map(|r| {
+                let s = super::super::menus::strip_ansi(r).replace(&agent, "<agent>");
+                if let Some((prefix, _)) = s.split_once("✦ <agent> ─") {
+                    format!("{prefix}✦ <agent> <rule>")
+                } else {
+                    s
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let path = concat!(

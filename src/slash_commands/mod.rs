@@ -812,6 +812,63 @@ fn theme_save_note(saved: Result<(), String>) -> String {
 
 pub fn dispatch_slash_command(input: &str, c: &mut SlashCtx<'_>) -> SlashOutcome {
     let trimmed = input.trim();
+    if trimmed == "/name" || trimmed.starts_with("/name ") {
+        let arg = trimmed.strip_prefix("/name").unwrap_or("").trim();
+        let msg = if arg.is_empty() {
+            let cur = crate::config::agent_display_name();
+            format!(
+                "✨ {} ({})",
+                crate::config::tr_en(
+                    &format!("Aktif ajan ismi: {}", cur),
+                    &format!("Active agent name: {}", cur),
+                ),
+                crate::config::tr_en(
+                    "/name <isim> ile değiştir · /name reset ile sıfırla",
+                    "/name <name> to rename · /name reset to restore default",
+                )
+            )
+        } else if matches!(
+            arg.to_ascii_lowercase().as_str(),
+            "reset" | "default" | "clear" | "spavn"
+        ) {
+            let saved = crate::config::update_user_config(|cfg| cfg.agent_name = None);
+            refresh_system_prompt(c.cwd, c.endpoint, c.session_file, c.messages);
+            hud::fullscreen::invalidate_screen_diff();
+            format!(
+                "✨ {}{}",
+                crate::config::tr_en(
+                    "Ajan ismi varsayılana sıfırlandı: SPAVN",
+                    "Agent name reset to default: SPAVN",
+                ),
+                theme_save_note(saved)
+            )
+        } else {
+            let clean = crate::config::sanitize_agent_name(Some(arg));
+            let saved = crate::config::update_user_config(|cfg| {
+                cfg.agent_name = if clean == "SPAVN" {
+                    None
+                } else {
+                    Some(clean.clone())
+                };
+            });
+            refresh_system_prompt(c.cwd, c.endpoint, c.session_file, c.messages);
+            hud::fullscreen::invalidate_screen_diff();
+            format!(
+                "✨ {}{}",
+                crate::config::tr_en(
+                    &format!("Ajan ismi güncellendi: {}", clean),
+                    &format!("Agent name updated: {}", clean),
+                ),
+                theme_save_note(saved)
+            )
+        };
+        if hud::is_fullscreen_active() {
+            hud::push_notice(&msg);
+        } else {
+            println!("\n{}", msg);
+        }
+        return SlashOutcome::Handled;
+    }
     if trimmed == "/theme" || trimmed.starts_with("/theme ") {
         let arg = trimmed.strip_prefix("/theme").unwrap_or("").trim();
         let msg = if arg.is_empty() {
