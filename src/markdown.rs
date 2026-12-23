@@ -2617,12 +2617,13 @@ mod robustness_tests {
     fn fullscreen_width_render_hides_raw_fences_behind_box_frame() {
         let md = "Örnek:\n```rust\nfn main() {}\n```\n";
         let out = MarkdownStreamRenderer::render_to_string_for_width(md, 60);
-        assert!(!out.contains("```"), "raw fence leaked: {out}");
-        assert!(out.contains("╭─"), "expected opening frame: {out}");
-        assert!(out.contains("rust"), "expected lang label: {out}");
-        assert!(out.contains("│"), "expected code gutter: {out}");
-        assert!(out.contains("fn main"), "expected code body: {out}");
-        assert!(out.contains("╰"), "expected closing frame: {out}");
+        let plain = crate::tools::strip_ansi_codes_for_diag(&out);
+        assert!(!plain.contains("```"), "raw fence leaked: {plain}");
+        assert!(plain.contains("╭─"), "expected opening frame: {plain}");
+        assert!(plain.contains("rust"), "expected lang label: {plain}");
+        assert!(plain.contains("│"), "expected code gutter: {plain}");
+        assert!(plain.contains("fn main"), "expected code body: {plain}");
+        assert!(plain.contains("╰"), "expected closing frame: {plain}");
     }
 
     #[test]
@@ -2657,13 +2658,14 @@ mod robustness_tests {
     fn streaming_code_block_supports_nested_fences_and_line_numbers() {
         let md = "````markdown\n```rust\nfn main() {}\n```\n````\n";
         let out = MarkdownStreamRenderer::render_to_string(md);
-        assert!(out.contains("markdown"), "expected lang label: {out}");
-        assert!(out.contains("  1 "), "expected line 1 gutter: {out}");
-        assert!(out.contains("  2 "), "expected line 2 gutter: {out}");
-        assert!(out.contains("  3 "), "expected line 3 gutter: {out}");
+        let plain = crate::tools::strip_ansi_codes_for_diag(&out);
+        assert!(plain.contains("markdown"), "expected lang label: {plain}");
+        assert!(plain.contains("  1 "), "expected line 1 gutter: {plain}");
+        assert!(plain.contains("  2 "), "expected line 2 gutter: {plain}");
+        assert!(plain.contains("  3 "), "expected line 3 gutter: {plain}");
         assert!(
-            out.contains("```rust"),
-            "nested triple backticks must stay inside block: {out}"
+            plain.contains("```rust"),
+            "nested triple backticks must stay inside block: {plain}"
         );
     }
 
