@@ -318,19 +318,35 @@ pub fn target_triple() -> Option<&'static str> {
         ("macos", "x86_64") => Some("x86_64-apple-darwin"),
         ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
         ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
+        ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
         _ => None,
     }
 }
 
-/// URL of the latest release's prebuilt asset for this platform: `spavn-{target}.tar.gz`.
+/// Release archive filename for an explicit target triple (`spavn-{target}.zip` on Windows,
+/// `spavn-{target}.tar.gz` on Unix).
+pub fn asset_filename_for_target(target: &str) -> String {
+    if target.contains("windows") {
+        format!("spavn-{target}.zip")
+    } else {
+        format!("spavn-{target}.tar.gz")
+    }
+}
+
+/// Release archive filename for this host.
+pub fn asset_filename() -> Option<String> {
+    target_triple().map(asset_filename_for_target)
+}
+
+/// URL of the latest release's prebuilt asset for this platform (`spavn-{target}.tar.gz` or `.zip`).
 ///
 /// A deterministic URL (no GitHub API round-trip) so `/update` can download in place directly.
 /// Returns `None` on platforms whose asset naming is unknown, leaving the check-only path intact.
 pub fn asset_url() -> Option<String> {
     let slug = repo_slug()?;
-    let target = target_triple()?;
+    let filename = asset_filename()?;
     Some(format!(
-        "https://github.com/{slug}/releases/latest/download/spavn-{target}.tar.gz"
+        "https://github.com/{slug}/releases/latest/download/{filename}"
     ))
 }
 
@@ -520,8 +536,10 @@ pub fn fetch_verified_asset_binary() -> Result<PathBuf, AssetError> {
             .as_nanos()
     ));
     let _ = std::fs::create_dir_all(&base);
-    let tarball = base.join("spavn.tar.gz");
-    let sidecar_path = base.join("spavn.tar.gz.sha256");
+    let is_zip = url.ends_with(".zip");
+    let archive_name = if is_zip { "spavn.zip" } else { "spavn.tar.gz" };
+    let tarball = base.join(archive_name);
+    let sidecar_path = base.join(format!("{archive_name}.sha256"));
 
     let downloaded = std::process::Command::new("curl")
         .args([
@@ -573,50 +591,99 @@ pub fn fetch_verified_asset_binary() -> Result<PathBuf, AssetError> {
         return Err(AssetError::ChecksumMismatch(reason));
     }
 
-    let listing_out = std::process::Command::new("tar")
-        .args(["-tzf", tarball.to_string_lossy().as_ref()])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    if let Some(ref listing) = listing_out {
-        if let Err(reason) = validate_tar_entries(listing) {
-            let _ = std::fs::remove_dir_all(&base);
-            return Err(AssetError::ChecksumMismatch(reason));
+    let extracted = if is_zip {
+        // Windows 10/11 ships bsdtar (`tar -tf` / `tar -xf` handles `.zip`); fall back to
+        // PowerShell `Expand-Archive` if `tar` is missing or fails.
+        let mut tar_ok = false;
+        if let Some(listing) = std::process::Command::new("tar")
+            .args(["-tf", tarball.to_string_lossy().as_ref()])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        {
+            if let Err(reason) = validate_tar_entries(&listing) {
+                let _ = std::fs::remove_dir_all(&base);
+                return Err(AssetError::ChecksumMismatch(reason));
+            }
+            tar_ok = std::process::Command::new("tar")
+                .args([
+                    "-xf",
+                    tarball.to_string_lossy().as_ref(),
+                    "-C",
+                    base.to_string_lossy().as_ref(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
         }
+        #[cfg(windows)]
+        let ps_fallback = !tar_ok && {
+            let ps_cmd = format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                tarball.to_string_lossy().replace('\'', "''"),
+                base.to_string_lossy().replace('\'', "''"),
+            );
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = std::process::Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            cmd.status().map(|s| s.success()).unwrap_or(false)
+        };
+        #[cfg(not(windows))]
+        let ps_fallback = false;
+        tar_ok || ps_fallback
     } else {
-        let _ = std::fs::remove_dir_all(&base);
-        return Err(AssetError::Unavailable);
-    }
-
-    let verbose_out = std::process::Command::new("tar")
-        .args(["-tvzf", tarball.to_string_lossy().as_ref()])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    if let Some(ref verbose) = verbose_out {
-        if let Err(reason) = validate_tar_verbose_listing(verbose) {
+        let listing_out = std::process::Command::new("tar")
+            .args(["-tzf", tarball.to_string_lossy().as_ref()])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        if let Some(ref listing) = listing_out {
+            if let Err(reason) = validate_tar_entries(listing) {
+                let _ = std::fs::remove_dir_all(&base);
+                return Err(AssetError::ChecksumMismatch(reason));
+            }
+        } else {
             let _ = std::fs::remove_dir_all(&base);
-            return Err(AssetError::ChecksumMismatch(reason));
+            return Err(AssetError::Unavailable);
         }
-    } else {
-        let _ = std::fs::remove_dir_all(&base);
-        return Err(AssetError::Unavailable);
-    }
 
-    let extracted = std::process::Command::new("tar")
-        .args([
-            "-xzf",
-            tarball.to_string_lossy().as_ref(),
-            "-C",
-            base.to_string_lossy().as_ref(),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        let verbose_out = std::process::Command::new("tar")
+            .args(["-tvzf", tarball.to_string_lossy().as_ref()])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        if let Some(ref verbose) = verbose_out {
+            if let Err(reason) = validate_tar_verbose_listing(verbose) {
+                let _ = std::fs::remove_dir_all(&base);
+                return Err(AssetError::ChecksumMismatch(reason));
+            }
+        } else {
+            let _ = std::fs::remove_dir_all(&base);
+            return Err(AssetError::Unavailable);
+        }
+
+        std::process::Command::new("tar")
+            .args([
+                "-xzf",
+                tarball.to_string_lossy().as_ref(),
+                "-C",
+                base.to_string_lossy().as_ref(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
 
     let bin_src = if extracted {
         if let Some(found) = find_binary(&base) {
@@ -669,7 +736,7 @@ pub fn fetch_asset_binary() -> Option<PathBuf> {
 /// Locates the extracted `spavn` binary: a flat one at the archive root first, then a recursive
 /// search under nested folders. Keeps `/update` resilient to how a release tarball is laid out.
 fn find_binary(dir: &std::path::Path) -> Option<PathBuf> {
-    for name in ["spavn", "spawn"] {
+    for name in ["spavn.exe", "spavn", "spawn.exe", "spawn"] {
         let flat = dir.join(name);
         if flat.exists() && flat.is_file() {
             return Some(flat);
@@ -682,7 +749,10 @@ fn find_binary(dir: &std::path::Path) -> Option<PathBuf> {
                 if let Some(found) = find_binary(&path) {
                     return Some(found);
                 }
-            } else if matches!(entry.file_name().to_str(), Some("spavn" | "spawn")) {
+            } else if matches!(
+                entry.file_name().to_str(),
+                Some("spavn.exe" | "spavn" | "spawn.exe" | "spawn")
+            ) {
                 return Some(path);
             }
         }
@@ -720,10 +790,15 @@ pub fn is_externally_managed() -> bool {
 /// Target path for in-place self-updates (`SPAVN_INSTALL_DIR`, else a non-`target/` running binary,
 /// else `~/.local/bin/spavn`).
 pub fn install_target_binary() -> PathBuf {
+    #[cfg(windows)]
+    let bin_name = "spavn.exe";
+    #[cfg(not(windows))]
+    let bin_name = "spavn";
+
     if let Ok(dir) = std::env::var("SPAVN_INSTALL_DIR") {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("spavn");
+            return PathBuf::from(trimmed).join(bin_name);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -736,7 +811,7 @@ pub fn install_target_binary() -> PathBuf {
             return exe;
         }
     }
-    crate::config::home_dir().join(".local/bin/spavn")
+    crate::config::home_dir().join(".local/bin").join(bin_name)
 }
 
 /// Manual installer fallback command (shown only when prebuilt asset is unavailable).
@@ -783,10 +858,9 @@ fn release_has_platform_asset(parsed: &serde_json::Value) -> bool {
     let Some(assets) = parsed.get("assets").and_then(|v| v.as_array()) else {
         return true;
     };
-    let Some(target) = target_triple() else {
+    let Some(expected) = asset_filename() else {
         return false;
     };
-    let expected = format!("spavn-{target}.tar.gz");
     assets
         .iter()
         .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
@@ -1334,9 +1408,22 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn target_triple_is_none_on_windows_tarball_channel() {
-        assert_eq!(target_triple(), None);
-        assert_eq!(asset_url(), None);
+    fn target_triple_and_asset_url_support_windows_zip_channel() {
+        assert_eq!(target_triple(), Some("x86_64-pc-windows-msvc"));
+        let url = asset_url().expect("windows release asset URL");
+        assert!(url.ends_with("/releases/latest/download/spavn-x86_64-pc-windows-msvc.zip"));
+    }
+
+    #[test]
+    fn asset_filename_uses_zip_on_windows_and_tar_gz_on_unix() {
+        assert_eq!(
+            asset_filename_for_target("x86_64-pc-windows-msvc"),
+            "spavn-x86_64-pc-windows-msvc.zip"
+        );
+        assert_eq!(
+            asset_filename_for_target("aarch64-apple-darwin"),
+            "spavn-aarch64-apple-darwin.tar.gz"
+        );
     }
 
     #[cfg(unix)]
@@ -1511,7 +1598,7 @@ pkg/spavn
             let with_host = serde_json::json!({
                 "tag_name": "v0.3.5",
                 "assets": [
-                    {"name": format!("spavn-{triple}.tar.gz")}
+                    {"name": asset_filename_for_target(triple)}
                 ]
             });
             assert!(release_has_platform_asset(&with_host));

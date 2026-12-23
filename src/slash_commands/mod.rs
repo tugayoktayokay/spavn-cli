@@ -106,11 +106,30 @@ pub(crate) fn stage_binary(src: &Path, dest: &Path) -> bool {
                 .status();
         }
     }
-    if std::fs::rename(&tmp, dest).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
+    #[cfg(windows)]
+    {
+        // Windows forbids overwriting a running `.exe` directly, but allows renaming it out of
+        // the way first (`spavn.exe` -> `spavn.exe.old`) and moving the fresh binary into place.
+        let backup = parent.join(format!("{}.old", name));
+        let _ = std::fs::remove_file(&backup);
+        let moved_old = dest.exists() && std::fs::rename(dest, &backup).is_ok();
+        if std::fs::rename(&tmp, dest).is_err() {
+            if moved_old {
+                let _ = std::fs::rename(&backup, dest);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
     }
-    true
+    #[cfg(not(windows))]
+    {
+        if std::fs::rename(&tmp, dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
 }
 
 /// Points `spvn` at `spavn` as a symlink, matching `install.sh`, and also keeps
@@ -127,6 +146,9 @@ fn link_alias_in(binary: &Path, user_bin: Option<&Path>) {
     let Some(parent) = binary.parent() else {
         return;
     };
+    #[cfg(windows)]
+    let alias = parent.join("spvn.exe");
+    #[cfg(not(windows))]
     let alias = parent.join("spvn");
     let _ = std::fs::remove_file(&alias);
     #[cfg(unix)]
