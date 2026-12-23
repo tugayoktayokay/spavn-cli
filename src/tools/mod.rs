@@ -24,6 +24,8 @@ mod tests;
 pub mod todo;
 pub mod web;
 pub mod web_search;
+#[cfg(windows)]
+pub mod win_sandbox;
 pub mod yield_tool;
 
 pub(crate) use archive::*;

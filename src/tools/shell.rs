@@ -849,6 +849,28 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
                 Ok(c) => c,
                 Err(e) => return e,
             }
+        } else if ctx.sandbox && cfg!(windows) {
+            let res = if low_shell.contains("pwsh") || low_shell.contains("powershell") {
+                sandboxed_command(
+                    &ctx.policy.cwd,
+                    &shell_bin,
+                    &[
+                        "-NoLogo",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        command,
+                    ],
+                )
+            } else if low_shell.ends_with("cmd.exe") || low_shell == "cmd" {
+                sandboxed_command(&ctx.policy.cwd, &shell_bin, &["/C", command])
+            } else {
+                sandboxed_command(&ctx.policy.cwd, &shell_bin, &["-c", &wrapped_cmd])
+            };
+            match res {
+                Ok(c) => c,
+                Err(e) => return e,
+            }
         } else if ctx.sandbox {
             return "BLOCKED by --sandbox: only POSIX shells can be sandboxed; set SPAVN_SHELL to bash/zsh/sh.".to_string();
         } else if cfg!(target_os = "macos")
@@ -1768,6 +1790,11 @@ pub(crate) fn sandboxed_command(
             return Ok(c);
         }
     }
+    #[cfg(windows)]
+    {
+        super::win_sandbox::build_sandbox_wrapper_command(workspace_root, program, args)
+    }
+    #[cfg(not(windows))]
     Err("BLOCKED by --sandbox: no sandbox runtime found (macOS needs /usr/bin/sandbox-exec, Linux needs bubblewrap `bwrap`). Refusing to run unconfined.".to_string())
 }
 

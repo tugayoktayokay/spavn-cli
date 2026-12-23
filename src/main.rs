@@ -103,6 +103,10 @@ fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = spavn::tools::win_sandbox::maybe_run_from_cli_args() {
+        std::process::exit(code);
+    }
     let _tool_shutdown_guard = PersistentToolShutdownGuard;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
