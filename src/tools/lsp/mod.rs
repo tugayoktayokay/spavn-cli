@@ -217,11 +217,11 @@ fn format_diagnostics(diags: &[Value], uri: &str, workspace_root: &Path) -> Stri
             norm_p
                 .strip_prefix(&norm_workspace)
                 .ok()
-                .map(|r| r.to_string_lossy().to_string())
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
         })
         .unwrap_or_else(|| {
             uri_to_path(uri)
-                .map(|p| p.to_string_lossy().to_string())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|| uri.to_string())
         });
 

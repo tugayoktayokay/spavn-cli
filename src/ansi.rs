@@ -218,7 +218,13 @@ pub fn file_path_to_uri(path: &str, line: Option<usize>) -> Option<String> {
             .join(clean)
     };
     let norm = normalize_path_lexical(&abs);
-    let encoded = percent_encode_file_path(&norm.to_string_lossy());
+    let norm_slash = norm.to_string_lossy().replace('\\', "/");
+    let uri_path = if norm_slash.starts_with('/') {
+        norm_slash
+    } else {
+        format!("/{}", norm_slash)
+    };
+    let encoded = percent_encode_file_path(&uri_path);
     let frag = line
         .or(parsed_line)
         .filter(|&l| l > 0)

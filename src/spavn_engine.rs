@@ -1087,13 +1087,17 @@ fn artifact_has_file_in_cwd(cwd: &str, art: &KnowledgeArtifact) -> bool {
     if art.files.is_empty() {
         return false;
     }
-    let cwd_norm = cwd.trim_end_matches('/');
+    let cwd_norm = cwd.replace('\\', "/");
+    let cwd_norm = cwd_norm.trim_end_matches('/');
     if cwd_norm.is_empty() {
         return true;
     }
     art.files.iter().any(|f| {
         let p = Path::new(f);
-        !p.is_absolute() || f == cwd_norm || f.starts_with(&format!("{}/", cwd_norm))
+        let f_norm = f.replace('\\', "/");
+        (!p.is_absolute() && !p.has_root())
+            || f_norm == cwd_norm
+            || f_norm.starts_with(&format!("{}/", cwd_norm))
     })
 }
 

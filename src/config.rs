@@ -687,6 +687,38 @@ pub fn python_bin() -> &'static str {
     }
 }
 
+/// Resolves a `bash` binary for executing `.sh`/`.bash` hooks and project checks.
+/// On Windows, `bash.exe` is often installed with Git for Windows outside `PATH`,
+/// so standard Git Bash locations are checked as a fallback.
+pub fn bash_bin() -> String {
+    #[cfg(windows)]
+    {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("bash.exe");
+                if candidate.is_file() {
+                    return candidate.display().to_string();
+                }
+            }
+        }
+        for fallback in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\usr\bin\bash.exe",
+        ] {
+            if Path::new(fallback).is_file() {
+                return fallback.to_string();
+            }
+        }
+        "bash".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "bash".to_string()
+    }
+}
+
 pub fn spavn_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("SPAVN_HOME") {
         let p = PathBuf::from(custom);

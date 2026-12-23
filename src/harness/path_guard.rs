@@ -13,7 +13,7 @@ use crate::config::expand_user_path;
 /// Expands `~`, then resolves a relative path against `cwd`.
 fn absolute(cwd: &Path, raw: &str) -> PathBuf {
     let expanded = expand_user_path(raw);
-    if expanded.is_absolute() {
+    if expanded.is_absolute() || expanded.has_root() {
         expanded
     } else {
         cwd.join(expanded)
@@ -43,7 +43,7 @@ fn resolve(path: &Path) -> PathBuf {
     // A broken symlink still names a destination; following it is exactly the escape we care
     // about. `canonicalize` fails for it, so read the link explicitly.
     if let Ok(dest) = fs::read_link(path) {
-        let dest = if dest.is_absolute() {
+        let dest = if dest.is_absolute() || dest.has_root() {
             dest
         } else {
             path.parent().unwrap_or(Path::new(".")).join(dest)
@@ -79,7 +79,8 @@ pub fn guard_write_target(cwd: &Path, raw: &str) -> Result<(), String> {
     if raw.is_empty() {
         return Ok(());
     }
-    let explicit = Path::new(raw).is_absolute() || raw.starts_with('~');
+    let explicit =
+        Path::new(raw).is_absolute() || Path::new(raw).has_root() || raw.starts_with('~');
     if explicit {
         return Ok(());
     }

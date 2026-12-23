@@ -1,5 +1,44 @@
 use super::*;
 
+/// Applies the minimal safe environment to a spawned stdio MCP child process.
+///
+/// Clears the inherited environment so exported API keys/secrets do not leak into
+/// third-party MCP servers, while preserving `PATH`, `HOME`, and (on Windows) the
+/// core OS/profile variables required by native binaries like OpenSSH (`ssh.exe`),
+/// Winsock/DNS, and runtime loaders.
+fn apply_mcp_child_env(cmd: &mut Command, inherited_path: &str, expanded_env: &[(String, String)]) {
+    cmd.env_clear()
+        .env("PATH", inherited_path)
+        .env("HOME", crate::config::home_dir());
+    #[cfg(windows)]
+    {
+        const WINDOWS_SAFE_ENV_KEYS: &[&str] = &[
+            "SYSTEMROOT",
+            "WINDIR",
+            "SystemDrive",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "ProgramData",
+            "TEMP",
+            "TMP",
+            "USERNAME",
+            "USERDOMAIN",
+            "COMPUTERNAME",
+            "COMSPEC",
+            "OS",
+        ];
+        for key in WINDOWS_SAFE_ENV_KEYS {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+    cmd.envs(expanded_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+}
+
 /// Runs one JSON-RPC exchange against a stdio MCP server and formats the reply.
 ///
 /// Split out of the `lsp` dispatcher so the transport can be exercised against a throwaway server
@@ -43,12 +82,9 @@ pub(crate) fn call_stdio_mcp(
             (k.clone(), value)
         })
         .collect();
-    cmd.args(&expanded_args)
-        .env_clear()
-        .env("PATH", inherited_path)
-        .env("HOME", crate::config::home_dir())
-        .envs(expanded_env)
-        .stdin(std::process::Stdio::piped())
+    cmd.args(&expanded_args);
+    apply_mcp_child_env(&mut cmd, &inherited_path, &expanded_env);
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     detach_console(&mut cmd);
@@ -513,12 +549,9 @@ fn fetch_raw_mcp_probe(srv: &crate::config::McpServerConfig) -> McpServerProbeRe
         })
         .collect();
     let mut cmd = Command::new(&expanded_bin);
-    cmd.args(&expanded_args)
-        .env_clear()
-        .env("PATH", inherited_path)
-        .env("HOME", crate::config::home_dir())
-        .envs(expanded_env)
-        .stdin(std::process::Stdio::piped())
+    cmd.args(&expanded_args);
+    apply_mcp_child_env(&mut cmd, &inherited_path, &expanded_env);
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     detach_console(&mut cmd);

@@ -359,7 +359,8 @@ pub(crate) fn native_search_fallback(
             if line.len() > 500 {
                 continue;
             }
-            if terms.iter().any(|t| line.contains(t.as_str())) {
+            let line_low = line.to_lowercase();
+            if terms.iter().any(|t| line_low.contains(&t.to_lowercase())) {
                 if ctx_n > 0 {
                     let start = idx.saturating_sub(ctx_n);
                     let end = (idx + ctx_n).min(all_lines.len().saturating_sub(1));
@@ -2196,7 +2197,7 @@ mod remote_fallback_tests {
             "the parked status must become the exit code: {cmd}"
         );
         // The payload is handed to `ssh <host> <cmd>`, so it has to parse as POSIX sh.
-        let parsed = std::process::Command::new("sh")
+        let parsed = std::process::Command::new(crate::config::bash_bin())
             .args(["-n", "-c", &cmd])
             .stdin(std::process::Stdio::null())
             .output()
@@ -2212,7 +2213,7 @@ mod remote_fallback_tests {
     fn capped_remote_pipe_keeps_the_exit_status_and_the_cap() {
         use super::capped_remote_pipe;
         let run = |cmd: &str| {
-            std::process::Command::new("sh")
+            std::process::Command::new(crate::config::bash_bin())
                 .args(["-c", &capped_remote_pipe(cmd, 5)])
                 .output()
                 .expect("sh")

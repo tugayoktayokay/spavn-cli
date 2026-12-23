@@ -127,7 +127,7 @@ fn resolve_adapter(cwd: &Path, name: &str) -> Option<AdapterConfig> {
     merged.insert(
         "debugpy".to_string(),
         AdapterConfig {
-            command: "python3".to_string(),
+            command: crate::config::python_bin().to_string(),
             args: vec!["-m".to_string(), "debugpy.adapter".to_string()],
             connect_mode: "stdio".to_string(),
             host: None,
@@ -1044,7 +1044,7 @@ while True:
         .unwrap();
         fs::write(
             dir.join(".spavn/dap.json"),
-            json!({"adapters": {"fake": {"command": "python3", "args": [adapter.to_string_lossy()]}}})
+            json!({"adapters": {"fake": {"command": crate::config::python_bin(), "args": [adapter.to_string_lossy()]}}})
                 .to_string(),
         )
         .unwrap();
@@ -1122,7 +1122,7 @@ while True:
         fs::write(
             dir.join(".spavn/dap.json"),
             json!({"adapters": {"fake_tcp": {
-                "command": "python3",
+                "command": crate::config::python_bin(),
                 "args": [adapter.to_string_lossy()],
                 "connectMode": "socket"
             }}})
@@ -1147,6 +1147,7 @@ while True:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_socket_adapter_roundtrip() {
         let _guard = TEST_DAP_LOCK.lock().unwrap();
@@ -1208,7 +1209,7 @@ while True:
         fs::write(
             dir.join(".spavn/dap.json"),
             json!({"adapters": {"fake_unix": {
-                "command": "python3",
+                "command": crate::config::python_bin(),
                 "args": [adapter.to_string_lossy()],
                 "connectMode": "unix"
             }}})

@@ -3850,7 +3850,8 @@ mod tests {
         let expected = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/snapshots/chat_frame.txt"
-        ));
+        ))
+        .replace("\r\n", "\n");
         assert_eq!(
             actual.trim_end(),
             expected.trim_end(),

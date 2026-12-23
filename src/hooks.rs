@@ -158,8 +158,18 @@ fn command_for(script: &HookScript) -> Result<Command, String> {
             Ok(c)
         }
         "sh" | "bash" | "" => {
-            let mut c = Command::new("bash");
-            c.arg(&script.path);
+            let mut c = Command::new(crate::config::bash_bin());
+            #[cfg(windows)]
+            {
+                let clean = crate::guard::strip_windows_verbatim(script.path.clone())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                c.arg(clean);
+            }
+            #[cfg(not(windows))]
+            {
+                c.arg(&script.path);
+            }
             Ok(c)
         }
         "js" | "mjs" | "cjs" | "ts" => Err(format!(

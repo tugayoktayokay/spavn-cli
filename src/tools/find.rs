@@ -254,7 +254,7 @@ pub(crate) fn exec_find(ctx: &mut ToolContext, args: &Value) -> String {
             .strip_prefix(&ws_root)
             .unwrap_or(fpath)
             .to_string_lossy()
-            .to_string();
+            .replace('\\', "/");
         let rel_low = rel.to_lowercase();
         let path_bonus: f32 = query_terms
             .iter()

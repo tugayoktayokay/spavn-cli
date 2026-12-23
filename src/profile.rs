@@ -316,8 +316,8 @@ impl ProjectProfile {
         path.strip_prefix(&self.root)
             .ok()
             .filter(|rel| !rel.as_os_str().is_empty())
-            .map(|rel| rel.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string_lossy().to_string())
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"))
     }
 
     fn bullet_list(&self, items: &[PathBuf], indent: &str) -> String {

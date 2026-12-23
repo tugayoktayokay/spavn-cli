@@ -90,7 +90,7 @@ pub struct PathPolicy {
 impl PathPolicy {
     pub fn new(workspace_root: &Path) -> Self {
         let cfg = load_user_config();
-        let home = home_dir();
+        let home = canonicalize_soft(&home_dir());
         let cwd = canonicalize_soft(workspace_root);
         let mut workspace_roots = vec![cwd.clone()];
         let mut allow = Vec::new();
@@ -119,11 +119,14 @@ impl PathPolicy {
 
     #[cfg(test)]
     pub fn for_test(cwd: &str, workspace: &str, protected: Vec<&str>) -> Self {
-        let home = home_dir();
+        let home = canonicalize_soft(&home_dir());
         Self {
-            cwd: PathBuf::from(cwd),
-            workspace_roots: vec![PathBuf::from(workspace)],
-            protected: protected.into_iter().map(PathBuf::from).collect(),
+            cwd: normalize_lexical(Path::new(cwd)),
+            workspace_roots: vec![normalize_lexical(Path::new(workspace))],
+            protected: protected
+                .into_iter()
+                .map(|p| normalize_lexical(Path::new(p)))
+                .collect(),
             allow: Vec::new(),
             home,
         }
@@ -169,12 +172,17 @@ impl PathPolicy {
 
         if write {
             for sys in SYSTEM_WRITE_DENY {
-                let root = PathBuf::from(sys);
+                let root = normalize_lexical(Path::new(sys));
                 if path == root || path.starts_with(&root) {
                     return PathRisk::Deny {
                         reason: format!("system directory ({}) write is protected", sys),
                     };
                 }
+            }
+            if is_windows_system_dir(&path) {
+                return PathRisk::Deny {
+                    reason: format!("system directory ({}) write is protected", path.display()),
+                };
             }
             if path.parent().is_none() {
                 return PathRisk::Deny {
@@ -926,19 +934,54 @@ fn classify_target(policy: &PathPolicy, token: &Tok) -> TargetKind {
     TargetKind::Plain
 }
 
+fn is_windows_system_dir(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let s = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let rest = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+        let after_drive = rest.get(2..).unwrap_or(rest);
+        const WIN_SYS_DIRS: &[&str] = &[
+            "\\windows",
+            "\\program files",
+            "\\program files (x86)",
+            "\\programdata",
+        ];
+        WIN_SYS_DIRS.iter().any(|dir| {
+            after_drive == *dir
+                || after_drive
+                    .strip_prefix(dir)
+                    .is_some_and(|tail| tail.starts_with('\\'))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn is_critical_path(policy: &PathPolicy, path: &Path) -> bool {
-    if path == Path::new("/") || path == policy.home {
+    if path.parent().is_none() || path == normalize_lexical(Path::new("/")) || path == policy.home {
         return true;
     }
     if policy.workspace_roots.iter().any(|root| path == root) {
         return true;
     }
-    if EXACT_CRITICAL.iter().any(|root| path == Path::new(root)) {
+    if EXACT_CRITICAL
+        .iter()
+        .any(|root| path == normalize_lexical(Path::new(root)))
+    {
+        return true;
+    }
+    if is_windows_system_dir(path) {
         return true;
     }
     SYSTEM_ROOTS.iter().any(|root| {
-        let root = Path::new(root);
-        path == root || path.starts_with(root)
+        let root = normalize_lexical(Path::new(root));
+        path == root || path.starts_with(&root)
     })
 }
 
@@ -1004,16 +1047,15 @@ fn is_secret_path(policy: &PathPolicy, path: &Path) -> bool {
 
 fn is_temp_path(path: &Path) -> bool {
     let mut roots = vec![
-        PathBuf::from("/tmp"),
-        PathBuf::from("/private/tmp"),
-        PathBuf::from("/var/tmp"),
-        PathBuf::from("/private/var/tmp"),
-        PathBuf::from("/var/folders"),
-        PathBuf::from("/private/var/folders"),
+        normalize_lexical(Path::new("/tmp")),
+        normalize_lexical(Path::new("/private/tmp")),
+        normalize_lexical(Path::new("/var/tmp")),
+        normalize_lexical(Path::new("/private/var/tmp")),
+        normalize_lexical(Path::new("/var/folders")),
+        normalize_lexical(Path::new("/private/var/folders")),
     ];
-    if let Ok(tmp) = std::env::temp_dir().canonicalize() {
-        roots.push(tmp);
-    }
+    let tmp = canonicalize_soft(&std::env::temp_dir());
+    roots.push(tmp);
     under_any(path, &roots)
 }
 
@@ -1028,6 +1070,7 @@ fn looks_remote(raw: &str) -> bool {
         return !prefix.is_empty()
             && prefix.len() > 1
             && !prefix.contains('/')
+            && !prefix.contains('\\')
             && (rest.starts_with('/') || rest.starts_with('~'));
     }
     false
@@ -1038,7 +1081,7 @@ fn expand_path(raw: &str, home: &Path, cwd: &Path) -> PathBuf {
     if raw == "~" {
         return home.to_path_buf();
     }
-    if let Some(rest) = raw.strip_prefix("~/") {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         return home.join(rest);
     }
     if raw == "$HOME" || raw == "${HOME}" {
@@ -1047,21 +1090,55 @@ fn expand_path(raw: &str, home: &Path, cwd: &Path) -> PathBuf {
     if let Some(rest) = raw
         .strip_prefix("$HOME/")
         .or_else(|| raw.strip_prefix("${HOME}/"))
+        .or_else(|| raw.strip_prefix("$HOME\\"))
+        .or_else(|| raw.strip_prefix("${HOME}\\"))
     {
         return home.join(rest);
     }
     let path = PathBuf::from(raw);
-    if path.is_absolute() {
+    if path.is_absolute() || path.has_root() {
         path
     } else {
         cwd.join(path)
     }
 }
 
-pub fn canonicalize_soft(path: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return canonical;
+/// Strips the Windows `\\?\` verbatim prefix returned by `std::fs::canonicalize` so
+/// canonical paths compare cleanly against normal `C:\...` paths (`home_dir()`, `temp_dir()`,
+/// user config entries, etc.).
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(unc) = s.strip_prefix("\\\\?\\UNC\\") {
+            return PathBuf::from(format!("\\\\{}", unc));
+        }
+        if let Some(rest) = s.strip_prefix("\\\\?\\") {
+            return PathBuf::from(rest);
+        }
     }
+    path
+}
+
+pub fn canonicalize_soft(path: &Path) -> PathBuf {
+    // On Windows, a POSIX-style root path without a drive prefix (e.g. `/etc/hosts`,
+    // `/tmp/foo`, `/`) has `has_root() == true` and `is_absolute() == false`. Calling
+    // `std::fs::canonicalize` on `/` or walking up to `/` would resolve it onto the
+    // current drive (`C:\`), breaking root/POSIX-path matching. Keep it lexically
+    // normalized unless it actually exists on disk.
+    #[cfg(windows)]
+    let drive_relative_posix = path.has_root() && !path.is_absolute();
+    #[cfg(not(windows))]
+    let drive_relative_posix = false;
+
+    if !drive_relative_posix {
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            return strip_windows_verbatim(canonical);
+        }
+    } else {
+        return normalize_lexical(path);
+    }
+
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     let mut current = path.to_path_buf();
     loop {
@@ -1071,7 +1148,7 @@ pub fn canonicalize_soft(path: &Path) -> PathBuf {
         match current.parent() {
             Some(parent) if parent != current => {
                 if let Ok(canonical) = std::fs::canonicalize(parent) {
-                    let mut out = canonical;
+                    let mut out = strip_windows_verbatim(canonical);
                     for part in suffix.iter().rev() {
                         out.push(part);
                     }
@@ -1093,7 +1170,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
             Component::ParentDir => {
                 out.pop();
             }
-            Component::RootDir => out.push("/"),
+            Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
             Component::Prefix(prefix) => out.push(prefix.as_os_str()),
             Component::Normal(part) => out.push(part),
         }
@@ -1106,7 +1183,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 fn basename(token: &str) -> &str {
-    token.rsplit('/').next().unwrap_or(token)
+    token.rsplit(['/', '\\']).next().unwrap_or(token)
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -1225,7 +1302,14 @@ fn tokenize(cmd: &str) -> Vec<Vec<Tok>> {
                         '"' => break,
                         '\\' => {
                             if let Some(c3) = chars.next() {
-                                current.push(c3);
+                                // Only unescape POSIX double-quote escapes so Windows paths
+                                // like `"C:\Users\name\.ssh\id_rsa"` keep their separators.
+                                if matches!(c3, '"' | '\\' | '$' | '`' | '\n') {
+                                    current.push(c3);
+                                } else {
+                                    current.push('\\');
+                                    current.push(c3);
+                                }
                             }
                         }
                         '$' | '`' => {
@@ -1239,6 +1323,18 @@ fn tokenize(cmd: &str) -> Vec<Vec<Tok>> {
             '\\' => {
                 if let Some(c2) = chars.next() {
                     in_word = true;
+                    let looks_win_path = current.len() >= 2
+                        && current.as_bytes()[1] == b':'
+                        && current.as_bytes()[0].is_ascii_alphabetic();
+                    let is_unc_start = current.is_empty() && c2 == '\\';
+                    if (looks_win_path || is_unc_start)
+                        && !matches!(
+                            c2,
+                            ' ' | '\t' | '\'' | '"' | ';' | '&' | '|' | '<' | '>' | '$' | '`'
+                        )
+                    {
+                        current.push('\\');
+                    }
                     current.push(c2);
                 }
             }

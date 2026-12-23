@@ -1074,7 +1074,9 @@ mod tests {
         assert!(super::record_project_decision_in(&home, &project, "nope", "x").is_err());
         // New layout: decisions live under projects/<slug>-<hash>/decisions/.
         assert!(
-            p1.to_string_lossy().contains("/projects/"),
+            p1.to_string_lossy()
+                .replace('\\', "/")
+                .contains("/projects/"),
             "{}",
             p1.display()
         );

@@ -160,7 +160,11 @@ pub(crate) fn extract_dragged_images_raw(text: &str) -> Vec<DraggedImage> {
             let prefix = &text[..end_idx];
             let mut start_candidates = Vec::new();
             for (i, ch) in prefix.char_indices() {
-                if ch == '/' || ch == '~' {
+                let is_win_drive = ch.is_ascii_alphabetic()
+                    && prefix[i..].len() >= 3
+                    && prefix.as_bytes()[i + 1] == b':'
+                    && matches!(prefix.as_bytes()[i + 2], b'\\' | b'/');
+                if ch == '/' || ch == '~' || is_win_drive {
                     if i == 0 {
                         start_candidates.push(i);
                     } else {

@@ -1724,7 +1724,7 @@ pub(crate) fn build_macos_sandbox_profile(
         let home = home_dir();
         profile.push_str("(deny file-read*");
         for rel in SANDBOX_HIDDEN_HOME {
-            let p = escape_sbpl_string(&home.join(rel));
+            let p = escape_sbpl_string(&home.join(rel)).replace("\\\\", "/");
             profile.push_str(&format!(" (subpath \"{}\")", p));
         }
         profile.push(')');

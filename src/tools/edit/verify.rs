@@ -580,13 +580,23 @@ fn run_project_checks_gate(cwd_root: &Path) -> Option<String> {
             .to_ascii_lowercase();
         let mut cmd = match ext.as_str() {
             "py" => {
-                let mut c = Command::new("python3");
+                let mut c = Command::new(crate::config::python_bin());
                 c.arg(&script);
                 c
             }
             "sh" | "bash" | "" => {
-                let mut c = Command::new("bash");
-                c.arg(&script);
+                let mut c = Command::new(crate::config::bash_bin());
+                #[cfg(windows)]
+                {
+                    let clean = crate::guard::strip_windows_verbatim(script.clone())
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    c.arg(clean);
+                }
+                #[cfg(not(windows))]
+                {
+                    c.arg(&script);
+                }
                 c
             }
             _ => Command::new(&script),

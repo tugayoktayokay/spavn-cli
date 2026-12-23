@@ -149,17 +149,11 @@ mod phase_tests {
         let calls = vec![
             (
                 "read".to_string(),
-                format!(
-                    r#"{{"path":"{}","start_line":1,"end_line":2}}"#,
-                    target.display()
-                ),
+                json!({ "path": target, "start_line": 1, "end_line": 2 }).to_string(),
             ),
             (
                 "read".to_string(),
-                format!(
-                    r#"{{"path":"{}","start_line":1,"end_line":2}}"#,
-                    other.display()
-                ),
+                json!({ "path": other, "start_line": 1, "end_line": 2 }).to_string(),
             ),
         ];
         let out = super::execute_read_only_batch(&mut c, &calls);
@@ -171,10 +165,7 @@ mod phase_tests {
         let edited = execute_tool(
             &mut c,
             "edit",
-            &format!(
-                r#"{{"path":"{}","old_text":"one","new_text":"uno"}}"#,
-                target.display()
-            ),
+            &json!({ "path": target, "old_text": "one", "new_text": "uno" }).to_string(),
         );
         assert!(
             !edited.contains("CODE-SHIFTING GUARD"),
@@ -1477,10 +1468,15 @@ mod harness_intelligence_tests {
             tmp.clone(),
             AgentPhase::Code,
         );
+        let env_probe = if cfg!(windows) {
+            "Write-Output \"$env:PAGER|$env:GIT_TERMINAL_PROMPT|$env:PYTHONUNBUFFERED|$env:TERM|$env:NO_COLOR\""
+        } else {
+            "printf '%s|%s|%s|%s|%s' \"$PAGER\" \"$GIT_TERMINAL_PROMPT\" \"$PYTHONUNBUFFERED\" \"$TERM\" \"$NO_COLOR\""
+        };
         let out = exec_bash(
             &mut c,
             &serde_json::json!({
-                "command": "printf '%s|%s|%s|%s|%s' \"$PAGER\" \"$GIT_TERMINAL_PROMPT\" \"$PYTHONUNBUFFERED\" \"$TERM\" \"$NO_COLOR\""
+                "command": env_probe
             }),
         );
         assert!(

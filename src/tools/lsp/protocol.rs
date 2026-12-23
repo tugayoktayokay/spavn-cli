@@ -64,7 +64,7 @@ pub fn decode_lsp_message(buf: &mut Vec<u8>) -> Result<Option<Value>, String> {
 /// 2. If the path or its parent exists on disk, uses `fs::canonicalize` to resolve symlinks and all `.` / `..`.
 /// 3. Lexically eliminates any remaining `.` and `..` components.
 pub fn normalize_path(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
+    let abs = if path.is_absolute() || path.has_root() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
@@ -85,8 +85,13 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     }
     let lex_path: PathBuf = lexical.into_iter().collect();
 
+    #[cfg(windows)]
+    if lex_path.has_root() && !lex_path.is_absolute() {
+        return lex_path;
+    }
+
     if let Ok(canon) = fs::canonicalize(&lex_path) {
-        return canon;
+        return crate::guard::strip_windows_verbatim(canon);
     }
 
     // Walk up until an ancestor exists on disk and canonicalize it
@@ -97,7 +102,7 @@ pub fn normalize_path(path: &Path) -> PathBuf {
             suffix.push(file_name);
         }
         if let Ok(canon_parent) = fs::canonicalize(parent) {
-            let mut result = canon_parent;
+            let mut result = crate::guard::strip_windows_verbatim(canon_parent);
             for part in suffix.into_iter().rev() {
                 result.push(part);
             }
@@ -130,17 +135,35 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
         i += 1;
     }
     let s = String::from_utf8(decoded).ok()?;
+    #[cfg(windows)]
+    let s = {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            s[1..].to_string()
+        } else {
+            s
+        }
+    };
     Some(normalize_path(Path::new(&s)))
 }
 
 /// Converts a local filesystem path to an RFC-compliant `file://` URI after path normalization.
 pub fn path_to_uri(path: &Path) -> String {
     let abs_path = normalize_path(path);
-    let s = abs_path.to_string_lossy();
+    let s_raw = abs_path.to_string_lossy().replace('\\', "/");
+    let s = if s_raw.starts_with('/') {
+        s_raw
+    } else {
+        format!("/{}", s_raw)
+    };
     let mut encoded = String::from("file://");
     for b in s.as_bytes() {
         match *b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
                 encoded.push(*b as char);
             }
             byte => {

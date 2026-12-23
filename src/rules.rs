@@ -88,9 +88,11 @@ impl Rule {
 
 /// Walks upward from `cwd` to the repository root (`.git` or `.spavn/`).
 pub fn find_project_root(cwd: &Path) -> PathBuf {
-    let absolute = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let absolute = crate::guard::strip_windows_verbatim(
+        cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()),
+    );
     let home = crate::config::home_dir();
-    let home = home.canonicalize().unwrap_or(home);
+    let home = crate::guard::strip_windows_verbatim(home.canonicalize().unwrap_or(home));
     let mut cur = Some(absolute.as_path());
     let mut depth = 0usize;
     while let Some(dir) = cur {
@@ -892,7 +894,7 @@ pub fn prompt_section(cwd: &str, compact: bool) -> String {
                 r.name,
                 scope_text,
                 clip_chars(&r.description, 160),
-                r.path.display()
+                r.path.to_string_lossy().replace('\\', "/")
             );
             budget = budget.saturating_sub(line.chars().count());
             out.push_str(&line);
