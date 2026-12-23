@@ -142,7 +142,7 @@ pub fn render_welcome_header(
         crate::hud::fullscreen::invalidate_screen_diff();
         return;
     }
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = crate::config::home_dir().to_string_lossy().into_owned();
     let short_cwd = if !home.is_empty() && cwd.starts_with(&home) {
         let rest = &cwd[home.len()..];
         if rest.is_empty() {

@@ -88,8 +88,8 @@ pub fn discover_skills() -> Vec<SkillEntry> {
 
     list.sort_by(|a, b| {
         let rank = |s: &str| if s == "spavn" { 0u8 } else { 1u8 };
-        rank(&a.source)
-            .cmp(&rank(&b.source))
+        rank(a.source)
+            .cmp(&rank(b.source))
             .then_with(|| a.name.cmp(&b.name))
     });
     list
@@ -185,8 +185,7 @@ pub fn load_skill_content(name: &str) -> Option<(SkillEntry, String)> {
 pub fn inline_skill_tokens(user_input: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for token in user_input.split_whitespace() {
-        let trimmed =
-            token.trim_start_matches(|c: char| matches!(c, '(' | '[' | '{' | '"' | '\'' | '`'));
+        let trimmed = token.trim_start_matches(['(', '[', '{', '"', '\'', '`']);
         let Some(tag) = trimmed.strip_prefix('@') else {
             continue;
         };

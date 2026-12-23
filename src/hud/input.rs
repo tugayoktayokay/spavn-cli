@@ -98,6 +98,9 @@ pub fn read_bottom_dock_input(
         let _sig_resized = crate::take_resized();
         let (rows, cols) = term_size();
         let now = Instant::now();
+        if super::fullscreen::is_fullscreen_active() && super::fullscreen::autoscroll_tick() {
+            needs_redraw = true;
+        }
         if (rows, cols) != (last_rows, last_cols) {
             last_rows = rows;
             last_cols = cols;
@@ -1969,6 +1972,9 @@ impl LiveSpinner {
 
                 if let Ok(mut state) = SPINNER_SCREEN.lock() {
                     if state.active && !state.paused {
+                        if super::fullscreen::autoscroll_tick() {
+                            state.last_render_at = None;
+                        }
                         if !state.thinking_pending.is_empty() {
                             flush_pending_thinking_locked(&mut state);
                         }

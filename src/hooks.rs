@@ -153,7 +153,7 @@ fn command_for(script: &HookScript) -> Result<Command, String> {
         .to_ascii_lowercase();
     match ext.as_str() {
         "py" => {
-            let mut c = Command::new("python3");
+            let mut c = Command::new(crate::config::python_bin());
             c.arg(&script.path);
             Ok(c)
         }

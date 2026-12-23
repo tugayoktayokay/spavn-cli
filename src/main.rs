@@ -67,11 +67,7 @@ fn apply_new_context_if_requested(
 /// original panic.
 fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
     use std::io::Write as _;
-    let home = std::env::var("HOME").unwrap_or_default();
-    if home.is_empty() {
-        return;
-    }
-    let dir = PathBuf::from(&home).join(".spavn/logs");
+    let dir = spavn::config::home_dir().join(".spavn/logs");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -789,7 +785,8 @@ fn main() {
                 .iter()
                 .map(|u| u.target.clone())
                 .collect();
-            spavn::spavn_engine::record_knowledge_artifact(&cwd, &touched, &raw_text);
+            let summary = spavn::spavn_engine::turn_work_summary(&messages, &raw_text);
+            record_knowledge_artifact(&cwd, &touched, &summary);
         }
         let mut files_changed: Vec<String> = ctx.undo_stack[undo_before..]
             .iter()
@@ -1248,7 +1245,8 @@ fn main() {
                 .iter()
                 .map(|u| u.target.clone())
                 .collect();
-            record_knowledge_artifact(&cwd, &touched, &input);
+            let summary = spavn::spavn_engine::turn_work_summary(&messages, &input);
+            record_knowledge_artifact(&cwd, &touched, &summary);
         }
         draw_bottom_dock(&endpoint, ctx.access, &ctx.default_host, &quota_badge, "");
     }

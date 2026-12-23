@@ -117,10 +117,8 @@ pub(crate) fn stage_binary(src: &Path, dest: &Path) -> bool {
 /// `~/bin/spavn` and `~/bin/spvn` symlinked to the canonical `~/.local/bin/spavn` binary
 /// if `~/bin` exists on `PATH`, preventing stale copies with invalidated macOS kernel vnode signatures.
 pub(crate) fn link_alias(binary: &Path) {
-    let user_bin = std::env::var("HOME")
-        .ok()
-        .map(|home| PathBuf::from(home).join("bin"));
-    link_alias_in(binary, user_bin.as_deref());
+    let user_bin = crate::config::home_dir().join("bin");
+    link_alias_in(binary, Some(&user_bin));
 }
 
 /// [`link_alias`] with the `~/bin` directory passed in. Tests hand over their own directory (or
@@ -451,7 +449,7 @@ fn cmd_reload(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
             GREEN, skill_count, RESET
         );
         let exe_path = {
-            let home = std::env::var("HOME").unwrap_or_default();
+            let home = crate::config::home_dir();
             let home_bin = PathBuf::from(&home).join(".local/bin/spavn");
             let cwd_release_bin = PathBuf::from(cwd).join("target/release/spavn");
             let dev_release_bin = PathBuf::from(&home).join("apps/spavn-cli/target/release/spavn");
@@ -801,23 +799,42 @@ fn cmd_help(_c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
     None
 }
 
+fn save_theme(name: &str) -> Result<(), String> {
+    crate::config::update_user_config(|cfg| cfg.theme = Some(name.to_string()))
+}
+
+fn theme_save_note(saved: Result<(), String>) -> String {
+    saved
+        .err()
+        .map(|e| format!(" (kaydedilemedi: {e})"))
+        .unwrap_or_default()
+}
+
 pub fn dispatch_slash_command(input: &str, c: &mut SlashCtx<'_>) -> SlashOutcome {
     let trimmed = input.trim();
     if trimmed == "/theme" || trimmed.starts_with("/theme ") {
         let arg = trimmed.strip_prefix("/theme").unwrap_or("").trim();
         let msg = if arg.is_empty() {
             let next = hud::cycle_theme_variant();
+            // Under `NO_COLOR` every choice resolves to minimal; do not make that permanent.
+            let saved = if hud::theme().is_no_color() && next == "minimal" {
+                Ok(())
+            } else {
+                save_theme(next)
+            };
             hud::fullscreen::invalidate_screen_diff();
             format!(
-                "🎨 Tema değiştirildi: {} (mevcut: {})",
+                "🎨 Tema değiştirildi: {} (mevcut: {}){}",
                 next,
-                hud::ThemeVariant::all_names().join(", ")
+                hud::ThemeVariant::all_names().join(", "),
+                theme_save_note(saved)
             )
         } else {
             match hud::set_theme_variant(arg) {
                 Ok(v) => {
                     hud::fullscreen::invalidate_screen_diff();
-                    format!("🎨 Aktif tema: {}", v.as_str())
+                    let saved = save_theme(&arg.to_ascii_lowercase());
+                    format!("🎨 Aktif tema: {}{}", v.as_str(), theme_save_note(saved))
                 }
                 Err(e) => format!("✗ {}", e),
             }

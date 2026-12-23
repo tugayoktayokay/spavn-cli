@@ -13,12 +13,19 @@ pub const DIM: &str = "\x1b[2m";
 pub const BOLD: &str = "\x1b[1m";
 pub const RESET: &str = "\x1b[0m";
 
+/// Cells a tab occupies; `truncate_ansi_to_width` expands tabs to exactly this many spaces.
+const TAB_CELLS: usize = 4;
+
 /// Terminal cell width of a single char: 0 for combining/zero-width, 2 for CJK/emoji, else 1.
 pub fn char_display_width(ch: char) -> usize {
     let u = ch as u32;
+    if ch == '\t' {
+        return TAB_CELLS;
+    }
     if u == 0xFE0F
         || u == 0x200D
         || u < 32
+        || u == 0x7F
         || (0x0300..=0x036F).contains(&u)
         || (0x1AB0..=0x1AFF).contains(&u)
         || (0x20D0..=0x20FF).contains(&u)
@@ -202,14 +209,9 @@ pub fn file_path_to_uri(path: &str, line: Option<usize>) -> Option<String> {
     let abs = if clean.starts_with('/') {
         std::path::PathBuf::from(clean)
     } else if let Some(rest) = clean.strip_prefix("~/") {
-        std::env::var("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("/"))
-            .join(rest)
+        crate::config::home_dir().join(rest)
     } else if clean == "~" {
-        std::env::var("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("/"))
+        crate::config::home_dir()
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
@@ -416,6 +418,20 @@ pub fn truncate_ansi_to_width(s: &str, max_cols: usize) -> (String, usize) {
             continue;
         }
         let ch = if ch == '\n' || ch == '\r' { ' ' } else { ch };
+        // Raw C0 controls (tab, backspace, VT, FF) move the real cursor, so a row that measures
+        // as fitting would still paint over its neighbours. Expand tabs and drop the rest.
+        if ch == '\t' {
+            let n = TAB_CELLS.min(max_cols - used);
+            out.push_str(&" ".repeat(n));
+            used += n;
+            if n < TAB_CELLS {
+                break;
+            }
+            continue;
+        }
+        if ch.is_ascii_control() {
+            continue;
+        }
         let w = char_display_width(ch);
         if used + w > max_cols {
             break;

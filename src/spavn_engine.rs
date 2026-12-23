@@ -831,6 +831,33 @@ pub struct KnowledgeArtifact {
     pub summary: String,
 }
 
+/// What the finished turn did, taken from its closing answer. Falls back to the request when the
+/// turn ended without one.
+pub fn turn_work_summary(messages: &[crate::router::ChatMessage], request: &str) -> String {
+    let answer = messages
+        .iter()
+        .rev()
+        .take_while(|m| {
+            m.role != "user"
+                || m.content
+                    .as_deref()
+                    .is_some_and(crate::session::is_internal_synthetic_user_message)
+        })
+        .filter(|m| m.role == "assistant")
+        .find_map(|m| m.content.as_deref().filter(|c| !c.trim().is_empty()));
+    let Some(answer) = answer else {
+        return request.to_string();
+    };
+    let text = answer
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("```"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(['*', '`'], "");
+    scrub_secrets(&text)
+}
+
 pub fn record_knowledge_artifact(cwd: &str, files: &[String], summary: &str) {
     if files.is_empty() || summary.trim().is_empty() {
         return;
@@ -1087,10 +1114,17 @@ fn score_artifact_match_parts(
         .iter()
         .filter(|t| summary_tokens.iter().any(|st| st == *t))
         .count();
-    // Require at least one concrete file/symbol token match (`file_hits >= 1`) so
-    // conversational follow-ups like "sıradan devam edelim" never pull unrelated past
-    // artifacts just because an old summary happened to contain the same phrasing.
-    if file_hits >= 1 {
+    // Require a concrete file/symbol token match so conversational follow-ups like "sıradan devam
+    // edelim" never pull unrelated past artifacts. One plain word ("harness") is not concrete
+    // enough: it takes a real file name or a second matching term.
+    let names_a_file = q_terms
+        .iter()
+        .any(|t| t.contains(['.', '_']) && file_tokens.contains(t));
+    let matched_terms = q_terms
+        .iter()
+        .filter(|t| file_tokens.contains(t) || summary_tokens.contains(t))
+        .count();
+    if file_hits >= 1 && (names_a_file || matched_terms >= 2) {
         Some((file_hits * 2 + summary_hits, file_hits))
     } else {
         None
@@ -1118,6 +1152,8 @@ pub fn retrieve_relevant_artifacts(cwd: &str, query: &str, k: usize) -> Vec<Know
         .lines()
         .map_while(Result::ok)
         .filter_map(|l| serde_json::from_str::<KnowledgeArtifact>(&l).ok())
+        // Older records stored the raw request; a bare "yap" tells the model nothing.
+        .filter(|a| !extract_artifact_query_terms(&a.summary).is_empty())
         .collect();
 
     let mut scored: Vec<(usize, KnowledgeArtifact)> = items
@@ -1514,6 +1550,40 @@ mod engine_tests {
         let terms = extract_artifact_query_terms("proxy.mjs içinde thinkingConfig ayarına bak");
         assert!(terms.contains(&"proxy.mjs".to_string()));
         assert!(terms.contains(&"thinkingconfig".to_string()));
+    }
+
+    #[test]
+    fn one_generic_word_does_not_recall_an_artifact() {
+        let art = KnowledgeArtifact {
+            ts: String::new(),
+            project: String::new(),
+            files: vec!["/u/apps/saylonconverter/harness/cat_regress.py".to_string()],
+            summary: "geliştir bakalım önerin ne işe yaracak".to_string(),
+        };
+        let q = extract_artifact_query_terms("harness olarak yetersizlikleri varmı incele");
+        assert_eq!(score_artifact_match(&q, &art), None);
+        let q = extract_artifact_query_terms("cat_regress.py dosyasını incele");
+        assert!(score_artifact_match(&q, &art).is_some());
+    }
+
+    #[test]
+    fn work_summary_uses_this_turns_answer_not_the_request() {
+        use crate::router::ChatMessage;
+        let msg = |role: &str, text: &str| {
+            let mut m = ChatMessage::user(text);
+            m.role = role.to_string();
+            m
+        };
+        let mut msgs = vec![msg("assistant", "eski cevap"), msg("user", "yap")];
+        assert_eq!(turn_work_summary(&msgs, "yap"), "yap");
+        msgs.push(msg(
+            "assistant",
+            "### Sonuç\n**Tema** `theme.rs` içinde düzeldi.",
+        ));
+        assert_eq!(
+            turn_work_summary(&msgs, "yap"),
+            "Tema theme.rs içinde düzeldi."
+        );
     }
 
     #[test]

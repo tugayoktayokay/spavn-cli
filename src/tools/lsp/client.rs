@@ -38,6 +38,7 @@ impl LspClient {
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
+        crate::tools::detach_console(&mut cmd);
 
         let mut child = cmd
             .spawn()

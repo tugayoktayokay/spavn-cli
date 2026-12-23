@@ -292,7 +292,7 @@ impl VerificationLevel {
 
 /// Splits a shell command line on top-level compound operators (`&&`, `||`, `;`, `|`),
 /// respecting single/double quotes and stopping before any heredoc body (`<<EOF`).
-fn split_compound_command(cmd: &str) -> Vec<&str> {
+pub(crate) fn split_compound_command(cmd: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
     let bytes = cmd.as_bytes();
@@ -3592,14 +3592,15 @@ pub fn extract_tool_error_signature(
     if trimmed.is_empty() {
         return None;
     }
-    let is_err = trimmed.starts_with("Edit error:")
+    // Only the tool's own verdict counts: a file or a passing log may well contain "not found".
+    let is_err = trimmed.starts_with("Edit error")
         || trimmed.starts_with("Read error")
         || trimmed.starts_with("Write error")
         || trimmed.starts_with("Execution error:")
         || trimmed.starts_with("BLOCKED")
-        || trimmed.contains("No such file or directory")
-        || trimmed.contains("not found")
-        || trimmed.contains("(exit code ");
+        || trimmed.starts_with("Remote read error")
+        || (matches!(tool_name.trim(), "bash" | "run_command" | "shell" | "exec")
+            && trimmed.contains("(exit code "));
 
     if !is_err {
         return None;
@@ -3627,15 +3628,17 @@ pub fn extract_tool_error_signature(
 /// Language-agnostic structural premature-stop detector.
 ///
 /// Fires only when a model emits a trailing continuation punctuation mark (`:`, `…`, `...`)
-/// without asking a question (`?`, `？`, `؟`) and without ending in a fenced code block.
+/// without asking a question (`?`, `？`, `؟`) in its closing lines and without ending in a fenced code block.
 pub fn is_premature_stop(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('?')
-        || trimmed.contains('？')
-        || trimmed.contains('؟')
-        || trimmed.ends_with("```")
-    {
+    // Only a question near the end hands the turn to the user ("Devam edeyim mi? Bekliyorum...").
+    let asks_at_end = trimmed
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .any(|l| l.contains(['?', '？', '؟']));
+    if trimmed.is_empty() || asks_at_end || trimmed.ends_with("```") {
         return false;
     }
     let last_line = trimmed
@@ -3659,9 +3662,6 @@ pub fn is_phantom_code_block_stop(
         return false;
     }
     let trimmed = text.trim();
-    if trimmed.contains('?') || trimmed.contains('？') || trimmed.contains('؟') {
-        return false;
-    }
     let mut in_fence = false;
     let mut code_lines = 0usize;
     let mut has_func_or_type_def = false;
@@ -3671,6 +3671,10 @@ pub fn is_phantom_code_block_stop(
         if t.starts_with("```") {
             in_fence = !in_fence;
             continue;
+        }
+        // A `?` inside the code (Rust's operator, a ternary) is not a question to the user.
+        if !in_fence && t.contains(['?', '？', '؟']) {
+            return false;
         }
         if in_fence {
             code_lines += 1;
@@ -3854,8 +3858,22 @@ mod tests {
     }
 
     #[test]
+    fn phantom_code_ignores_question_marks_inside_code() {
+        let code = "```rust\npub fn load() -> Result<(), E> {\n    let a = read()?;\n    let b = parse(a)?;\n    let c = check(b)?;\n    let d = store(c)?;\n    log(d);\n    done();\n    Ok(())\n}\n```";
+        assert!(is_phantom_code_block_stop(code, AgentPhase::Code, 1, false));
+        let asks = format!("{code}\nUygulayayım mı?");
+        assert!(!is_phantom_code_block_stop(
+            &asks,
+            AgentPhase::Code,
+            1,
+            false
+        ));
+    }
+
+    #[test]
     fn premature_stop_is_structural_and_language_agnostic() {
         for yes in [
+            "Neden bozuk?\nSebebi buldum.\nDosyaya baktım.\nTest yazdım.\nŞimdi düzeltiyorum:",
             "Next step:",
             "Adım 1:",
             "次のステップ:",
@@ -3868,6 +3886,7 @@ mod tests {
             "Done. All changes applied.",
             "Tamamlandı.",
             "What should I prioritize next?",
+            "Devam edeyim mi?\nCevabınızı bekliyorum...",
             "次に何をしますか？",
             "هل تريد المتابعة؟",
             "```\nfn main() {}\n```",
@@ -4662,8 +4681,20 @@ for k, text in enumerate(value.get('lines') or [value['text']]):
             Some("edit:bar.rs:Edit error: Old text not found")
         );
 
-        let ok = extract_tool_error_signature("read", r#"{"path":"foo.rs"}"#, "fn main() {}");
-        assert!(ok.is_none());
+        for content in [
+            "fn main() {}",
+            "1: return Err(\"not found\")",
+            "1: (exit code 1)",
+        ] {
+            let ok = extract_tool_error_signature("read", r#"{"path":"foo.rs"}"#, content);
+            assert!(ok.is_none(), "{content}");
+        }
+        assert!(extract_tool_error_signature(
+            "edit",
+            r#"{"path":"a.rs"}"#,
+            "Edit error [FS_STALE_VERSION]: a.rs changed on disk"
+        )
+        .is_some());
     }
 
     #[test]

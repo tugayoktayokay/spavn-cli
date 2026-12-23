@@ -405,3 +405,101 @@ fn missing_new_text_is_rejected_and_keeps_file() {
     );
     assert!(super::missing_new_text_error("x.py").contains("MISSING_NEW_TEXT"));
 }
+
+#[test]
+fn diag_paths_cover_windows_stack_traces_and_spaces() {
+    let parse = |l: &str| parse_diag_file_line_candidates(l);
+    let one = |l: &str, want: &str, n: usize| {
+        let got = parse(l);
+        assert!(got.contains(&(want.to_string(), n)), "{l:?} -> {got:?}");
+    };
+    one(
+        " --> C:\\Users\\u\\proj\\src\\main.rs:248:12",
+        "C:\\Users\\u\\proj\\src\\main.rs",
+        248,
+    );
+    one(
+        "C:\\proj\\src\\a.c:42:5: error: expected ;",
+        "C:\\proj\\src\\a.c",
+        42,
+    );
+    one(
+        "thread 'main' panicked at C:\\p\\src\\lib.rs:7:9:",
+        "C:\\p\\src\\lib.rs",
+        7,
+    );
+    one(
+        "    at run (/home/u/app/index.js:10:5)",
+        "/home/u/app/index.js",
+        10,
+    );
+    one(
+        "    at run (C:\\app\\index.js:10:5)",
+        "C:\\app\\index.js",
+        10,
+    );
+    one("    at file:///C:/app/index.js:10:5", "C:/app/index.js", 10);
+    one(
+        "  at Object.<anonymous> (src/a.test.ts:12:5)",
+        "src/a.test.ts",
+        12,
+    );
+    one("\tat com.x.Main.run(Main.java:42)", "Main.java", 42);
+    one("  at (src/(group)/page.tsx:3:4)", "src/(group)/page.tsx", 3);
+    one(
+        " --> /Users/Tugay Oktay/my project/src/main.rs:248:12",
+        "/Users/Tugay Oktay/my project/src/main.rs",
+        248,
+    );
+    one(
+        " --> C:\\Users\\Tugay Oktay\\my project\\src\\main.rs:248:12",
+        "C:\\Users\\Tugay Oktay\\my project\\src\\main.rs",
+        248,
+    );
+    assert!(parse("see https://github.com/a/b/blob/main/src/x.rs:12").is_empty());
+    assert!(parse("error[E0308]: mismatched types").is_empty());
+}
+
+#[test]
+fn dependency_filter_skips_interpreter_trees_not_project_folders() {
+    for lib in [
+        "/usr/lib/python3.11/json/__init__.py",
+        "/home/u/.venv/lib/python3.12/site-packages/x.py",
+        "C:\\Users\\u\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\subprocess.py",
+        "C:\\Python311\\Lib\\site-packages\\x.py",
+        "/home/u/app/Node_Modules/x.js",
+        "/home/u/go/pkg/mod/github.com/a/b@v1/x.go",
+    ] {
+        assert!(is_dependency_source(std::path::Path::new(lib)), "{lib}");
+    }
+    for mine in [
+        "/home/u/project/lib/python_helpers/x.py",
+        "/home/u/p/lib/python_utils/a.py",
+        "/home/u/p/python_apps/lib.py",
+        "/home/u/p/src/main.rs",
+    ] {
+        assert!(!is_dependency_source(std::path::Path::new(mine)), "{mine}");
+    }
+}
+
+#[test]
+fn error_context_reads_the_spaced_project_file_and_skips_library_frames() {
+    let root = std::env::temp_dir().join(format!("spavn diag {}", std::process::id()));
+    let src = root.join("my project/src");
+    let lib = root.join(".venv/lib/python3.11/site-packages");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    let body: String = (1..=12).map(|i| format!("line{i}\n")).collect();
+    std::fs::write(src.join("main.rs"), &body).unwrap();
+    std::fs::write(lib.join("dep.py"), &body).unwrap();
+    let diag = format!(
+        " --> {}:5:3\n  File \"{}\", line 7, in run\n",
+        src.join("main.rs").display(),
+        lib.join("dep.py").display()
+    );
+    let out = extract_compiler_error_snippets(&root, &diag, None);
+    assert!(out.contains("main.rs:1-10"), "{out}");
+    assert!(out.contains(">   5: line5"), "{out}");
+    assert!(!out.contains("dep.py"), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}

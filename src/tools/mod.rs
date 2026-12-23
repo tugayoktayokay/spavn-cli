@@ -130,6 +130,15 @@ pub struct UndoSnapshot {
     pub description: String,
 }
 
+/// Last read of a file: mtime, start line, end line, multi-range spans, tool step.
+type ReadRecord = (
+    std::time::SystemTime,
+    Option<usize>,
+    Option<usize>,
+    Option<Vec<LineSpan>>,
+    usize,
+);
+
 #[derive(Clone)]
 pub struct ToolContext {
     pub access: AccessMode,
@@ -137,10 +146,7 @@ pub struct ToolContext {
     pub undo_stack: Vec<UndoSnapshot>,
     pub read_mtimes: std::collections::HashMap<String, std::time::SystemTime>,
     pub read_hashes: std::collections::HashMap<String, u64>,
-    pub read_ranges: std::collections::HashMap<
-        String,
-        (std::time::SystemTime, Option<usize>, Option<usize>, usize),
-    >,
+    pub read_ranges: std::collections::HashMap<String, ReadRecord>,
     pub tool_step_counter: usize,
     pub current_model: String,
     pub current_prompt: String,
@@ -405,10 +411,10 @@ impl ToolContext {
 
     pub fn check_external_mtime_shift(&self, raw_path: &str) -> String {
         if self.is_external_stale_version(raw_path) {
-            println!(
-                "{}⚠️  [Code-Shifting Guard]: {} was modified externally since last read!{}",
+            crate::hud::spinner_print(&format!(
+                "{}⚠️  [Code-Shifting Guard]: {} was modified externally since last read!{}\n",
                 YELLOW, raw_path, RESET
-            );
+            ));
             return " [CODE-SHIFTING GUARD WARNING: File was modified externally since last read — verify surrounding lines]".to_string();
         }
         String::new()
@@ -582,6 +588,8 @@ pub(crate) fn write_target_file(raw_path: &str, content: &str) -> Result<(), Str
                 &format!("mkdir -p \"$(dirname -- {})\" && cat > {}", quoted, quoted),
             ])
             .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("SSH write error: {}", e))?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -591,9 +599,13 @@ pub(crate) fn write_target_file(raw_path: &str, content: &str) -> Result<(), Str
                 return Err(format!("Remote write error: {}", e));
             }
         }
-        match child.wait() {
-            Ok(s) if s.success() => Ok(()),
-            Ok(s) => Err(format!("Remote write failed with status {}", s)),
+        match child.wait_with_output() {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => Err(format!(
+                "Remote write failed with status {}: {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
             Err(e) => Err(format!("Remote write error: {}", e)),
         }
     } else {
@@ -838,6 +850,20 @@ pub(crate) fn run_command_with_timeout(
     run_command_with_timeout_and_stdin(cmd, timeout_sec, None)
 }
 
+/// Gives a child its own hidden console on Windows, the counterpart of `setsid` on Unix: sharing
+/// ours lets it write straight to the screen or change the console mode under the TUI even when
+/// its stdio is piped.
+pub(crate) fn detach_console(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 pub(crate) fn run_command_with_timeout_and_stdin(
     mut cmd: Command,
     timeout_sec: u64,
@@ -860,6 +886,7 @@ pub(crate) fn run_command_with_timeout_and_stdin(
             });
         }
     }
+    detach_console(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| spawn_error_message(&cmd, &e))?;
     if let Some(input) = stdin_bytes {
         if let Some(mut child_stdin) = child.stdin.take() {
@@ -1290,23 +1317,21 @@ pub(crate) fn exec_ask(ctx: &ToolContext, args: &Value) -> String {
     }
 
     crate::hud::pause_active_spinner();
-    println!("\n{}❓ {}{}", CYAN, gate_safe(question), RESET);
+    let mut prompt = format!("\n{}❓ {}{}\n", CYAN, gate_safe(question), RESET);
     for (idx, opt) in options.iter().enumerate() {
         let mark = if *opt == fallback { " (default)" } else { "" };
-        println!("  {}. {}{}", idx + 1, gate_safe(opt), mark);
+        prompt.push_str(&format!("  {}. {}{}\n", idx + 1, gate_safe(opt), mark));
     }
-    print!(
+    prompt.push_str(&format!(
         "{}→ Answer [Enter = {}]: {}",
         YELLOW,
         gate_safe(&fallback),
         RESET
-    );
-    let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    let read = std::io::stdin().read_line(&mut line);
+    ));
+    let line = crate::hud::read_prompt_line(&prompt).unwrap_or_default();
     crate::hud::resume_active_spinner();
     let trimmed = line.trim();
-    if !matches!(read, Ok(n) if n > 0) || trimmed.is_empty() {
+    if trimmed.is_empty() {
         return format!("User accepted default: {}", fallback);
     }
     match trimmed.parse::<usize>() {

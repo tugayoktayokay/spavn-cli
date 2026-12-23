@@ -88,14 +88,12 @@ pub fn extract_dragged_images_info(text: &str) -> Vec<DraggedImage> {
     results
 }
 
-static DISK_IMAGE_CACHE: std::sync::LazyLock<
-    Mutex<
-        std::collections::HashMap<
-            std::path::PathBuf,
-            (u64, Option<std::time::SystemTime>, DraggedImage),
-        >,
-    >,
-> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+type DiskImageCache = std::collections::HashMap<
+    std::path::PathBuf,
+    (u64, Option<std::time::SystemTime>, DraggedImage),
+>;
+static DISK_IMAGE_CACHE: std::sync::LazyLock<Mutex<DiskImageCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 fn load_cached_dragged_image(
     expanded: &std::path::Path,

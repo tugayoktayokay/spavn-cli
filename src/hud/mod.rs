@@ -1557,7 +1557,9 @@ pub fn pause_active_spinner() {
 }
 
 pub fn resume_active_spinner() {
-    let prev = SPINNER_PAUSE_DEPTH.try_update(Ordering::SeqCst, Ordering::SeqCst, |d| {
+    // `try_update` replaces this from Rust 1.95 on, above our 1.81 MSRV.
+    #[allow(deprecated)]
+    let prev = SPINNER_PAUSE_DEPTH.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |d| {
         Some(d.saturating_sub(1))
     });
     let should_resume = matches!(prev, Ok(1));

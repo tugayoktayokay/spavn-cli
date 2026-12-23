@@ -123,10 +123,7 @@ pub(crate) fn resolve_existing_local_file_uri(code: &str) -> Option<String> {
         return None;
     }
     let candidate = if let Some(rest) = base.strip_prefix("~/") {
-        std::env::var("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("/"))
-            .join(rest)
+        crate::config::home_dir().join(rest)
     } else {
         std::path::PathBuf::from(base)
     };
@@ -942,8 +939,7 @@ fn linkify_plain_code_line(line: &str) -> String {
             end += ch.len_utf8();
         }
         let raw_url = &line[start..end];
-        let trimmed_url =
-            raw_url.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '!'));
+        let trimmed_url = raw_url.trim_end_matches(['.', ',', ';', ')', '!']);
         let trail_len = raw_url.len() - trimmed_url.len();
         if !trimmed_url.is_empty() {
             out.push_str(&crate::ansi::osc8_styled_link(trimmed_url, trimmed_url, ""));

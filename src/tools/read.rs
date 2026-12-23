@@ -276,6 +276,9 @@ pub(crate) fn format_lines(
 ) -> String {
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
+    if total == 0 {
+        return "(empty: 0 lines)".to_string();
+    }
     let s = start_line.unwrap_or(1).max(1);
     if s > total {
         return format!(
@@ -840,7 +843,7 @@ pub(crate) fn exec_read(ctx: &mut ToolContext, args: &Value) -> String {
                     }
                 })
                 .or_else(|_| {
-                    Command::new("python3")
+                    Command::new(crate::config::python_bin())
                         .args(["-c", py_extract, path.to_string_lossy().as_ref()])
                         .output()
                 })
@@ -854,8 +857,11 @@ pub(crate) fn exec_read(ctx: &mut ToolContext, args: &Value) -> String {
     }
     if json_query.is_none() && tail_count.is_none() {
         if let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified()) {
-            if let Some(&(prev_mtime, prev_s, prev_e, prev_step)) = ctx.read_ranges.get(&key) {
+            if let Some(&(prev_mtime, prev_s, prev_e, ref prev_spans, prev_step)) =
+                ctx.read_ranges.get(&key)
+            {
                 if prev_mtime == mtime
+                    && *prev_spans == inline_spans
                     && prev_s == start_line
                     && prev_e == end_line
                     && ctx.tool_step_counter.saturating_sub(prev_step) <= 5
@@ -893,8 +899,16 @@ pub(crate) fn exec_read(ctx: &mut ToolContext, args: &Value) -> String {
                 (start_line, end_line)
             };
             if let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified()) {
-                ctx.read_ranges
-                    .insert(key, (mtime, eff_s, eff_e, ctx.tool_step_counter));
+                ctx.read_ranges.insert(
+                    key,
+                    (
+                        mtime,
+                        eff_s,
+                        eff_e,
+                        inline_spans.clone(),
+                        ctx.tool_step_counter,
+                    ),
+                );
             }
             let tag = content_snapshot_tag(&content);
             let body = match inline_spans.as_deref() {

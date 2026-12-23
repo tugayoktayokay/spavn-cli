@@ -108,9 +108,84 @@ static LAST_VIEWPORT_ANSI_ROWS: LazyLock<Mutex<Vec<String>>> =
 /// Active in-app mouse drag selection inside the chat viewport (1-based `(col, row)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewportSelection {
+    /// `(col, row)`; `row` is `screen row + VIEWPORT_START`, so it names a line of the transcript
+    /// and keeps pointing at the same text when the view scrolls or new output arrives.
     anchor: (usize, usize),
     focus: (usize, usize),
     dragging: bool,
+    /// Text width the rows were wrapped at; a resize re-wraps them, which voids the selection.
+    width: usize,
+}
+
+/// Transcript index of the first visible chat row, kept by the renderer.
+static VIEWPORT_START: AtomicUsize = AtomicUsize::new(0);
+
+/// Every wrapped transcript line of the last frame. A selection is copied from here, not from the
+/// rows that happen to be on screen, so it can span more than one screenful.
+static LAST_ALL_LINES: LazyLock<Mutex<std::sync::Arc<Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(std::sync::Arc::new(Vec::new())));
+
+/// `-1` while a drag is held above the chat viewport, `1` below it, `0` otherwise.
+static DRAG_EDGE: AtomicI8 = AtomicI8::new(0);
+
+/// Lines scrolled per tick while a drag is held outside the viewport.
+const AUTOSCROLL_STEP: usize = 2;
+
+/// Where the chat viewport sits on screen and in the transcript.
+#[derive(Clone, Copy)]
+struct ViewGeom {
+    body_h: usize,
+    text_w: usize,
+    start: usize,
+}
+
+impl ViewGeom {
+    fn load() -> Self {
+        ViewGeom {
+            body_h: LAST_BODY_HEIGHT.load(Ordering::Relaxed),
+            text_w: LAST_MAIN_TEXT_WIDTH.load(Ordering::Relaxed),
+            start: VIEWPORT_START.load(Ordering::Relaxed),
+        }
+    }
+
+    fn in_body(&self, col: usize, row: usize) -> bool {
+        row >= 3 && row < 3 + self.body_h && col >= 1 && col <= self.text_w
+    }
+
+    /// Transcript row of a screen row.
+    fn content_row(&self, screen_row: usize) -> usize {
+        screen_row + self.start
+    }
+
+    /// Which side of the viewport a screen row lies on.
+    fn edge(&self, row: usize) -> i8 {
+        if row < 3 {
+            -1
+        } else if row >= 3 + self.body_h {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// The pointer pulled back inside the viewport.
+    fn clamp(&self, col: usize, row: usize) -> (usize, usize) {
+        (
+            col.clamp(1, self.text_w.max(1)),
+            row.clamp(3, 3 + self.body_h.saturating_sub(1)),
+        )
+    }
+
+    /// Transcript row at the viewport edge a held drag is pushing against.
+    fn edge_row(&self, edge: i8) -> usize {
+        self.content_row(if edge < 0 { 3 } else { 3 + self.body_h - 1 })
+    }
+}
+
+/// New first-visible index after the scroll offset moved from `before` to `after`
+/// (a larger offset shows older text, so the start moves up).
+fn start_after_scroll(start: usize, before: usize, after: usize) -> usize {
+    (start + before).saturating_sub(after)
 }
 
 static VIEWPORT_SELECTION: LazyLock<Mutex<Option<ViewportSelection>>> =
@@ -231,13 +306,13 @@ struct ScreenDiff {
 static SCREEN_DIFF: LazyLock<Mutex<ScreenDiff>> =
     LazyLock::new(|| Mutex::new(ScreenDiff::default()));
 
+type GitInfoCache = Option<(String, Instant, String, usize)>;
 /// Cached git status (`branch`, `dirty_count`) refreshed at most every 5 seconds.
-static GIT_INFO_CACHE: LazyLock<Mutex<Option<(String, Instant, String, usize)>>> =
-    LazyLock::new(|| Mutex::new(None));
+static GIT_INFO_CACHE: LazyLock<Mutex<GitInfoCache>> = LazyLock::new(|| Mutex::new(None));
 
+type GitDiffCache = Option<(String, Instant, Vec<(String, usize, usize)>)>;
 /// Cached git diff numstat `(short_path, added, deleted)` refreshed at most every 5 seconds.
-static GIT_DIFF_CACHE: LazyLock<Mutex<Option<(String, Instant, Vec<(String, usize, usize)>)>>> =
-    LazyLock::new(|| Mutex::new(None));
+static GIT_DIFF_CACHE: LazyLock<Mutex<GitDiffCache>> = LazyLock::new(|| Mutex::new(None));
 
 /// Rolling speed samples `(tok_per_sec, ttft_ms)` for the live sidebar sparkline.
 static SPEED_HISTORY: LazyLock<Mutex<Vec<(f64, u128)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -246,8 +321,9 @@ static SPEED_HISTORY: LazyLock<Mutex<Vec<(f64, u128)>>> = LazyLock::new(|| Mutex
 static TOAST_QUEUE: LazyLock<Mutex<Vec<(String, Instant)>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
+type MdRenderCache = HashMap<(u64, usize, u8), Vec<String>>;
 /// Memoized rendered & wrapped markdown lines keyed by `(content_hash, content_w, theme_slot)`.
-static MD_RENDER_CACHE: LazyLock<Mutex<HashMap<(u64, usize, u8), Vec<String>>>> =
+static MD_RENDER_CACHE: LazyLock<Mutex<MdRenderCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Records a completed turn's throughput for the live sidebar sparkline.
@@ -1110,15 +1186,15 @@ fn highlight_row_selection(line: &str, col_lo: usize, col_hi: usize) -> String {
 /// - Plain left-drag inside the chat body highlights text and auto-copies on release.
 /// - Plain left-press + release on the exact same cell with no drag opens an OSC 8 link if present.
 /// - Modified clicks (`Shift+Cmd+Click`, `Shift+Drag`) are ignored so Ghostty handles them natively.
+///
 /// Returns `true` if the screen should redraw.
 pub fn handle_viewport_mouse(ev: SgrMouseEvent) -> bool {
-    let body_h = LAST_BODY_HEIGHT.load(Ordering::Relaxed);
-    let text_w = LAST_MAIN_TEXT_WIDTH.load(Ordering::Relaxed);
-    let in_body =
-        |col: usize, row: usize| row >= 3 && row < 3 + body_h && col >= 1 && col <= text_w;
+    let geom = ViewGeom::load();
+    let in_body = |col: usize, row: usize| geom.in_body(col, row);
 
     match ev {
         SgrMouseEvent::LeftClick { col, row, plain } => {
+            DRAG_EDGE.store(0, Ordering::Relaxed);
             // If narrow-screen overlay sidebar is open and user clicks on the left scrim, close it.
             let ov_start = SIDEBAR_OVERLAY_START_COL.load(Ordering::Relaxed);
             if SIDEBAR_OVERLAY.load(Ordering::Relaxed) && ov_start > 0 && row >= 3 && col < ov_start
@@ -1136,10 +1212,12 @@ pub fn handle_viewport_mouse(ev: SgrMouseEvent) -> bool {
                 *p = Some((col, row));
             }
             if let Ok(mut sel) = VIEWPORT_SELECTION.lock() {
+                let at = (col, geom.content_row(row));
                 *sel = Some(ViewportSelection {
-                    anchor: (col, row),
-                    focus: (col, row),
+                    anchor: at,
+                    focus: at,
                     dragging: true,
+                    width: geom.text_w,
                 });
             }
             false
@@ -1148,13 +1226,21 @@ pub fn handle_viewport_mouse(ev: SgrMouseEvent) -> bool {
             if let Ok(mut p) = PRESSED_CELL.lock() {
                 *p = None;
             }
+            let edge = geom.edge(row);
+            DRAG_EDGE.store(edge, Ordering::Relaxed);
             if let Ok(mut sel) = VIEWPORT_SELECTION.lock() {
                 if let Some(s) = sel.as_mut() {
                     if s.dragging {
-                        let clamped_row = row.clamp(3, 3 + body_h.saturating_sub(1));
-                        let clamped_col = col.clamp(1, text_w.max(1));
-                        if s.focus != (clamped_col, clamped_row) {
-                            s.focus = (clamped_col, clamped_row);
+                        let focus = if edge < 0 {
+                            (1, geom.edge_row(edge))
+                        } else if edge > 0 {
+                            (geom.text_w.max(1), geom.edge_row(edge))
+                        } else {
+                            let (c, r) = geom.clamp(col, row);
+                            (c, geom.content_row(r))
+                        };
+                        if s.focus != focus {
+                            s.focus = focus;
                             return true;
                         }
                     }
@@ -1163,14 +1249,15 @@ pub fn handle_viewport_mouse(ev: SgrMouseEvent) -> bool {
             false
         }
         SgrMouseEvent::LeftRelease { col, row, plain } => {
+            DRAG_EDGE.store(0, Ordering::Relaxed);
             let pressed = PRESSED_CELL.lock().ok().and_then(|mut p| p.take());
             let finished = VIEWPORT_SELECTION.lock().ok().and_then(|mut s| s.take());
             if let Some(sel) = finished {
-                if sel.anchor != sel.focus {
-                    let copied = LAST_VIEWPORT_ANSI_ROWS
+                if sel.anchor != sel.focus && sel.width == geom.text_w {
+                    let copied = LAST_ALL_LINES
                         .lock()
                         .ok()
-                        .map(|rows| extract_selected_text(&rows, sel.anchor, sel.focus))
+                        .map(|lines| extract_selected_text(&lines, sel.anchor, sel.focus))
                         .unwrap_or_default();
                     if !copied.trim().is_empty() {
                         let char_count = copied.chars().count();
@@ -1211,6 +1298,46 @@ pub fn handle_viewport_mouse(ev: SgrMouseEvent) -> bool {
         }
         _ => false,
     }
+}
+
+/// Keeps the view scrolling while a selection drag is held above or below the chat viewport.
+/// Terminals report motion only when the pointer changes cell, so a still pointer would otherwise
+/// stall at the edge. Called from the input loops; returns `true` when the screen needs a redraw.
+pub fn autoscroll_tick() -> bool {
+    let edge = DRAG_EDGE.load(Ordering::Relaxed);
+    if edge == 0 {
+        return false;
+    }
+    let dragging = VIEWPORT_SELECTION
+        .lock()
+        .ok()
+        .is_some_and(|s| s.is_some_and(|s| s.dragging));
+    if !dragging {
+        DRAG_EDGE.store(0, Ordering::Relaxed);
+        return false;
+    }
+    let before = SCROLL_OFFSET.load(Ordering::Relaxed);
+    if edge < 0 {
+        scroll_up(AUTOSCROLL_STEP);
+    } else {
+        scroll_down(AUTOSCROLL_STEP);
+    }
+    let after = SCROLL_OFFSET.load(Ordering::Relaxed);
+    if after == before {
+        return false;
+    }
+    let mut geom = ViewGeom::load();
+    geom.start = start_after_scroll(geom.start, before, after);
+    VIEWPORT_START.store(geom.start, Ordering::Relaxed);
+    if let Ok(mut sel) = VIEWPORT_SELECTION.lock() {
+        if let Some(s) = sel.as_mut() {
+            s.focus = (
+                if edge < 0 { 1 } else { geom.text_w.max(1) },
+                geom.edge_row(edge),
+            );
+        }
+    }
+    true
 }
 
 /// Parses an SGR mouse wheel sequence (`\x1b[<btn;col;rowM` or `m`) at the start of `rem`.
@@ -1734,17 +1861,14 @@ fn build_sidebar(meta: &FullScreenMeta, body_rows: usize, width: usize) -> Vec<S
 
     let push_section = |out: &mut Vec<String>, title: &str| {
         out.push(format!(
-            " {}{}{}{} {}",
+            " {}{}{}{} {}{}{}",
             BOLD,
             t.accent_soft,
             title,
             RESET,
-            format!(
-                "{}{}{}",
-                t.border,
-                "─".repeat(inner.saturating_sub(title.len() + 2)),
-                RESET
-            )
+            t.border,
+            "─".repeat(inner.saturating_sub(title.len() + 2)),
+            RESET
         ));
     };
 
@@ -1990,7 +2114,7 @@ fn build_welcome_canvas(meta: &FullScreenMeta, main_w: usize, body_rows: usize) 
                 ("/model", "Model ve sağlayıcı değiştir", t.accent),
                 (
                     "/theme",
-                    "obsidian · tokyo · catppuccin · vesper",
+                    "obsidian · tokyo · catppuccin · vesper · light",
                     t.accent_soft,
                 ),
                 ("/resume", "Önceki oturuma devam et", t.text),
@@ -2058,13 +2182,14 @@ fn render_bento_card(title: &str, rows: &[(&str, &str, &str)], width: usize) -> 
     let hdr = format!(" {} ", title);
     let fill = inner.saturating_sub(visible_width(&hdr) + 1);
     out.push(format!(
-        "{}╭─{}{}{}{}{}╮{}",
+        "{}╭─{}{}{}{}{}{}╮{}",
         t.border,
         BOLD,
         t.accent_soft,
         hdr,
         RESET,
-        format!("{}{}", t.border, "─".repeat(fill)),
+        t.border,
+        "─".repeat(fill),
         RESET
     ));
     for (k, v, col) in rows {
@@ -2242,13 +2367,13 @@ fn is_inline_image_payload(line: &str) -> bool {
     line.contains("\x1b_Ga=T,") || line.contains("\x1b]1337;File=inline=1;")
 }
 
+type InlineImageRowsCache = std::collections::HashMap<(String, usize, usize, bool), Vec<String>>;
 /// OMP-style reserved-row inline image block for Ghostty/Kitty (Kitty Graphics Protocol) and
 /// iTerm2/WezTerm (OSC 1337): reserves `rows - 1` blank non-plain rows and emits the image from
 /// the bottom row via `DECSC (\x1b7) + CUU (\x1b[{rows-1}A) + <graphic> + DECRC (\x1b8)` so
 /// row-diffing never overwrites the graphic.
-static INLINE_IMAGE_ROWS_CACHE: LazyLock<
-    Mutex<std::collections::HashMap<(String, usize, usize, bool), Vec<String>>>,
-> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+static INLINE_IMAGE_ROWS_CACHE: LazyLock<Mutex<InlineImageRowsCache>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 fn build_inline_image_rows(img: &crate::router::DraggedImage, max_w: usize) -> Vec<String> {
     let img_rows: usize = INLINE_IMAGE_ROWS;
@@ -2305,11 +2430,11 @@ fn build_inline_image_rows(img: &crate::router::DraggedImage, max_w: usize) -> V
     rows
 }
 
+type LiveMdCache = Option<(u64, usize, u8, Vec<String>)>;
 /// Builds the dynamically wrapped, scrollable transcript lines for the main viewport.
 /// Single-slot memo for the in-flight streaming markdown so spinner ticks repaint the same
 /// frame without re-rendering the whole buffer.
-static LIVE_MD_CACHE: LazyLock<Mutex<Option<(u64, usize, u8, Vec<String>)>>> =
-    LazyLock::new(|| Mutex::new(None));
+static LIVE_MD_CACHE: LazyLock<Mutex<LiveMdCache>> = LazyLock::new(|| Mutex::new(None));
 
 /// Renders one markdown payload and wraps every produced line into `content_w` columns with the
 /// chat `  ` gutter. This is the only place chat markdown becomes screen rows.
@@ -2451,12 +2576,13 @@ fn build_suggestion_popup(
     suggestions: &[(String, String)],
     selected: Option<usize>,
     cols: usize,
+    max_rows: usize,
 ) -> Vec<String> {
-    if suggestions.is_empty() {
+    if suggestions.is_empty() || max_rows < 3 {
         return Vec::new();
     }
     let t = theme();
-    let max_items = suggestions.len().min(5);
+    let max_items = suggestions.len().min(5).min(max_rows - 2);
     let box_w = cols.saturating_sub(4).clamp(24, 78);
     let inner = box_w.saturating_sub(2);
     let mut out = Vec::with_capacity(max_items + 2);
@@ -2561,8 +2687,15 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
     };
 
     // Build composer + OMP 1-row status footer first so we know exact height reserved at bottom.
-    let popup_lines = build_suggestion_popup(composer.suggestions, composer.suggestion_idx, cols);
     let (composer_lines, cursor_rel_row, cursor_col) = build_composer(meta, composer, cols);
+    // The popup yields first on short terminals: 2 top rows, 3 body rows and the footer stay.
+    let popup_rows = rows.saturating_sub(composer_lines.len() + 6);
+    let popup_lines = build_suggestion_popup(
+        composer.suggestions,
+        composer.suggestion_idx,
+        cols,
+        popup_rows,
+    );
     let footer_line = build_omp_status_footer(meta, cols, sidebar_open);
     let bottom_h = popup_lines.len() + composer_lines.len() + 1;
     let top_h = 2usize;
@@ -2585,7 +2718,13 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
         SCROLLBAR_COL.store(0, Ordering::Relaxed);
         build_welcome_canvas(meta, main_w, body_rows)
     } else {
-        let all_lines = build_chat_lines(&meta.last_messages, main_w.saturating_sub(1));
+        let all_lines = std::sync::Arc::new(build_chat_lines(
+            &meta.last_messages,
+            main_w.saturating_sub(1),
+        ));
+        if let Ok(mut slot) = LAST_ALL_LINES.lock() {
+            *slot = std::sync::Arc::clone(&all_lines);
+        }
         let total = all_lines.len();
         let prev_total = LAST_TOTAL_LINES.swap(total, Ordering::Relaxed);
         let max_off = total.saturating_sub(body_rows);
@@ -2603,6 +2742,7 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
         }
         let end = total.saturating_sub(off);
         let start = end.saturating_sub(body_rows);
+        VIEWPORT_START.store(start, Ordering::Relaxed);
         let slice = &all_lines[start..end];
 
         // Optional 1-column scrollbar on the right edge of the main pane when scrollable.
@@ -2630,7 +2770,7 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
             .lock()
             .ok()
             .and_then(|s| *s)
-            .filter(|s| s.anchor != s.focus);
+            .filter(|s| s.anchor != s.focus && s.width == text_w);
         let mut raw_viewport_rows = Vec::with_capacity(body_rows);
         let mut out = Vec::with_capacity(body_rows);
         // Align short chats to the top for natural reading flow.
@@ -2647,7 +2787,8 @@ pub fn render_fullscreen_frame(meta: &FullScreenMeta, composer: &ComposerView<'_
             raw_viewport_rows.push(fitted.clone());
             let painted = if let Some(sel) = active_sel {
                 let ((sc, sr), (ec, er)) = normalize_selection(sel.anchor, sel.focus);
-                let term_row = 3 + r;
+                // Selection rows name transcript lines: this one is `start + r` rows into it.
+                let term_row = 3 + start + r;
                 if term_row >= sr && term_row <= er {
                     let col_lo = if term_row == sr { sc } else { 1 };
                     let col_hi = if term_row == er { ec } else { text_w };
@@ -3498,6 +3639,24 @@ mod tests {
     }
 
     #[test]
+    fn suggestion_popup_shrinks_on_short_terminals() {
+        let items: Vec<(String, String)> = (0..8)
+            .map(|i| (format!("/cmd{i}"), "desc".to_string()))
+            .collect();
+        assert_eq!(build_suggestion_popup(&items, Some(0), 80, 20).len(), 7);
+        assert_eq!(build_suggestion_popup(&items, Some(6), 80, 4).len(), 4);
+        assert!(build_suggestion_popup(&items, None, 80, 2).is_empty());
+    }
+
+    #[test]
+    fn fit_width_never_emits_cursor_moving_controls() {
+        let row = fit_width("a\tb\x08\x0b\x0cc", 10, "");
+        assert!(!row.contains(['\t', '\x08', '\x0b', '\x0c']), "{row:?}");
+        assert_eq!(visible_width(&row), 10);
+        assert_eq!(visible_width(&fit_width("abcdefgh\tz", 10, "")), 10);
+    }
+
+    #[test]
     fn wrap_ansi_line_breaks_at_word_boundaries() {
         let s = "Merhaba Efendim paneli pırıl pırıl oturmuş durumda";
         let wrapped = wrap_ansi_line(s, 22);
@@ -3696,7 +3855,7 @@ mod tests {
         msgs.push(first_ans);
         // Simulate 60 bulky tool messages in between (previously wiped out turn 1!)
         for i in 0..60 {
-            let mut t = ChatMessage::user(&format!("tool output {i}"));
+            let mut t = ChatMessage::user(format!("tool output {i}"));
             t.role = "tool".to_string();
             msgs.push(t);
         }
@@ -3705,6 +3864,60 @@ mod tests {
         assert_eq!(collected.len(), 3);
         assert_eq!(collected[0].content.as_deref(), Some("first turn question"));
         assert_eq!(collected[2].content.as_deref(), Some("latest turn"));
+    }
+
+    #[test]
+    fn selection_follows_the_text_and_spans_more_than_one_screen() {
+        let lines: Vec<String> = (0..100).map(|i| format!("row {i}")).collect();
+        // Pressed on screen row 5 while the view starts at transcript line 40.
+        let at_press = ViewGeom {
+            body_h: 20,
+            text_w: 80,
+            start: 40,
+        };
+        let anchor = (10, at_press.content_row(5));
+        // Dragged to the top edge after scrolling 20 lines up: the view now starts at line 20.
+        let scrolled = ViewGeom {
+            start: start_after_scroll(40, 0, 20),
+            ..at_press
+        };
+        assert_eq!(scrolled.start, 20);
+        let focus = (1, scrolled.edge_row(-1));
+        let text = extract_selected_text(&lines, anchor, focus);
+        let got: Vec<&str> = text.lines().collect();
+        assert_eq!(got.first(), Some(&"row 20"), "{text}");
+        assert_eq!(got.last(), Some(&"row 42"), "{text}");
+        assert_eq!(got.len(), 23);
+
+        // Downward drag past the bottom edge selects through the end of the revealed line.
+        let down_anchor = (1, scrolled.edge_row(-1));
+        let down_focus = (at_press.text_w, at_press.edge_row(1));
+        let down_text = extract_selected_text(&lines, down_anchor, down_focus);
+        let down_lines: Vec<&str> = down_text.lines().collect();
+        assert_eq!(down_lines.first(), Some(&"row 20"), "{down_text}");
+        assert_eq!(down_lines.last(), Some(&"row 59"), "{down_text}");
+        assert_eq!(down_lines.len(), 40);
+    }
+
+    #[test]
+    fn drag_edge_and_clamp_cover_the_viewport_borders() {
+        let g = ViewGeom {
+            body_h: 10,
+            text_w: 50,
+            start: 7,
+        };
+        assert_eq!(
+            (g.edge(2), g.edge(3), g.edge(12), g.edge(13)),
+            (-1, 0, 0, 1)
+        );
+        assert_eq!(g.clamp(90, 1), (50, 3));
+        assert_eq!(g.clamp(0, 99), (1, 12));
+        assert_eq!(g.edge_row(-1), 3 + 7);
+        assert_eq!(g.edge_row(1), 12 + 7);
+        assert!(g.in_body(50, 12) && !g.in_body(51, 12) && !g.in_body(1, 13));
+        // Scrolling back down moves the start towards the newest text, never below zero.
+        assert_eq!(start_after_scroll(20, 20, 0), 40);
+        assert_eq!(start_after_scroll(1, 0, 5), 0);
     }
 
     #[test]

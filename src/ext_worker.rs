@@ -400,7 +400,8 @@ impl Worker {
         cmd.current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
+        crate::tools::detach_console(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("extension worker spawn failed: {}", e))?;
@@ -412,6 +413,24 @@ impl Worker {
             .stdout
             .take()
             .ok_or_else(|| "extension worker stdout unavailable".to_string())?;
+        // Extension logs go to stderr; inherited, they would paint over the Full-Screen composer.
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut raw = Vec::new();
+                while matches!(reader.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+                    let text = String::from_utf8_lossy(&raw);
+                    let line = text.trim_end_matches(['\r', '\n']);
+                    if crate::hud::is_fullscreen_active() {
+                        let clean = crate::hud::toolcard::sanitize(line);
+                        crate::hud::push_live_stream(&format!("{clean}\n"));
+                    } else {
+                        eprintln!("{line}");
+                    }
+                    raw.clear();
+                }
+            });
+        }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -526,14 +545,10 @@ fn answer_ui_request(req: &Value) -> Value {
         };
     }
     crate::hud::pause_active_spinner();
-    use std::io::Write as _;
     match kind {
         "confirm" => {
-            print!("\n[extension] {message} [y/N]: ");
-            let _ = std::io::stdout().flush();
-            let mut ans = String::new();
-            let ok = matches!(std::io::stdin().read_line(&mut ans), Ok(n) if n > 0)
-                && parse_confirm_answer(&ans);
+            let ok = crate::hud::read_prompt_line(&format!("\n[extension] {message} [y/N]: "))
+                .is_some_and(|ans| parse_confirm_answer(&ans));
             crate::hud::set_title_state(crate::hud::TitleState::Working);
             crate::hud::resume_active_spinner();
             Value::Bool(ok)
@@ -544,36 +559,27 @@ fn answer_ui_request(req: &Value) -> Value {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            println!("\n[extension] {message}");
+            let mut prompt = format!("\n[extension] {message}\n");
             for (i, opt) in options.iter().enumerate() {
                 let label = opt
                     .as_str()
                     .map(str::to_string)
                     .or_else(|| opt.get("label").and_then(Value::as_str).map(str::to_string))
                     .unwrap_or_else(|| opt.to_string());
-                println!("  {}. {}", i + 1, label);
+                prompt.push_str(&format!("  {}. {}\n", i + 1, label));
             }
-            print!("Select [1-{}]: ", options.len());
-            let _ = std::io::stdout().flush();
-            let mut ans = String::new();
-            let value = if matches!(std::io::stdin().read_line(&mut ans), Ok(n) if n > 0) {
-                parse_select_answer(&ans, &options)
-            } else {
-                Value::Null
-            };
+            prompt.push_str(&format!("Select [1-{}]: ", options.len()));
+            let value = crate::hud::read_prompt_line(&prompt)
+                .map(|ans| parse_select_answer(&ans, &options))
+                .unwrap_or(Value::Null);
             crate::hud::set_title_state(crate::hud::TitleState::Working);
             crate::hud::resume_active_spinner();
             value
         }
         "input" => {
-            print!("\n[extension] {message}: ");
-            let _ = std::io::stdout().flush();
-            let mut ans = String::new();
-            let value = if matches!(std::io::stdin().read_line(&mut ans), Ok(n) if n > 0) {
-                Value::String(ans.trim_end_matches(['\r', '\n']).to_string())
-            } else {
-                Value::Null
-            };
+            let value = crate::hud::read_prompt_line(&format!("\n[extension] {message}: "))
+                .map(|ans| Value::String(ans.trim_end_matches(['\r', '\n']).to_string()))
+                .unwrap_or(Value::Null);
             crate::hud::set_title_state(crate::hud::TitleState::Working);
             crate::hud::resume_active_spinner();
             value

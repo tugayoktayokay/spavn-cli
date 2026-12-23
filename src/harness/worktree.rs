@@ -163,6 +163,13 @@ impl StatusRecord {
     }
 }
 
+/// Whether any non-artifact file under `dir` was written at or after `since`. Home, filesystem and
+/// temp roots always answer `false`: other processes write there.
+pub fn modified_since(dir: &Path, since: SystemTime) -> bool {
+    let root = canonical(dir);
+    !is_unscoped_dir(&root) && !walk_changes(&root, since).is_empty()
+}
+
 impl TurnBaseline {
     /// Snapshot at turn start. `root` = workspace dir. Never fails: on any problem it degrades
     /// to the non-git mtime mode.
@@ -588,6 +595,18 @@ fn canonical_lenient(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn modified_since_sees_script_writes_but_not_build_output() {
+        let dir = TempDir::new("since");
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let earlier = SystemTime::now() - Duration::from_secs(60);
+        dir.write("target/out.txt", "x");
+        assert!(!modified_since(&dir.0, earlier));
+        dir.write("src/a.rs", "x");
+        assert!(modified_since(&dir.0, earlier));
+        assert!(!modified_since(&dir.0, later));
+    }
 
     /// Temporary directory removed on drop.
     struct TempDir(PathBuf);

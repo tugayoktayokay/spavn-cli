@@ -736,9 +736,7 @@ pub fn install_target_binary() -> PathBuf {
             return exe;
         }
     }
-    std::env::var("HOME")
-        .map(|home| PathBuf::from(home).join(".local/bin/spavn"))
-        .unwrap_or_default()
+    crate::config::home_dir().join(".local/bin/spavn")
 }
 
 /// Manual installer fallback command (shown only when prebuilt asset is unavailable).

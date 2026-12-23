@@ -51,6 +51,7 @@ pub(crate) fn call_stdio_mcp(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    detach_console(&mut cmd);
     let Ok(mut child) = cmd.spawn() else {
         return format!(
             "MCP server '{}' failed to spawn `{}`; check the `command` in `mcpServers`",
@@ -511,17 +512,17 @@ fn fetch_raw_mcp_probe(srv: &crate::config::McpServerConfig) -> McpServerProbeRe
             (k.clone(), value)
         })
         .collect();
-    let Ok(mut child) = Command::new(&expanded_bin)
-        .args(&expanded_args)
+    let mut cmd = Command::new(&expanded_bin);
+    cmd.args(&expanded_args)
         .env_clear()
         .env("PATH", inherited_path)
         .env("HOME", crate::config::home_dir())
         .envs(expanded_env)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
+        .stderr(std::process::Stdio::null());
+    detach_console(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
         return McpServerProbeResult {
             tools_raw: None,
             instructions: None,

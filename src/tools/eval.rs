@@ -449,7 +449,7 @@ impl KernelProcess {
                     super::shell::apply_sandbox_env(&mut c);
                     c
                 } else {
-                    let mut c = Command::new("python3");
+                    let mut c = Command::new(crate::config::python_bin());
                     c.args(["-u", "-c", PY_KERNEL_DRIVER]);
                     c
                 }

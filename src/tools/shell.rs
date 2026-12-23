@@ -518,40 +518,28 @@ pub(crate) fn intercept_shell_anti_pattern(cmd: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    // Never intercept multi-stage pipelines or redirections/mutations unless the first stage
-    // is an unguarded recursive grep/find across the filesystem.
+    // Only a lone command (after any `cd`), optionally piped into a pager, has a built-in
+    // equivalent. Rejecting a longer script would also drop the commands that follow.
     let clean_for_check = trimmed.replace("2>/dev/null", "").replace("2>&1", "");
-    let segments: Vec<&str> = clean_for_check
-        .split('|')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let raw_first = segments.first().copied().unwrap_or(clean_for_check.trim());
-    let first_seg = if raw_first.split_whitespace().next() == Some("cd") {
-        let mut s = raw_first.trim().to_string();
-        loop {
-            let toks: Vec<&str> = s.split_whitespace().collect();
-            if toks.first() == Some(&"cd") {
-                if let Some(pos) = s.find("&&") {
-                    s = s[pos + 2..].trim().to_string();
-                    continue;
-                }
-                if let Some(pos) = s.find(';') {
-                    s = s[pos + 1..].trim().to_string();
-                    continue;
-                }
-            }
-            break;
+    let mut stages = crate::harness::split_compound_command(&clean_for_check)
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .skip_while(|s| s.split_whitespace().next() == Some("cd"));
+    let first_seg = stages.next()?.trim().to_string();
+    let only_pager_pipe = match (stages.next(), stages.next()) {
+        (None, _) => true,
+        (Some(next), None) => {
+            let at = next.as_ptr() as usize - clean_for_check.as_ptr() as usize;
+            let before = &clean_for_check[..at];
+            before.ends_with('|')
+                && !before.ends_with("||")
+                && matches!(next.split_whitespace().next(), Some("head" | "tail" | "wc"))
         }
-        s
-    } else {
-        raw_first
-            .split([';', '&'])
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string()
+        _ => false,
     };
+    if !only_pager_pipe {
+        return None;
+    }
     let mut tokens: Vec<&str> = first_seg.split_whitespace().collect();
     // Strip leading VAR=VALUE environment assignments (e.g. `LC_ALL=C grep -rn ...`).
     while let Some(first_tok) = tokens.first() {
@@ -564,20 +552,14 @@ pub(crate) fn intercept_shell_anti_pattern(cmd: &str) -> Option<String> {
         break;
     }
     let &bin = tokens.first()?;
-    let only_pager_pipe = segments.len() == 1
-        || (segments.len() == 2
-            && segments[1]
-                .split_whitespace()
-                .next()
-                .is_some_and(|b| matches!(b, "head" | "tail" | "wc")));
     match bin {
         "grep" | "egrep" | "fgrep" | "rg" | "ripgrep" | "ag" | "ack" => {
             let is_recursive = matches!(bin, "rg" | "ripgrep" | "ag" | "ack")
-                || tokens
-                    .iter()
-                    .skip(1)
-                    .any(|t| t.starts_with('-') && (t.contains('r') || t.contains('R')));
-            if is_recursive && only_pager_pipe {
+                || tokens.iter().skip(1).any(|t| match t.strip_prefix("--") {
+                    Some(long) => matches!(long, "recursive" | "dereference-recursive"),
+                    None => t.starts_with('-') && t.contains(['r', 'R']),
+                });
+            if is_recursive {
                 return Some(
                     "[SPAVN Bash Interceptor]: Blocked standalone `grep`/`rg` in `bash` (walks `node_modules`/build artifacts and causes timeouts). Use the built-in `search` tool (`search({\"pattern\": \"...\", \"path\": \"...\"})`), which automatically skips ignored directories and caps per-file matches."
                         .to_string(),
@@ -588,7 +570,7 @@ pub(crate) fn intercept_shell_anti_pattern(cmd: &str) -> Option<String> {
             let has_action = tokens
                 .iter()
                 .any(|&t| matches!(t, "-exec" | "-delete" | "-ok" | "-print0" | "-x" | "-X"));
-            if !has_action && only_pager_pipe {
+            if !has_action {
                 return Some(
                     "[SPAVN Bash Interceptor]: Blocked standalone `find`/`fd` in `bash`. Use the built-in `glob` tool (`glob({\"pattern\": \"**/*...\", \"path\": \"...\"})`) which automatically skips `node_modules`, `target`, and `.git`."
                         .to_string(),
@@ -615,7 +597,7 @@ pub(crate) fn intercept_shell_anti_pattern(cmd: &str) -> Option<String> {
             let is_in_place = tokens.iter().skip(1).any(|t| {
                 t.starts_with("-i") || t.contains("i") && t.starts_with('-') && !t.starts_with("--")
             });
-            if is_in_place && only_pager_pipe {
+            if is_in_place {
                 return Some(
                     "[SPAVN Bash Interceptor]: Blocked `perl -i` in-place edit in `bash`. Use the built-in `edit` tool (supports multi-hunk atomic edits and `[path#TAG]` verification)."
                         .to_string(),
@@ -624,7 +606,7 @@ pub(crate) fn intercept_shell_anti_pattern(cmd: &str) -> Option<String> {
         }
         "awk" => {
             let is_in_place = first_seg.contains("-i inplace") || first_seg.contains("-i\tinplace");
-            if is_in_place && only_pager_pipe {
+            if is_in_place {
                 return Some(
                     "[SPAVN Bash Interceptor]: Blocked `awk -i inplace` edit in `bash`. Use the built-in `edit` tool."
                         .to_string(),
@@ -649,6 +631,9 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
     {
         let effective_op = if op.is_empty() { "status" } else { op.as_str() };
         return handle_bg_job_op(effective_op, job_id_arg, requested_timeout_opt);
+    }
+    if command.trim().is_empty() {
+        return "bash error: missing required 'command' parameter; nothing was run.".to_string();
     }
     let explicit_host = get_str_alias(args, &["host", "target"]);
     let host = if explicit_host.is_empty() {
@@ -704,7 +689,7 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
     };
     let lang = get_str_alias(args, &["lang", "language", "runtime"]).to_ascii_lowercase();
     let script_interp: Option<&'static str> = match lang.as_str() {
-        "py" | "python" | "python3" => Some("python3"),
+        "py" | "python" | "python3" => Some(crate::config::python_bin()),
         "js" | "javascript" | "node" => Some("node"),
         _ => None,
     };
@@ -829,18 +814,9 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/usr/local/bin"),
         ];
-        let cur_path = std::env::var("PATH").unwrap_or_default();
-        let mut path_parts: Vec<String> = extra_dirs
-            .iter()
-            .filter(|d| d.is_dir())
-            .map(|d| d.to_string_lossy().to_string())
-            .filter(|s| !cur_path.split(':').any(|p| p == s))
-            .collect();
-        if !cur_path.is_empty() {
-            path_parts.push(cur_path);
-        }
-        if !path_parts.is_empty() {
-            c.env("PATH", path_parts.join(":"));
+        let cur_path = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(path) = path_with_extra_dirs(&extra_dirs, &cur_path) {
+            c.env("PATH", path);
         }
         if effective_local_cwd.is_dir() {
             c.current_dir(&effective_local_cwd);
@@ -908,18 +884,9 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/usr/local/bin"),
         ];
-        let cur_path = std::env::var("PATH").unwrap_or_default();
-        let mut path_parts: Vec<String> = extra_dirs
-            .iter()
-            .filter(|d| d.is_dir())
-            .map(|d| d.to_string_lossy().to_string())
-            .filter(|s| !cur_path.split(':').any(|p| p == s))
-            .collect();
-        if !cur_path.is_empty() {
-            path_parts.push(cur_path);
-        }
-        if !path_parts.is_empty() {
-            c.env("PATH", path_parts.join(":"));
+        let cur_path = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(path) = path_with_extra_dirs(&extra_dirs, &cur_path) {
+            c.env("PATH", path);
         }
         if effective_local_cwd.is_dir() {
             c.current_dir(&effective_local_cwd);
@@ -954,6 +921,7 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
                 });
             }
         }
+        crate::tools::detach_console(&mut cmd_obj);
         return match cmd_obj.spawn() {
             Ok(child) => {
                 let pid = child.id();
@@ -1263,6 +1231,24 @@ fn spawn_tap_reader<R: Read + Send + 'static>(
     })
 }
 
+/// Prepends the existing `extra` dirs missing from `cur`, using the platform's `PATH` separator.
+/// `None` leaves the inherited `PATH` untouched.
+fn path_with_extra_dirs(extra: &[PathBuf], cur: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    let current: Vec<PathBuf> = std::env::split_paths(cur)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    let mut parts: Vec<PathBuf> = extra
+        .iter()
+        .filter(|d| d.is_dir() && !current.contains(d))
+        .cloned()
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.extend(current);
+    std::env::join_paths(parts).ok()
+}
+
 fn kill_child_process_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     unsafe {
@@ -1273,8 +1259,7 @@ fn kill_child_process_group(child: &mut std::process::Child) {
         let _ = crate::tools::kill(-pgid, 9);
         let _ = crate::tools::kill(pgid, 9);
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    crate::tools::kill_group(child);
 }
 
 fn register_and_monitor_bg_child(
@@ -1423,6 +1408,7 @@ fn run_bash_with_omp_lifecycle(
             });
         }
     }
+    crate::tools::detach_console(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn: {}", e))?;
     if let Some(payload) = stdin_bytes {
         if let Some(mut child_stdin) = child.stdin.take() {
@@ -1957,6 +1943,21 @@ fn rewrite_go_test_segment(seg: &str, default_timeout_sec: u64) -> String {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn extra_path_dirs_use_the_platform_separator_and_skip_duplicates() {
+        let base = std::env::temp_dir().join(format!("spavn-path-{}", std::process::id()));
+        let (new, known) = (base.join("new"), base.join("known"));
+        fs::create_dir_all(&new).unwrap();
+        fs::create_dir_all(&known).unwrap();
+        let cur = std::env::join_paths([&known]).unwrap();
+        let extra = [new.clone(), known.clone(), base.join("missing")];
+        let joined = path_with_extra_dirs(&extra, &cur).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(parts, vec![new, known.clone()]);
+        assert!(path_with_extra_dirs(&[known], &cur).is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn macos_sandbox_profile_escapes_backslashes_and_quotes() {

@@ -16,6 +16,28 @@ mod phase_tests {
     }
 
     #[test]
+    fn read_dedup_only_skips_the_same_spans() {
+        let mut c = ctx(AgentPhase::Code);
+        let file = std::env::temp_dir().join(format!("spavn-spans-{}.txt", std::process::id()));
+        let text: String = (1..=60).map(|i| format!("row{i}\n")).collect();
+        fs::write(&file, text).unwrap();
+        let mut read = |spans: &str| {
+            let path = format!("{}:{spans}", file.display());
+            exec_read(&mut c, &json!({ "path": path }))
+        };
+        assert!(read("1-2,10-11").contains("row10"));
+        assert!(read("20-21,40-41").contains("row40"));
+        assert!(read("20-21,40-41").contains("Read Dedup"));
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn bash_without_a_command_is_an_error() {
+        let out = exec_bash(&mut ctx(AgentPhase::Code), &json!({}));
+        assert!(out.starts_with("bash error:"), "{out}");
+    }
+
+    #[test]
     fn plan_locks_write_edit_bash() {
         let mut c = ctx(AgentPhase::Plan);
         for tool in ["write", "edit", "bash"] {
@@ -1425,6 +1447,18 @@ mod harness_intelligence_tests {
         assert!(intercept_shell_anti_pattern("cargo test --quiet").is_none());
         assert!(intercept_shell_anti_pattern("sed -i '' 's/a/b/g' foo.txt").is_none());
         assert!(intercept_shell_anti_pattern("ps aux | grep spavn").is_none());
+        // Part of a longer script: rejecting it would drop the rest.
+        for ok in [
+            "cat VERSION; cargo test",
+            "head -5 a.txt && make build",
+            "cat a.txt | python3 parse.py",
+            "cd /x\necho one; grep -n \"Stdio\" a.rs",
+            "grep -n foo a.rs --color=never",
+        ] {
+            assert!(intercept_shell_anti_pattern(ok).is_none(), "{ok}");
+        }
+        assert!(intercept_shell_anti_pattern("cd /x && cat src/main.rs").is_some());
+        assert!(intercept_shell_anti_pattern("grep --recursive foo src").is_some());
     }
 
     #[test]

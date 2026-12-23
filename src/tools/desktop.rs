@@ -706,8 +706,9 @@ mod win {
                 "-Command",
                 &format!("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; {ps}"),
             ])
-            .status()
-            .map_err(|e| format!("powershell unavailable: {e}"))?;
+            .output()
+            .map_err(|e| format!("powershell unavailable: {e}"))?
+            .status;
         if status.success() {
             Ok(())
         } else {
@@ -1013,8 +1014,8 @@ mod linux {
                 ],
             ),
         ] {
-            if let Ok(status) = Command::new(bin).args(&args).status() {
-                if status.success() {
+            if let Ok(out) = Command::new(bin).args(&args).output() {
+                if out.status.success() {
                     return Ok(());
                 }
             }

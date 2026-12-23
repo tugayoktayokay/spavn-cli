@@ -634,8 +634,9 @@ pub fn extract_compiler_error_snippets(
         if locations.len() >= 3 {
             break;
         }
+        let mut resolved_lines: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for (file_str, line_no) in parse_diag_file_line_candidates(raw_line) {
-            if line_no == 0 {
+            if line_no == 0 || resolved_lines.contains(&line_no) {
                 continue;
             }
             let candidate = Path::new(&file_str);
@@ -649,9 +650,10 @@ pub fn extract_compiler_error_snippets(
                     expand_tilde(&file_str)
                 }
             };
-            if !resolved.is_file() {
+            if !resolved.is_file() || is_dependency_source(&resolved) {
                 continue;
             }
+            resolved_lines.insert(line_no);
             let canon_key = resolved
                 .canonicalize()
                 .unwrap_or_else(|_| resolved.clone())
@@ -754,8 +756,9 @@ pub(super) fn parse_diag_file_line_candidates(line: &str) -> Vec<(String, usize)
 
     // 2. Rust / Go / TS / GCC tokens: `--> src/a.rs:248:12`, `src/a.rs:248:12:`, `src/a.ts(42,10):`
     for raw_tok in trimmed.split_whitespace() {
-        let tok =
-            raw_tok.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | '[' | ']' | ',' | ';'));
+        let tok = raw_tok
+            .trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | '[' | ']' | ',' | ';'))
+            .trim_start_matches('(');
         // Check `file.ext(line,col)`
         if let Some(p_open) = tok.find('(') {
             let file_cand = &tok[..p_open];
@@ -770,22 +773,138 @@ pub(super) fn parse_diag_file_line_candidates(line: &str) -> Vec<(String, usize)
                 }
             }
         }
-        // Check `file.ext:line(:col)`
-        let mut parts = tok.split(':');
-        if let (Some(file_cand), Some(line_cand)) = (parts.next(), parts.next()) {
-            let clean_file = file_cand.trim_start_matches("-->");
-            if has_source_extension(clean_file) {
-                let num_str: String = line_cand
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                if let Ok(n) = num_str.parse::<usize>() {
-                    results.push((clean_file.to_string(), n));
-                }
-            }
+        if let Some(hit) = path_and_line(tok) {
+            results.push(hit);
         }
     }
-    results
+    // A path with spaces is split by the token loop above; those readings come second.
+    let mut all = spaced_path_candidates(trimmed);
+    all.extend(results);
+    all
+}
+
+/// `C:\a\b.rs`, `C:/a/b.rs` — the drive colon must not be read as the `path:line` separator.
+fn has_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+/// `src/a.rs:12:5`, `C:\p\a.rs:12:5`, `file:///C:/p/a.rs:12:5`, `com.x.Main.run(Main.java:42)`.
+fn path_and_line(tok: &str) -> Option<(String, usize)> {
+    let mut t = tok;
+    if let Some(rest) = t.strip_prefix("file://") {
+        t = rest;
+        if t.starts_with('/') && has_drive_prefix(&t[1..]) {
+            t = &t[1..];
+        }
+    }
+    let (drive, rest) = if has_drive_prefix(t) {
+        t.split_at(2)
+    } else {
+        ("", t)
+    };
+    let mut parts = rest.split(':');
+    let (file, line) = (parts.next()?, parts.next()?);
+    // A Java frame glues the call to the file: only a dotted identifier is cut off, so route
+    // folders such as `src/(group)/page.tsx` survive.
+    let file = match file.rsplit_once('(') {
+        Some((head, tail)) if !head.contains(['/', '\\']) => tail,
+        _ => file,
+    };
+    let path = format!("{drive}{}", file.trim_start_matches("-->"));
+    if !has_source_extension(&path) {
+        return None;
+    }
+    let digits: String = line.chars().take_while(|c| c.is_ascii_digit()).collect();
+    Some((path, digits.parse().ok()?))
+}
+
+/// Readings of `<path with spaces>.ext:LINE` that the whitespace split cannot produce: the path
+/// runs back to the nearest frame marker (`-->`, `(`, a quote) or the start of the line.
+fn spaced_path_candidates(line: &str) -> Vec<(String, usize)> {
+    const STARTS: [&str; 6] = ["--> ", "(", "\"", "'", "`", "["];
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for (i, _) in line.match_indices(':') {
+        let digits: String = line[i + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(n) = digits.parse::<usize>() else {
+            continue;
+        };
+        let head = &line[..i];
+        let marked = STARTS
+            .iter()
+            .filter_map(|m| head.rfind(m).map(|p| p + m.len()))
+            .max();
+        // Without a frame marker the path starts at the first path-looking word, so prose in
+        // front of it ("see ...", "error in ...") is not swallowed.
+        let start = marked.or_else(|| {
+            head.char_indices()
+                .map(|(p, _)| p)
+                .filter(|&p| p == 0 || head[..p].ends_with(' '))
+                .find(|&p| {
+                    let w = &head[p..];
+                    w.starts_with(['/', '~'])
+                        || w.starts_with("./")
+                        || w.starts_with(".\\")
+                        || w.starts_with("..")
+                        || has_drive_prefix(w)
+                })
+        });
+        let Some(start) = start else {
+            continue;
+        };
+        let cand = head[start..].trim();
+        if cand.contains(' ')
+            && !cand.contains("://")
+            && has_source_extension(cand)
+            && !out.iter().any(|(c, _)| c == cand)
+        {
+            out.push((cand.to_string(), n));
+        }
+    }
+    out
+}
+
+/// Library code in a traceback is never what the model should edit. Matches the interpreter's own
+/// tree (`/lib/python3.11/`, `...\Python311\Lib\`) and package caches, not a project folder that
+/// merely starts with the same letters (`lib/python_helpers`).
+pub(super) fn is_dependency_source(path: &Path) -> bool {
+    let p = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    const DIRS: [&str; 9] = [
+        "/site-packages/",
+        "/dist-packages/",
+        "/node_modules/",
+        "/.cargo/registry/",
+        "/rustlib/",
+        "/python.framework/",
+        "/python3.framework/",
+        "/go/pkg/mod/",
+        "/.rustup/",
+    ];
+    if DIRS.iter().any(|d| p.contains(d)) {
+        return true;
+    }
+    let version_seg = |seg: &str| {
+        !seg.is_empty()
+            && seg.starts_with(|c: char| c.is_ascii_digit())
+            && seg.chars().all(|c| c.is_ascii_digit() || c == '.')
+    };
+    // `/lib/python3.11/json/__init__.py`
+    let unix_stdlib = p
+        .match_indices("/lib/python")
+        .any(|(i, m)| version_seg(p[i + m.len()..].split('/').next().unwrap_or("")));
+    // `.../Python311/Lib/subprocess.py`
+    let win_stdlib = p.match_indices("/python").any(|(i, m)| {
+        let rest = &p[i + m.len()..];
+        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        digits > 0 && rest[digits..].starts_with("/lib/")
+    });
+    unix_stdlib || win_stdlib
 }
 
 fn has_source_extension(path: &str) -> bool {

@@ -2,13 +2,16 @@ use super::menus::*;
 use super::*;
 use crate::config::{is_en, update_user_config};
 
-pub(crate) fn prompt_inline_line(prompt_label: &str) -> Option<String> {
+/// Prints `prompt` and reads one raw line, `None` on EOF or error. In Full-Screen mode the prompt
+/// gets a cleared screen and cooked input, then the frame is repainted, so it never lands on the
+/// composer.
+pub(crate) fn read_prompt_line(prompt: &str) -> Option<String> {
     let is_fs = super::fullscreen::is_fullscreen_active();
     if is_fs {
         super::fullscreen::suspend_mouse_tracking();
         print!("\x1b[2J\x1b[H\x1b[?25h");
     }
-    print!("{}{}{}: {}", CYAN, BOLD, prompt_label, RESET);
+    print!("{}", prompt);
     let _ = io::stdout().flush();
     let mut line = String::new();
     let read_res = super::fullscreen::with_cooked_termios(|| io::stdin().read_line(&mut line).ok());
@@ -16,15 +19,13 @@ pub(crate) fn prompt_inline_line(prompt_label: &str) -> Option<String> {
         super::fullscreen::resume_mouse_tracking();
         super::fullscreen::invalidate_screen_diff();
     }
-    if read_res? == 0 {
-        return None;
-    }
-    let trimmed = line.trim().to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
+    (read_res? > 0).then_some(line)
+}
+
+pub(crate) fn prompt_inline_line(prompt_label: &str) -> Option<String> {
+    let line = read_prompt_line(&format!("{}{}{}: {}", CYAN, BOLD, prompt_label, RESET))?;
+    let trimmed = line.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub(crate) fn mask_secret_preview(val: &str) -> String {

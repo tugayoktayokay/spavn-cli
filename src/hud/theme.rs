@@ -296,6 +296,116 @@ const DARK_256: Theme = Theme {
     diff_del_word_bg: "\x1b[48;5;88m",
 };
 
+const TOKYO_256: Theme = Theme {
+    capability: ColorCapability::Ansi256,
+    variant: ThemeVariant::Tokyo,
+    border: "\x1b[38;5;239m",
+    border_focus: "\x1b[38;5;111m",
+    accent: "\x1b[38;5;117m",
+    accent_soft: "\x1b[38;5;141m",
+    muted: "\x1b[38;5;146m",
+    subtle: "\x1b[38;5;60m",
+    text: "\x1b[38;5;153m",
+    user_bg: "\x1b[48;5;235m",
+    user_bar: "\x1b[38;5;111m",
+    surface_subtle: "\x1b[48;5;236m",
+    header_bg: "\x1b[48;5;234m",
+    sidebar_bg: "\x1b[48;5;234m",
+    composer_bg: "\x1b[48;5;235m",
+    pill_bg: "\x1b[48;5;236m",
+    brand_rgb: (122, 162, 247),
+    brand_end_rgb: (187, 154, 247),
+    link: "\x1b[38;5;117m",
+    success: "\x1b[38;5;149m",
+    warning: "\x1b[38;5;179m",
+    error: "\x1b[38;5;210m",
+    // Dark tints collapse to one gray in the 256 cube; keep add/delete distinguishable.
+    ..DARK_256
+};
+
+const CATPPUCCIN_256: Theme = Theme {
+    capability: ColorCapability::Ansi256,
+    variant: ThemeVariant::Catppuccin,
+    border: "\x1b[38;5;241m",
+    border_focus: "\x1b[38;5;147m",
+    accent: "\x1b[38;5;116m",
+    accent_soft: "\x1b[38;5;183m",
+    muted: "\x1b[38;5;146m",
+    subtle: "\x1b[38;5;243m",
+    text: "\x1b[38;5;189m",
+    user_bg: "\x1b[48;5;236m",
+    user_bar: "\x1b[38;5;147m",
+    surface_subtle: "\x1b[48;5;237m",
+    header_bg: "\x1b[48;5;234m",
+    sidebar_bg: "\x1b[48;5;235m",
+    composer_bg: "\x1b[48;5;236m",
+    pill_bg: "\x1b[48;5;237m",
+    brand_rgb: (137, 220, 235),
+    brand_end_rgb: (203, 166, 247),
+    link: "\x1b[38;5;111m",
+    success: "\x1b[38;5;151m",
+    warning: "\x1b[38;5;223m",
+    error: "\x1b[38;5;211m",
+    // Dark tints collapse to one gray in the 256 cube; keep add/delete distinguishable.
+    ..DARK_256
+};
+
+const VESPER_256: Theme = Theme {
+    capability: ColorCapability::Ansi256,
+    variant: ThemeVariant::Vesper,
+    border: "\x1b[38;5;238m",
+    border_focus: "\x1b[38;5;222m",
+    accent: "\x1b[38;5;222m",
+    accent_soft: "\x1b[38;5;122m",
+    muted: "\x1b[38;5;247m",
+    subtle: "\x1b[38;5;241m",
+    text: "\x1b[38;5;255m",
+    user_bg: "\x1b[48;5;234m",
+    user_bar: "\x1b[38;5;222m",
+    surface_subtle: "\x1b[48;5;235m",
+    header_bg: "\x1b[48;5;233m",
+    sidebar_bg: "\x1b[48;5;233m",
+    composer_bg: "\x1b[48;5;234m",
+    pill_bg: "\x1b[48;5;235m",
+    brand_rgb: (255, 199, 153),
+    brand_end_rgb: (153, 255, 228),
+    link: "\x1b[38;5;122m",
+    success: "\x1b[38;5;122m",
+    warning: "\x1b[38;5;222m",
+    error: "\x1b[38;5;210m",
+    // Dark tints collapse to one gray in the 256 cube; keep add/delete distinguishable.
+    ..DARK_256
+};
+
+const LIGHT_256: Theme = Theme {
+    capability: ColorCapability::Ansi256,
+    variant: ThemeVariant::Light,
+    border: "\x1b[38;5;250m",
+    border_focus: "\x1b[38;5;26m",
+    accent: "\x1b[38;5;32m",
+    accent_soft: "\x1b[38;5;62m",
+    muted: "\x1b[38;5;66m",
+    subtle: "\x1b[38;5;109m",
+    text: "\x1b[38;5;234m",
+    user_bg: "\x1b[48;5;255m",
+    user_bar: "\x1b[38;5;26m",
+    surface_subtle: "\x1b[48;5;254m",
+    header_bg: "\x1b[48;5;255m",
+    sidebar_bg: "\x1b[48;5;231m",
+    composer_bg: "\x1b[48;5;255m",
+    pill_bg: "\x1b[48;5;254m",
+    brand_rgb: (2, 132, 199),
+    brand_end_rgb: (79, 70, 229),
+    link: "\x1b[38;5;25m",
+    success: "\x1b[38;5;35m",
+    warning: "\x1b[38;5;130m",
+    error: "\x1b[38;5;160m",
+    diff_add_bg: "\x1b[48;5;194m",
+    diff_del_bg: "\x1b[48;5;224m",
+    diff_add_word_bg: "\x1b[48;5;158m",
+    diff_del_word_bg: "\x1b[48;5;217m",
+};
+
 const MINIMAL_THEME: Theme = Theme {
     capability: ColorCapability::NoColor,
     variant: ThemeVariant::Minimal,
@@ -353,6 +463,11 @@ pub fn detect_color_capability() -> ColorCapability {
     if term == "dumb" {
         return ColorCapability::NoColor;
     }
+    // Windows Terminal and conhost (Windows 10 1703+) render 24-bit color but advertise it through
+    // none of the Unix variables above.
+    if std::env::var_os("WT_SESSION").is_some() || (cfg!(windows) && term.is_empty()) {
+        return ColorCapability::TrueColor;
+    }
     ColorCapability::Ansi256
 }
 
@@ -380,7 +495,11 @@ pub fn resolve_theme(cap: ColorCapability, variant_env: Option<&str>) -> Theme {
         (ColorCapability::TrueColor, ThemeVariant::Vesper) => VESPER_TRUECOLOR,
         (ColorCapability::TrueColor, ThemeVariant::Light) => LIGHT_TRUECOLOR,
         (ColorCapability::TrueColor, ThemeVariant::Dark) => DARK_TRUECOLOR,
-        (ColorCapability::Ansi256, _) => DARK_256,
+        (ColorCapability::Ansi256, ThemeVariant::Tokyo) => TOKYO_256,
+        (ColorCapability::Ansi256, ThemeVariant::Catppuccin) => CATPPUCCIN_256,
+        (ColorCapability::Ansi256, ThemeVariant::Vesper) => VESPER_256,
+        (ColorCapability::Ansi256, ThemeVariant::Light) => LIGHT_256,
+        (ColorCapability::Ansi256, ThemeVariant::Dark) => DARK_256,
         (ColorCapability::NoColor, _) => MINIMAL_THEME,
     }
 }
@@ -392,6 +511,10 @@ const SLOT_VESPER: u8 = 3;
 const SLOT_LIGHT: u8 = 4;
 const SLOT_DARK_256: u8 = 5;
 const SLOT_MINIMAL: u8 = 6;
+const SLOT_TOKYO_256: u8 = 7;
+const SLOT_CATPPUCCIN_256: u8 = 8;
+const SLOT_VESPER_256: u8 = 9;
+const SLOT_LIGHT_256: u8 = 10;
 const SLOT_UNINIT: u8 = 255;
 
 static DETECTED_CAP: LazyLock<ColorCapability> = LazyLock::new(detect_color_capability);
@@ -401,7 +524,11 @@ fn slot_for(cap: ColorCapability, variant_env: Option<&str>) -> u8 {
     let t = resolve_theme(cap, variant_env);
     match (t.capability, t.variant) {
         (ColorCapability::NoColor, _) | (_, ThemeVariant::Minimal) => SLOT_MINIMAL,
-        (ColorCapability::Ansi256, _) => SLOT_DARK_256,
+        (ColorCapability::Ansi256, ThemeVariant::Tokyo) => SLOT_TOKYO_256,
+        (ColorCapability::Ansi256, ThemeVariant::Catppuccin) => SLOT_CATPPUCCIN_256,
+        (ColorCapability::Ansi256, ThemeVariant::Vesper) => SLOT_VESPER_256,
+        (ColorCapability::Ansi256, ThemeVariant::Light) => SLOT_LIGHT_256,
+        (ColorCapability::Ansi256, ThemeVariant::Dark) => SLOT_DARK_256,
         (ColorCapability::TrueColor, ThemeVariant::Tokyo) => SLOT_TOKYO,
         (ColorCapability::TrueColor, ThemeVariant::Catppuccin) => SLOT_CATPPUCCIN,
         (ColorCapability::TrueColor, ThemeVariant::Vesper) => SLOT_VESPER,
@@ -417,6 +544,10 @@ fn theme_from_slot(slot: u8) -> &'static Theme {
         SLOT_VESPER => &VESPER_TRUECOLOR,
         SLOT_LIGHT => &LIGHT_TRUECOLOR,
         SLOT_DARK_256 => &DARK_256,
+        SLOT_TOKYO_256 => &TOKYO_256,
+        SLOT_CATPPUCCIN_256 => &CATPPUCCIN_256,
+        SLOT_VESPER_256 => &VESPER_256,
+        SLOT_LIGHT_256 => &LIGHT_256,
         SLOT_MINIMAL => &MINIMAL_THEME,
         _ => &DARK_TRUECOLOR,
     }
@@ -426,7 +557,12 @@ pub fn theme() -> &'static Theme {
     let mut slot = ACTIVE_THEME_SLOT.load(Ordering::Relaxed);
     if slot == SLOT_UNINIT {
         let cap = *DETECTED_CAP;
-        let var = std::env::var("SPAVN_THEME").ok();
+        // Unit tests must not depend on the developer's own config.
+        let var = std::env::var("SPAVN_THEME").ok().or_else(|| {
+            (!cfg!(test))
+                .then(|| crate::config::load_user_config().theme)
+                .flatten()
+        });
         slot = slot_for(cap, var.as_deref());
         ACTIVE_THEME_SLOT.store(slot, Ordering::Relaxed);
     }
@@ -656,6 +792,21 @@ mod tests {
         assert!(no_color.is_no_color());
         assert_eq!(no_color.border, "");
         assert_eq!(no_color.rgb_fg(100, 150, 200), "");
+    }
+
+    #[test]
+    fn every_variant_survives_the_256_color_fallback() {
+        for cap in [ColorCapability::TrueColor, ColorCapability::Ansi256] {
+            for name in ThemeVariant::all_names() {
+                let slot = slot_for(cap, Some(name));
+                assert_eq!(theme_from_slot(slot).variant.as_str(), *name, "{cap:?}");
+            }
+        }
+        for name in ["obsidian", "tokyo", "catppuccin", "vesper", "light"] {
+            let t = resolve_theme(ColorCapability::Ansi256, Some(name));
+            assert!(t.border.starts_with("\x1b[38;5;"), "{name}");
+            assert_ne!(t.diff_add_bg, t.diff_del_bg, "{name}");
+        }
     }
 
     #[test]

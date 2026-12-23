@@ -57,7 +57,7 @@ pub(crate) use spavn::harness::LOCAL_READ_BUDGET;
 pub(crate) const LOCAL_INVESTIGATION_SOFT: usize = 8;
 pub(crate) const CLOUD_INVESTIGATION_SOFT: usize = 16;
 pub(crate) const LOCAL_INVESTIGATION_HARD: usize = 12;
-pub(crate) const CLOUD_INVESTIGATION_HARD: usize = 32;
+pub(crate) const CLOUD_INVESTIGATION_HARD: usize = 64;
 pub(crate) const INVESTIGATION_NUDGE_INTERVAL: usize = 4;
 
 pub(crate) fn investigation_soft_budget(local: bool) -> usize {
@@ -125,10 +125,49 @@ pub(crate) fn reset_stale_sigs_after_mutation(
         if is_mutation_tool_name(tool_prefix) {
             return true;
         }
+        // Re-running the tests after an edit is the point of the edit.
+        if is_shell_tool_name(tool_prefix) {
+            return false;
+        }
         let matches_raw = !p_str.is_empty() && k.contains(p_str);
         let matches_resolved = !resolved_p.is_empty() && k.contains(resolved_p);
         !matches_raw && !matches_resolved
     });
+}
+
+fn is_shell_tool_name(name: &str) -> bool {
+    matches!(name, "bash" | "run_command" | "shell" | "exec")
+}
+
+/// A repeated call that returns something new (a poll, a re-run test, a fresh page snapshot) is
+/// progress, not a loop: restarts its counters and returns `true`. Mutations keep counting, so
+/// `A -> B -> A` edit loops still trip, and so do the harness's own `[SPAVN ...]` notices.
+pub(crate) fn note_call_result(
+    last_results: &mut std::collections::HashMap<String, u64>,
+    sig_counts: &mut std::collections::HashMap<String, usize>,
+    failure_counts: &mut std::collections::HashMap<String, usize>,
+    (tool_name, sig_key, target): (&str, &str, &str),
+    output: &str,
+) -> bool {
+    use std::hash::{Hash, Hasher};
+    if is_mutation_tool_name(tool_name) || output.starts_with("[SPAVN ") {
+        return false;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    output.hash(&mut hasher);
+    let hash = hasher.finish();
+    let changed = last_results
+        .insert(sig_key.to_string(), hash)
+        .is_some_and(|prev| prev != hash);
+    if changed {
+        sig_counts.insert(sig_key.to_string(), 1);
+        let err_target = format!("err_target:{tool_name}:{target}");
+        let err_sig = format!("{tool_name}:{target}:");
+        failure_counts.retain(|k, _| {
+            k != sig_key && (target.is_empty() || (*k != err_target && !k.starts_with(&err_sig)))
+        });
+    }
+    changed
 }
 
 pub(crate) fn is_fast_inline_tool(name: &str) -> bool {
@@ -354,6 +393,8 @@ pub(crate) fn run_agent_turn(
     let mut consecutive_investigation_steps = 0usize;
     let mut total_turn_steps = 0usize;
     let mut inv_blocked_rounds = 0usize;
+    let mut last_call_results: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::new();
     let mut tool_call_loop_guard = ToolCallLoopGuard::omp_default();
     let mut file_read_spans: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
@@ -904,7 +945,13 @@ pub(crate) fn run_agent_turn(
 
         let assistant_text_for_loop_guard = assistant_msg.content.clone().unwrap_or_default();
         if let Some(tool_calls) = assistant_msg.tool_calls {
-            consecutive_investigation_steps += 1;
+            // Waiting for a job or updating the task list diagnoses nothing.
+            if tool_calls
+                .iter()
+                .any(|tc| !matches!(tc.function.name.trim(), "wait" | "todo"))
+            {
+                consecutive_investigation_steps += 1;
+            }
             let tool_msg_start = messages.len();
             let loop_guard_specs: Vec<(String, String, String)> = tool_calls
                 .iter()
@@ -1305,6 +1352,13 @@ pub(crate) fn run_agent_turn(
                     });
                 }
 
+                let result_changed = note_call_result(
+                    &mut last_call_results,
+                    &mut canonical_sig_counts,
+                    &mut tool_failure_counts,
+                    (&tool_name, &sig_key, &target_hint),
+                    &tool_output,
+                );
                 if let Some(err_sig) =
                     extract_tool_error_signature(&tool_name, &tc.function.arguments, &tool_output)
                 {
@@ -1329,6 +1383,8 @@ pub(crate) fn run_agent_turn(
                 }
                 // `ast_grep` rewrites report their files through undo snapshots, not their args.
                 if tool_name == "ast_grep" && tool_output.starts_with("Successfully ") {
+                    consecutive_investigation_steps = 0;
+                    inv_blocked_rounds = 0;
                     turn_had_mutations = true;
                     highest_verification_level = VerificationLevel::None;
                     failed_tests.note_mutation();
@@ -1406,8 +1462,13 @@ pub(crate) fn run_agent_turn(
                                     &p_str,
                                     &resolved_p,
                                 );
-                                tool_failure_counts
-                                    .retain(|k, _| !k.contains(&p_str) && !k.contains(&resolved_p));
+                                tool_failure_counts.retain(|k, _| {
+                                    let tool = k.strip_prefix("err_target:").unwrap_or(k);
+                                    let tool = tool.split(':').next().unwrap_or("");
+                                    !is_shell_tool_name(tool)
+                                        && !k.contains(&p_str)
+                                        && !k.contains(&resolved_p)
+                                });
                             }
                             if hit_unverified_streak {
                                 tool_output.push_str(
@@ -1467,8 +1528,33 @@ pub(crate) fn run_agent_turn(
                             shell_cwd_before.as_deref(),
                         )
                     };
+                    // Restarting a service or writing a file, here or over ssh, is work, not
+                    // diagnosis.
+                    let changes_state =
+                        serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("command")
+                                    .or_else(|| v.get("cmd"))
+                                    .and_then(|c| c.as_str())
+                                    .map(spavn::spavn_engine::shell_command_mutates)
+                            })
+                            .unwrap_or(false);
+                    if succeeded && changes_state {
+                        consecutive_investigation_steps = 0;
+                        inv_blocked_rounds = 0;
+                    }
                     if !is_remote_call {
                         shell_windows.push((last_call_start, std::time::SystemTime::now()));
+                        // A script that rewrites files is an edit, not more diagnosis. Skip the
+                        // directory walk while the streak is still short.
+                        if consecutive_investigation_steps
+                            >= investigation_soft_budget(step_endpoint.is_local()) / 2
+                            && worktree::modified_since(&ctx.last_cwd, last_call_start)
+                        {
+                            consecutive_investigation_steps = 0;
+                            inv_blocked_rounds = 0;
+                        }
                         if let (Some(tree), true) = (&turn_tree, per_call_scan) {
                             let scan_started = std::time::Instant::now();
                             for ch in tree.changes() {
@@ -1501,17 +1587,14 @@ pub(crate) fn run_agent_turn(
                         consecutive_test_failures = 0;
                     }
                 }
-                if guard_decision == LoopGuardDecision::Warn
-                    || tool_output.starts_with("[EOF STOP:")
-                {
+                if guard_decision == LoopGuardDecision::Warn && !result_changed {
                     tool_output.push_str(&format!(
-                         "\n\n[SPAVN LOOP GUARD (count={})]: Stop repeating `{}` or reading past EOF. Proceed directly to your analysis or edit using the context already gathered.",
-                         effective_count,
-                         tool_name
-                     ));
+                        "\n\n[SPAVN LOOP GUARD (count={})]: `{}` was called with the same arguments and gave nothing new. Use what you already have or change the approach.",
+                        effective_count, tool_name
+                    ));
                 }
 
-                let is_err_tool = tool_output.starts_with("Edit error:")
+                let is_err_tool = tool_output.starts_with("Edit error")
                     || tool_output.starts_with("Read error")
                     || tool_output.starts_with("Write error")
                     || tool_output.starts_with("BLOCKED")
@@ -1647,7 +1730,7 @@ pub(crate) fn run_agent_turn(
                 if let Some(last_tool_msg) = messages.last_mut() {
                     if last_tool_msg.role == "tool" {
                         let nudge_note = format!(
-                            "\n\n[SPAVN FOCUS GATE ({} consecutive investigation steps without an edit; soft budget {}, hard limit {})]: You are spending too long diagnosing. Stop decompiling/grepping system/framework internals or repeating similar probes. Either apply the minimal surgical edit now or give the user a concise verified finding, the evidence for it, what remains unverified, and the next concrete experiment. At {} steps all read/search/shell tools are locked for this turn — only edit/write or a final answer remain.",
+                            "\n\n[SPAVN FOCUS GATE ({} consecutive investigation steps without an edit; soft budget {}, hard limit {})]: You are spending too long diagnosing. Stop decompiling/grepping system/framework internals or repeating similar probes. Either apply the minimal surgical edit now or give the user a concise verified finding, the evidence for it, what remains unverified, and the next concrete experiment. If the user asked for a review or analysis, keep going only while each step adds new evidence. At {} steps all read/search/shell tools are locked for this turn — only edit/write or a final answer remain.",
                             consecutive_investigation_steps,
                             investigation_soft_budget(step_endpoint.is_local()),
                             investigation_hard_budget(step_endpoint.is_local()),

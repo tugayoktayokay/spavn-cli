@@ -547,14 +547,14 @@ fn quiet_progress_line_is_single_line_and_bounded() {
 
 #[test]
 fn investigation_budget_locks_diagnosis_and_allows_only_mutations() {
-    // Cloud: soft 16, hard 32; local: soft 8, hard 12.
+    // Cloud: soft 16, hard 64; local: soft 8, hard 12.
     assert!(!super::investigation_nudge_due(15, false));
     assert!(super::investigation_nudge_due(16, false));
     assert!(!super::investigation_nudge_due(17, false));
     assert!(super::investigation_nudge_due(20, false));
-    assert!(!super::investigation_nudge_due(32, false));
-    assert!(!super::investigation_hard_locked(31, false));
-    assert!(super::investigation_hard_locked(32, false));
+    assert!(!super::investigation_nudge_due(64, false));
+    assert!(!super::investigation_hard_locked(63, false));
+    assert!(super::investigation_hard_locked(64, false));
 
     assert!(super::investigation_nudge_due(8, true));
     assert!(!super::investigation_nudge_due(12, true));
@@ -600,4 +600,38 @@ fn empty_stop_nudge_guides_large_file_splitting_after_long_reasoning() {
     let long = super::build_empty_stop_nudge(2500);
     assert!(long.contains("split it into smaller"));
     assert!(long.contains("`write`"));
+}
+
+#[test]
+fn repeated_call_with_a_new_result_is_not_a_loop() {
+    use std::collections::HashMap;
+    let (mut last, mut sigs, mut fails) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let key = "bash:{\"command\":\"pytest\"}";
+    let call = ("bash", key, "pytest");
+    sigs.insert(key.to_string(), 3usize);
+    fails.insert(key.to_string(), 3usize);
+    fails.insert("err_target:bash:pytest".to_string(), 3);
+    fails.insert("bash:pytest:3 failed".to_string(), 3);
+    fails.insert("err_target:read:a.rs".to_string(), 2);
+    let mut note = |out: &str, sigs: &mut _, fails: &mut _| {
+        super::note_call_result(&mut last, sigs, fails, call, out)
+    };
+    assert!(!note("3 failed", &mut sigs, &mut fails));
+    assert!(!note("3 failed", &mut sigs, &mut fails));
+    assert_eq!(sigs[key], 3, "same output keeps counting");
+    assert!(note("1 failed", &mut sigs, &mut fails));
+    assert_eq!(sigs[key], 1);
+    assert_eq!(fails.len(), 1, "{fails:?}");
+    assert!(!note("[SPAVN Read Dedup: x]", &mut sigs, &mut fails));
+}
+
+#[test]
+fn an_edit_lets_the_same_test_command_run_again() {
+    let mut sigs = std::collections::HashMap::from([
+        ("bash:{\"command\":\"cargo test\"}".to_string(), 5usize),
+        ("edit:{\"path\":\"a.rs\"}".to_string(), 2),
+    ]);
+    super::reset_stale_sigs_after_mutation(&mut sigs, "a.rs", "/w/a.rs");
+    assert_eq!(sigs.len(), 1);
+    assert!(sigs.keys().all(|k| k.starts_with("edit:")));
 }

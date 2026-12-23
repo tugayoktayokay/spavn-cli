@@ -493,6 +493,9 @@ pub struct SpavnUserConfig {
         alias = "fullscreen_mouse"
     )]
     pub fullscreen_mouse: bool,
+    /// TUI theme chosen with `/theme`; `SPAVN_THEME` overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     #[serde(default = "default_language")]
     pub language: String, // "tr" | "en"
     /// Name the agent answers to in the identity block of the system prompt. Unset keeps the
@@ -673,6 +676,15 @@ pub fn home_dir() -> PathBuf {
         .or_else(|_| std::env::var("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// The Python 3 command. python.org installs no `python3` on Windows; the name there is a Store stub.
+pub fn python_bin() -> &'static str {
+    if cfg!(windows) {
+        "python"
+    } else {
+        "python3"
+    }
 }
 
 pub fn spavn_dir() -> PathBuf {
@@ -1443,6 +1455,7 @@ fn default_user_config() -> SpavnUserConfig {
         busy_input_mode: default_busy_mode(),
         tui_mode: default_tui_mode(),
         fullscreen_mouse: true,
+        theme: None,
         language: if os_en { "en" } else { "tr" }.to_string(),
         agent_name: None,
         local_discovery_url: None,
