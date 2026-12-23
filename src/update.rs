@@ -1083,10 +1083,41 @@ pub fn upgrade_installed_binary_with_opts(force: bool, check_only: bool) -> Upgr
     }
 }
 
+/// Removes a leftover `spavn.exe.old` (or `<exe>.old`) left behind by a prior Windows
+/// in-place `/update` once the old process has exited. No-op on Unix or if absent.
+pub fn cleanup_stale_old_binary() {
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let old = exe.with_file_name(format!(
+                "{}.old",
+                exe.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("spavn.exe")
+            ));
+            if old.is_file() {
+                let _ = std::fs::remove_file(&old);
+            }
+        }
+        let target = install_target_binary();
+        let target_old = target.with_file_name(format!(
+            "{}.old",
+            target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("spavn.exe")
+        ));
+        if target_old.is_file() {
+            let _ = std::fs::remove_file(&target_old);
+        }
+    }
+}
+
 /// Refreshes the cache and, when `autoUpdate` is enabled for a standalone install, downloads and
 /// stages the new release in the background (OMP `auto-update.ts` model) while updating the live
 /// welcome banner indicator.
 pub fn spawn_background_check() {
+    cleanup_stale_old_binary();
     if !check_enabled() {
         return;
     }

@@ -1660,6 +1660,8 @@ const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
     ("TERM", "dumb"),
     ("NO_COLOR", "1"),
     ("PYTHONUNBUFFERED", "1"),
+    ("PYTHONUTF8", "1"),
+    ("PYTHONIOENCODING", "utf-8"),
     ("GIT_EDITOR", "true"),
     ("VISUAL", "true"),
     ("EDITOR", "true"),

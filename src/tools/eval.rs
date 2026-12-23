@@ -440,10 +440,10 @@ impl KernelProcess {
     ) -> Result<Self, String> {
         let mut cmd = match lang {
             EvalLang::Py => {
-                if sandbox {
+                let mut c = if sandbox {
                     let mut c = super::shell::sandboxed_command(
                         sandbox_root,
-                        "python3",
+                        crate::config::python_bin(),
                         &["-u", "-c", PY_KERNEL_DRIVER],
                     )?;
                     super::shell::apply_sandbox_env(&mut c);
@@ -452,7 +452,9 @@ impl KernelProcess {
                     let mut c = Command::new(crate::config::python_bin());
                     c.args(["-u", "-c", PY_KERNEL_DRIVER]);
                     c
-                }
+                };
+                c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+                c
             }
             EvalLang::Js => {
                 let runtime = if Command::new("node")
