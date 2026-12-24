@@ -648,10 +648,7 @@ fn main() {
     if !prompt_parts.is_empty() {
         // Same condition as the TUI first-run wizard: without a key the request would go out with
         // the "local" placeholder and come back as an opaque provider 401.
-        if !endpoint.is_local()
-            && !endpoint.has_quota_pool
-            && (endpoint.api_key.is_empty() || endpoint.api_key == "local")
-        {
+        if endpoint.needs_api_key() {
             eprintln!(
                 "{}",
                 tr_en(
@@ -882,10 +879,7 @@ fn main() {
         hud::render_update_notice(&info);
     }
 
-    if !endpoint.is_local()
-        && !endpoint.has_quota_pool
-        && (endpoint.api_key.is_empty() || endpoint.api_key == "local")
-    {
+    if endpoint.needs_api_key() {
         hud::emit_line(&format!(
             "{}👋 {}{}",
             YELLOW,

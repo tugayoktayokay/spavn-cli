@@ -1157,6 +1157,40 @@ impl ModelEndpoint {
                 .unwrap_or(false)
             || host.ends_with(".local")
     }
+    /// True when `base_url` targets a loopback, mDNS `.local`, RFC1918 LAN,
+    /// Tailscale/CGNAT (`100.64.0.0/10`), link-local, or IPv6 ULA host.
+    ///
+    /// Self-hosted proxies on localhost/LAN frequently serve cloud models
+    /// (`gemini-*`, `claude-*`, etc.) without a bearer API key (or with the
+    /// `"local"` placeholder). Keeping this distinct from `is_local()` preserves
+    /// cloud-model prompt behavior while preventing false first-run `/login` loops.
+    pub fn is_private_network_url(&self) -> bool {
+        let host = url_host(&self.base_url);
+        if host == "localhost" || host == "0.0.0.0" || host.ends_with(".local") {
+            return true;
+        }
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<std::net::Ipv4Addr>() {
+            let [a, b, _, _] = ip.octets();
+            return ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || (a == 100 && (64..=127).contains(&b));
+        }
+        if let Ok(ip) = bare.parse::<std::net::Ipv6Addr>() {
+            return ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00;
+        }
+        false
+    }
+    /// True when this endpoint requires a real (non-placeholder) API key before
+    /// requests can be sent — used to gate the first-run `/login` wizard and the
+    /// headless missing-key guard.
+    pub fn needs_api_key(&self) -> bool {
+        !self.is_local()
+            && !self.has_quota_pool
+            && !self.is_private_network_url()
+            && (self.api_key.is_empty() || self.api_key == "local")
+    }
     /// True when the prompt should be trimmed: a local engine, or a fast/flash-tier
     /// model where every saved prefill token is latency the user feels.
     pub fn wants_compact_prompt(&self) -> bool {
@@ -2139,5 +2173,36 @@ mod tests {
         assert!(!is_loopback_base_url("https://localhost.example.com/v1"));
         assert!(!is_loopback_base_url("http://127.0.0.10:8080/v1"));
         assert!(!is_loopback_base_url("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn private_network_proxy_does_not_trigger_first_run_api_key_gate() {
+        let mk = |base_url: &str, api_key: &str| ModelEndpoint {
+            key: "gemini-4-neon-medium".to_string(),
+            model: "gemini-4-neon-medium".to_string(),
+            base_url: base_url.to_string(),
+            api_key: api_key.to_string(),
+            label: "Gemini 4 Neon".to_string(),
+            is_local_flag: false,
+            has_quota_pool: false,
+            configured_context_window: None,
+        };
+        let lan_proxy = mk("http://192.168.0.116:8046/v1", "local");
+        assert!(!lan_proxy.is_local());
+        assert!(lan_proxy.is_private_network_url());
+        assert!(!lan_proxy.needs_api_key());
+
+        let loopback_proxy = mk("http://127.0.0.1:8047/v1", "");
+        assert!(!loopback_proxy.needs_api_key());
+
+        let tailscale_proxy = mk("http://100.98.27.64:8046/v1", "local");
+        assert!(!tailscale_proxy.needs_api_key());
+
+        let public_no_key = mk("https://api.anthropic.com/v1", "local");
+        assert!(!public_no_key.is_private_network_url());
+        assert!(public_no_key.needs_api_key());
+
+        let public_with_key = mk("https://api.anthropic.com/v1", "sk-ant-real-key");
+        assert!(!public_with_key.needs_api_key());
     }
 }
