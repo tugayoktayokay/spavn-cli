@@ -536,6 +536,7 @@ pub(crate) fn resume_mouse_tracking() {
 /// Holding `-ICANON -ECHO -ECHOCTL` continuously for the entire fullscreen session prevents
 /// the PTY kernel from ever echoing SGR mouse packets as `^[[<65;65;18M` between
 /// `read_bottom_dock_input`, `LiveSpinner`, and modal/tool transitions.
+#[cfg_attr(test, allow(dead_code))]
 static FS_ORIG_TERMIOS: LazyLock<Mutex<Option<crate::hud::dock::Termios>>> =
     LazyLock::new(|| Mutex::new(None));
 
@@ -565,29 +566,6 @@ fn restore_fullscreen_termios() {
             }
         }
     }
-}
-
-/// Temporarily restores the user's cooked/echo termios for canonical line prompts
-/// (`read_line`) while mouse tracking is suspended, then re-engages fullscreen raw mode.
-pub(crate) fn with_cooked_termios<T>(f: impl FnOnce() -> T) -> T {
-    if !is_fullscreen_active() {
-        return f();
-    }
-    let saved = FS_ORIG_TERMIOS.lock().ok().and_then(|s| *s);
-    if let Some(orig) = saved {
-        unsafe {
-            crate::hud::dock::tcsetattr(0, crate::hud::dock::TCSANOW, &orig);
-        }
-    }
-    let res = f();
-    if is_fullscreen_active() {
-        if let Some(orig) = saved {
-            crate::hud::dock::enter_raw_mode(&orig, 0);
-        } else {
-            engage_fullscreen_termios();
-        }
-    }
-    res
 }
 
 /// Enters the full-screen alternate screen buffer with SGR mouse scroll & bracketed paste.
@@ -3281,6 +3259,24 @@ pub fn render_live_spinner_fullscreen(
         busy_elapsed_secs: Some(elapsed_secs),
         queued_count,
         steer_mode,
+    };
+    render_fullscreen_frame(&meta, &composer);
+}
+
+/// Renders the transcript with `answer` in the composer while a mid-turn question is open.
+pub(crate) fn render_answer_frame(answer: &str) {
+    let meta = META_STORE.lock().map(|g| g.clone()).unwrap_or_default();
+    let chars: Vec<char> = answer.chars().collect();
+    let composer = ComposerView {
+        chars: &chars,
+        cursor_pos: chars.len(),
+        selection: None,
+        suggestions: &[],
+        suggestion_idx: None,
+        busy_label: None,
+        busy_elapsed_secs: None,
+        queued_count: crate::queued_message_count(),
+        steer_mode: None,
     };
     render_fullscreen_frame(&meta, &composer);
 }

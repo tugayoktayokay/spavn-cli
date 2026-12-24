@@ -1,25 +1,132 @@
+use super::keys::NavKey;
 use super::menus::*;
 use super::*;
 use crate::config::{is_en, update_user_config};
 
-/// Prints `prompt` and reads one raw line, `None` on EOF or error. In Full-Screen mode the prompt
-/// gets a cleared screen and cooked input, then the frame is repainted, so it never lands on the
-/// composer.
+/// Prints `prompt` and reads one line, `None` on EOF or interrupt. In Full-Screen mode the prompt
+/// gets a cleared screen and is read in raw mode, then the frame is repainted, so it never lands on
+/// the composer.
 pub(crate) fn read_prompt_line(prompt: &str) -> Option<String> {
-    let is_fs = super::fullscreen::is_fullscreen_active();
-    if is_fs {
-        super::fullscreen::suspend_mouse_tracking();
-        print!("\x1b[2J\x1b[H\x1b[?25h");
+    if super::fullscreen::is_fullscreen_active() {
+        let label = prompt.rsplit('\n').next().unwrap_or_default();
+        print!("\x1b[2J\x1b[H\x1b[?25h{}", prompt);
+        let _ = io::stdout().flush();
+        let line = read_fullscreen_answer(|answer| {
+            let (_, cols) = term_size();
+            let room = cols.saturating_sub(visible_width(label) + 1);
+            print!("\r\x1b[2K{}{}", label, visible_tail(answer, room));
+            let _ = io::stdout().flush();
+        });
+        super::fullscreen::invalidate_screen_diff();
+        return line;
     }
     print!("{}", prompt);
     let _ = io::stdout().flush();
     let mut line = String::new();
-    let read_res = super::fullscreen::with_cooked_termios(|| io::stdin().read_line(&mut line).ok());
-    if is_fs {
-        super::fullscreen::resume_mouse_tracking();
-        super::fullscreen::invalidate_screen_diff();
+    (io::stdin().read_line(&mut line).ok()? > 0).then_some(line)
+}
+
+/// Like [`read_prompt_line`] for a question asked mid-turn: in Full-Screen mode the question joins
+/// the transcript and the answer is typed in the composer, so the user can scroll back through
+/// the context before answering.
+pub(crate) fn read_question_line(prompt: &str) -> Option<String> {
+    if !super::fullscreen::is_fullscreen_active() {
+        return read_prompt_line(prompt);
     }
-    (read_res? > 0).then_some(line)
+    super::fullscreen::push_live_stream(prompt);
+    super::fullscreen::push_live_stream("\n");
+    super::fullscreen::scroll_to_bottom();
+    super::fullscreen::invalidate_screen_diff();
+    let line = read_fullscreen_answer(super::fullscreen::render_answer_frame);
+    if let Some(answer) = &line {
+        super::fullscreen::push_live_stream(&format!("❯ {}\n", answer));
+    }
+    super::fullscreen::scroll_to_bottom();
+    super::fullscreen::repaint_live_stream();
+    line
+}
+
+/// Raw-mode line editor for Full-Screen prompts. Mouse tracking stays on and echo stays off:
+/// disabling tracking on the alternate screen makes the terminal turn the wheel into arrow keys,
+/// which a cooked tty prints as `^[[A`. Wheel, arrows and page keys scroll the transcript.
+fn read_fullscreen_answer(mut draw: impl FnMut(&str)) -> Option<String> {
+    let mut orig = empty_termios();
+    let has_tty = unsafe { tcgetattr(0, &mut orig) } == 0;
+    let _guard = has_tty.then(|| TermiosGuard(orig));
+    if has_tty {
+        enter_raw_mode(&orig, 1);
+    }
+    // A flag left over from an earlier cancel must not abort this prompt.
+    let was_interrupted = crate::is_interrupted();
+    let mut kbuf = [0u8; 4096];
+    let mut answer = String::new();
+    let mut size = term_size();
+    draw(&answer);
+    loop {
+        if !was_interrupted && crate::is_interrupted() {
+            return None;
+        }
+        let events = match super::keys::read_picker_events(&mut kbuf, 30) {
+            super::keys::PickerRead::Events(events) => events,
+            super::keys::PickerRead::Retry | super::keys::PickerRead::Interrupted => {
+                if term_size() != size {
+                    size = term_size();
+                    super::fullscreen::invalidate_screen_diff();
+                    draw(&answer);
+                }
+                continue;
+            }
+            super::keys::PickerRead::Eof => return None,
+        };
+        for event in events {
+            match apply_line_event(&mut answer, event) {
+                LineStep::Continue => {}
+                LineStep::Submit => return Some(answer),
+                LineStep::Cancel => return None,
+            }
+        }
+        draw(&answer);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LineStep {
+    Continue,
+    Submit,
+    Cancel,
+}
+
+fn apply_line_event(answer: &mut String, event: super::keys::PickerEvent) -> LineStep {
+    use super::keys::PickerEvent;
+    match event {
+        PickerEvent::Enter => return LineStep::Submit,
+        PickerEvent::CtrlC => return LineStep::Cancel,
+        PickerEvent::Esc | PickerEvent::CtrlU => answer.clear(),
+        PickerEvent::Backspace => {
+            answer.pop();
+        }
+        PickerEvent::Text(text) => answer.extend(text.chars().filter(|c| !c.is_control())),
+        PickerEvent::Nav(NavKey::Up) => super::fullscreen::scroll_up(3),
+        PickerEvent::Nav(NavKey::Down) => super::fullscreen::scroll_down(3),
+        PickerEvent::PageUp => super::fullscreen::scroll_page_up(),
+        PickerEvent::PageDown => super::fullscreen::scroll_page_down(),
+        PickerEvent::Nav(_) | PickerEvent::Tab => {}
+    }
+    LineStep::Continue
+}
+
+/// The longest suffix of `text` that fits in `width` terminal cells.
+fn visible_tail(text: &str, width: usize) -> &str {
+    let mut used = 0;
+    let mut start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        used += crate::ansi::char_display_width(ch);
+        if used > width {
+            break;
+        }
+        start = idx;
+    }
+    &text[start..]
 }
 
 pub(crate) fn prompt_inline_line(prompt_label: &str) -> Option<String> {
@@ -1781,5 +1888,32 @@ mod picker_url_tests {
             "https://example.com/?a=1&calc.exe"
         ));
         assert!(!is_safe_browser_open_url("https://example.com/a b"));
+    }
+}
+
+#[cfg(test)]
+mod prompt_line_tests {
+    use super::super::keys::parse_picker_events;
+    use super::*;
+
+    #[test]
+    fn wheel_and_arrows_never_reach_the_answer() {
+        let (events, _) = parse_picker_events(
+            b"ev\x1b[<64;10;5M\x1b[<65;10;5M\x1b[A\x1b[B\x1b[<0;3;3M\x1b[<0;3;3met\r",
+        );
+        let mut answer = String::new();
+        let steps: Vec<LineStep> = events
+            .into_iter()
+            .map(|e| apply_line_event(&mut answer, e))
+            .collect();
+        assert_eq!(answer, "evet");
+        assert_eq!(steps.last(), Some(&LineStep::Submit));
+    }
+
+    #[test]
+    fn visible_tail_keeps_the_end_of_a_long_answer() {
+        assert_eq!(visible_tail("abcdef", 3), "def");
+        assert_eq!(visible_tail("şğü", 10), "şğü");
+        assert_eq!(visible_tail("abc", 0), "");
     }
 }

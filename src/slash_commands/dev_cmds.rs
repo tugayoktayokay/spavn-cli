@@ -425,7 +425,7 @@ pub(super) fn cmd_commit(_c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutc
             msg,
             RESET
         );
-        print!(
+        let prompt = format!(
             "{}╰─ {} {}",
             CYAN,
             tr_en(
@@ -434,14 +434,11 @@ pub(super) fn cmd_commit(_c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutc
             ),
             RESET
         );
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-
-        let mut ans = String::new();
-        // Ok(0) = EOF: never treat closed stdin as approval.
-        if !matches!(std::io::stdin().read_line(&mut ans), Ok(n) if n > 0) {
+        // EOF or cancel is never approval.
+        let Some(ans) = hud::read_question_line(&prompt) else {
             println!("\n{}✗ Commit iptal edildi.{}\n", YELLOW, RESET);
             return Some(SlashOutcome::Handled);
-        }
+        };
         let clean = ans.trim().to_lowercase();
         if !matches!(clean.as_str(), "e" | "evet" | "y" | "yes") {
             println!("{}✗ Commit cancelled.{}\n", YELLOW, RESET);

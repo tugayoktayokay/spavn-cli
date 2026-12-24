@@ -1330,8 +1330,12 @@ pub(crate) fn exec_ask(ctx: &ToolContext, args: &Value) -> String {
         gate_safe(&fallback),
         RESET
     ));
-    let line = crate::hud::read_prompt_line(&prompt).unwrap_or_default();
+    let answer = crate::hud::read_question_line(&prompt);
     crate::hud::resume_active_spinner();
+    let Some(line) = answer else {
+        return "[SPAVN ask — the user cancelled without answering; do not assume the default]"
+            .to_string();
+    };
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return format!("User accepted default: {}", fallback);
