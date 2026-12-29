@@ -1,19 +1,121 @@
 const MAX_HTTP_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 /// Agent tuned for long-lived streaming (SSE) responses.
 ///
 /// `timeout_per_read` restarts on every transport read, so a slow model never
 /// trips a total-body budget, while a dead connection still fails within 180s.
+///
+/// Shared process-wide (an `Agent` clone shares its pool) so consecutive model calls reuse the
+/// TCP/TLS connection. ureq probes a pooled socket before reuse and measures idle time with
+/// `Instant`, which stands still while the machine sleeps: after a resume a dead connection would
+/// look fresh and swallow the request. So the pool is also dropped by wall-clock idle time.
 pub fn agent_stream() -> ureq::Agent {
+    pooled_agent(&STREAM_POOL)
+}
+
+type StreamPool = Mutex<Option<(ureq::Agent, SystemTime)>>;
+
+fn pooled_agent(pool: &StreamPool) -> ureq::Agent {
+    let mut slot = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let now = SystemTime::now();
+    let agent = match slot.take() {
+        Some((agent, last_used)) if pool_is_fresh(last_used, now) => agent,
+        _ => build_agent_stream(),
+    };
+    *slot = Some((agent.clone(), now));
+    agent
+}
+
+/// Longer than ureq's 15s default because tool calls sit between two model calls; short enough
+/// to stay under the idle limits of common NATs and proxies.
+const STREAM_IDLE: Duration = Duration::from_secs(30);
+
+static STREAM_POOL: StreamPool = Mutex::new(None);
+
+/// A clock that went backwards counts as stale.
+fn pool_is_fresh(last_used: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(last_used)
+        .is_ok_and(|idle| idle < STREAM_IDLE)
+}
+
+/// A long answer is activity too: idle time starts when its body ends.
+fn mark_stream_used() {
+    if let Some((_, last_used)) = &mut *STREAM_POOL.lock().unwrap_or_else(|e| e.into_inner()) {
+        *last_used = SystemTime::now();
+    }
+}
+
+fn build_agent_stream() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(360)))
         .timeout_per_read(Some(Duration::from_secs(180)))
+        .max_idle_age(STREAM_IDLE)
         .http_status_as_error(false)
         .build();
     config.into()
+}
+
+/// True for the line that ends a model stream (`[DONE]`, or Anthropic's `message_stop`).
+fn is_sse_terminal(line: &str) -> bool {
+    let line = line.trim();
+    if let Some(event) = line.strip_prefix("event:") {
+        return event.trim() == "message_stop";
+    }
+    line.strip_prefix("data:").is_some_and(|data| {
+        let data = data.trim();
+        data == "[DONE]" || data.contains(r#""type":"message_stop""#)
+    })
+}
+
+/// After a transport error the other pooled sockets are suspect too (network change, VPN toggle):
+/// a retry must dial fresh.
+pub(crate) fn reset_stream_pool() {
+    clear_pool(&STREAM_POOL);
+}
+
+fn clear_pool(pool: &StreamPool) {
+    *pool.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Forwards response lines to `send` until EOF, or until `send` returns false (receiver gone).
+///
+/// The receiver leaves at the terminal event, a few bytes before the body really ends, and ureq
+/// only pools a connection whose body was read to EOF. So after a terminal event the short tail is
+/// drained; a receiver that left earlier (cancelled turn) still drops the connection at once.
+pub(crate) fn pump_sse_lines(
+    reader: impl std::io::BufRead,
+    mut send: impl FnMut(String) -> bool,
+) -> std::io::Result<()> {
+    const MAX_TAIL_LINES: usize = 16;
+    let mut finished = false;
+    let mut receiver_gone = false;
+    let mut tail_lines = 0usize;
+    for line in reader.lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(_) if receiver_gone => return Ok(()),
+            Err(err) => {
+                reset_stream_pool();
+                return Err(err);
+            }
+        };
+        finished = finished || is_sse_terminal(&line);
+        if !receiver_gone {
+            receiver_gone = !send(line);
+        }
+        if receiver_gone {
+            tail_lines += 1;
+            if !finished || tail_lines > MAX_TAIL_LINES {
+                return Ok(());
+            }
+        }
+    }
+    mark_stream_used();
+    Ok(())
 }
 
 /// Follows redirects by hand so every hop is classified before it is dialled.
@@ -510,5 +612,131 @@ mod tests {
             get_text(&url, &[], 5).expect("http_status_as_error(false) keeps error bodies");
         assert_eq!(status, 429);
         assert_eq!(body, "rate limited");
+    }
+
+    /// Keep-alive SSE server; reports how many TCP connections `requests` calls needed.
+    ///
+    /// Uses its own pool: router tests that provoke transport errors clear the global one.
+    fn connections_used(
+        body: &'static str,
+        terminal: &'static str,
+        requests: usize,
+        after_each: impl Fn(&StreamPool),
+    ) -> usize {
+        let pool = StreamPool::new(None);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut stream = stream;
+                    loop {
+                        let mut length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let lower = line.to_lowercase();
+                            if let Some(v) = lower.strip_prefix("content-length:") {
+                                length = v.trim().parse().unwrap();
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let mut request = vec![0u8; length];
+                        std::io::Read::read_exact(&mut reader, &mut request).unwrap();
+                        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        write!(stream, "{head}{:x}\r\n{body}\r\n", body.len()).unwrap();
+                        stream.flush().unwrap();
+                        // The end-of-body chunk arrives late, as it does behind a real proxy.
+                        std::thread::sleep(Duration::from_millis(30));
+                        write!(stream, "0\r\n\r\n").unwrap();
+                    }
+                });
+            }
+        });
+        for _ in 0..requests {
+            let mut response = pooled_agent(&pool)
+                .post(&format!("http://127.0.0.1:{port}/v1/chat"))
+                .send("{}")
+                .unwrap();
+            // Same exit as the routers: the receiver hangs up on the terminal line.
+            let mut gone = false;
+            let reader = BufReader::new(response.body_mut().as_reader());
+            pump_sse_lines(reader, |line| {
+                let keep = !gone;
+                gone = gone || line == terminal;
+                keep
+            })
+            .unwrap();
+            after_each(&pool);
+        }
+        accepted.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn consecutive_model_streams_reuse_one_connection() {
+        assert_eq!(
+            connections_used("data: {}\n\ndata: [DONE]\n\n", "data: [DONE]", 3, |_| {}),
+            1
+        );
+        let stop = r#"data: {"type":"message_stop"}"#;
+        assert_eq!(
+            connections_used(
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                stop,
+                3,
+                |_| {}
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn a_cleared_pool_dials_fresh() {
+        assert_eq!(
+            connections_used("data: [DONE]\n\n", "data: [DONE]", 3, clear_pool),
+            3
+        );
+    }
+
+    #[test]
+    fn the_pool_expires_by_wall_clock() {
+        let now = SystemTime::now();
+        assert!(pool_is_fresh(now - Duration::from_secs(5), now));
+        assert!(!pool_is_fresh(now - Duration::from_secs(3600), now));
+        assert!(!pool_is_fresh(now + Duration::from_secs(5), now));
+    }
+
+    #[test]
+    fn a_cancelled_stream_stops_reading_immediately() {
+        let mut sent = 0;
+        let mut reader = std::io::Cursor::new("data: a\ndata: b\ndata: c\ndata: [DONE]\n");
+        pump_sse_lines(&mut reader, |_| {
+            sent += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(sent, 1);
+        assert_eq!(reader.position(), 8, "must not drain an unfinished stream");
+    }
+
+    #[test]
+    fn the_tail_drain_is_bounded_and_quoted_markers_do_not_end_a_stream() {
+        let text = format!("data: [DONE]\n{}", ": ping\n".repeat(500));
+        let mut reader = std::io::Cursor::new(text.as_str());
+        pump_sse_lines(&mut reader, |_| false).unwrap();
+        assert!((reader.position() as usize) < text.len() / 2);
+        assert!(!is_sse_terminal(
+            r#"data: {"text":"\"type\":\"message_stop\""}"#
+        ));
+        assert!(!is_sse_terminal(r#"data: {"text":"[DONE]"}"#));
     }
 }

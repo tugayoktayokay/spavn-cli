@@ -488,6 +488,7 @@ impl KernelProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        crate::tools::drop_inherited_fds(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start {} kernel: {}", lang.label(), e))?;

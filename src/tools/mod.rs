@@ -687,6 +687,34 @@ extern "C" {
     pub(crate) fn getpgrp() -> i32;
     pub(crate) fn tcgetpgrp(fd: i32) -> i32;
     pub(crate) fn tcsetpgrp(fd: i32, pgrp: i32) -> i32;
+    fn getdtablesize() -> i32;
+    // Variadic in C: declaring the third argument as fixed breaks the arm64 macOS calling convention.
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+}
+
+/// Keeps a long-lived child from holding other commands' pipes open. macOS has no atomic
+/// `pipe2(O_CLOEXEC)`, so a child forked while another thread is creating a pipe inherits its write
+/// end, and that thread's `.output()` then waits for EOF until this child exits.
+pub(crate) fn drop_inherited_fds(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        const F_SETFD: i32 = 2;
+        const FD_CLOEXEC: i32 = 1;
+        // SAFETY: `fcntl` is async-signal-safe, and marking a descriptor close-on-exec leaves std's
+        // own exec-error pipe working until the exec itself.
+        unsafe {
+            let limit = getdtablesize().clamp(256, 4096);
+            cmd.pre_exec(move || {
+                for fd in 3..limit {
+                    let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
 }
 
 #[cfg(unix)]
@@ -709,21 +737,52 @@ pub fn reclaim_foreground_tty() {
 
 pub(crate) const MAX_CAPTURE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// How long to wait for a pipe to close once the command itself is gone.
+pub(crate) const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Output collected by a reader thread, readable before the pipe reaches EOF.
+pub(crate) struct Capture {
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Capture {
+    /// Returns what was captured once the pipe closes, or at `deadline`. A command can leave a
+    /// background process holding the pipe (`my-daemon &` in a hook), so EOF may never come.
+    fn finish(self, deadline: std::time::Instant) -> Vec<u8> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let _ = self.done.recv_timeout(left);
+        std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 /// Keeps the first MAX_CAPTURE_BYTES, then drains the pipe so the child never blocks.
-pub(crate) fn capture_capped<R: std::io::Read + Send + 'static>(
-    pipe: Option<R>,
-) -> std::thread::JoinHandle<Vec<u8>> {
+pub(crate) fn capture_capped<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> Capture {
+    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (tx, done) = std::sync::mpsc::channel();
+    let shared = buf.clone();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = pipe {
-            let _ = std::io::Read::read_to_end(
-                &mut std::io::Read::take(&mut p, MAX_CAPTURE_BYTES),
-                &mut buf,
-            );
-            let _ = std::io::copy(&mut p, &mut std::io::sink());
+        let _tx = tx; // dropped at EOF, which wakes `finish`
+        let Some(mut pipe) = pipe else { return };
+        let mut chunk = [0u8; 16 * 1024];
+        let mut kept = 0usize;
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let take = n.min((MAX_CAPTURE_BYTES as usize).saturating_sub(kept));
+                    kept += take;
+                    if take > 0 {
+                        let mut buf = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
         }
-        buf
-    })
+    });
+    Capture { buf, done }
 }
 
 /// SIGKILL the whole process group so grandchildren release the pipes.
@@ -889,6 +948,7 @@ pub(crate) fn run_command_with_timeout_and_stdin(
         }
     }
     detach_console(&mut cmd);
+    drop_inherited_fds(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| spawn_error_message(&cmd, &e))?;
     if let Some(input) = stdin_bytes {
         if let Some(mut child_stdin) = child.stdin.take() {
@@ -922,8 +982,9 @@ pub(crate) fn run_command_with_timeout_and_stdin(
             Ok(None) => {
                 if crate::is_interrupted() {
                     kill_group(&mut child);
-                    let out_bytes = out_handle.join().unwrap_or_default();
-                    let mut err_bytes = err_handle.join().unwrap_or_default();
+                    let deadline = std::time::Instant::now() + PIPE_GRACE;
+                    let out_bytes = out_handle.finish(deadline);
+                    let mut err_bytes = err_handle.finish(deadline);
                     err_bytes
                         .extend_from_slice(b"\n[SPAVN Interrupt: Komut Esc/Ctrl+C ile durduruldu]");
                     return Ok((-2, out_bytes, err_bytes, false));
@@ -941,8 +1002,9 @@ pub(crate) fn run_command_with_timeout_and_stdin(
     #[cfg(unix)]
     reclaim_foreground_tty();
 
-    let out_bytes = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
+    let deadline = std::time::Instant::now() + PIPE_GRACE;
+    let out_bytes = out_handle.finish(deadline);
+    let err_bytes = err_handle.finish(deadline);
     Ok((exit_code, out_bytes, err_bytes, timed_out))
 }
 
@@ -1581,4 +1643,63 @@ pub fn phase_locked_tool(name: &str) -> bool {
 pub fn shutdown_persistent_tools() {
     browser::shutdown_browser();
     eval::shutdown_kernels();
+}
+
+#[cfg(all(test, unix))]
+mod inherited_fd_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn a_long_lived_child_does_not_inherit_open_descriptors() {
+        const F_DUPFD: i32 = 0;
+        let file = fs::File::open("/dev/null").unwrap();
+        // A plain dup has no close-on-exec flag, like a pipe caught mid-creation on macOS.
+        let leaked = unsafe { fcntl(file.as_raw_fd(), F_DUPFD, 100) };
+        assert!(leaked >= 100);
+        let sees_fd = |guarded: bool| {
+            let mut cmd = Command::new("bash");
+            cmd.args(["-c", &format!("true <&{leaked}")])
+                .stderr(std::process::Stdio::null());
+            if guarded {
+                drop_inherited_fds(&mut cmd);
+            }
+            cmd.status().unwrap().success()
+        };
+        assert!(sees_fd(false), "the unguarded child must inherit it");
+        assert!(!sees_fd(true));
+        unsafe {
+            const F_SETFD: i32 = 2;
+            let _ = fcntl(leaked, F_SETFD, 1);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod capture_tests {
+    use super::*;
+
+    fn run(script: &str, timeout: u64) -> (i32, String, bool, std::time::Duration) {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", script]);
+        let started = std::time::Instant::now();
+        let (code, out, _, timed_out) = run_command_with_timeout(cmd, timeout).unwrap();
+        let out = String::from_utf8_lossy(&out).into_owned();
+        (code, out, timed_out, started.elapsed())
+    }
+
+    #[test]
+    fn a_background_process_holding_the_pipe_does_not_hang_the_command() {
+        let (code, out, timed_out, took) = run("sleep 20 & echo ready", 15);
+        assert_eq!((code, out.as_str(), timed_out), (0, "ready\n", false));
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn output_is_complete_up_to_the_cap() {
+        let (code, out, _, _) = run("head -c 1000000 /dev/zero | tr '\\0' x", 30);
+        assert_eq!((code, out.len()), (0, 1_000_000));
+        let (code, out, _, _) = run("head -c 6000000 /dev/zero | tr '\\0' x", 30);
+        assert_eq!((code, out.len()), (0, MAX_CAPTURE_BYTES as usize));
+    }
 }

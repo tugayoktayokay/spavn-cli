@@ -39,6 +39,7 @@ impl LspClient {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         crate::tools::detach_console(&mut cmd);
+        crate::tools::drop_inherited_fds(&mut cmd);
 
         let mut child = cmd
             .spawn()
