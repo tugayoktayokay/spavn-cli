@@ -1,0 +1,16 @@
+src/tools/mod.rs
+  h_8896a74f9763fb 740-758,760-763,765-782,784-785,985-987,1005-1007,1677-1705
+src/tools/shell.rs
+  h_8896a74f9763fb 1409-1422,1484-1486,1512-1514,1571-1573,2051-2074
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cf79f26d0e62591457a003c8c23193442449362f",
+  "prompts": {},
+  "humans": {
+    "h_8896a74f9763fb": {
+      "author": "TUGAY OKTAY OKAY <tugayoktay.okay@globalbilgi.com.tr>"
+    }
+  }
+}
