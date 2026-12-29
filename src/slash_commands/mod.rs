@@ -682,6 +682,7 @@ fn cmd_update(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
                 let _ = std::fs::remove_file(&bin_src);
                 if staged_ok {
                     link_alias(&home_bin);
+                    crate::update::request_install_check();
                     let verified_ver = crate::update::verify_installed_version(&home_bin)
                         .unwrap_or_else(|| info.latest.clone());
                     let access_str = match ctx.access {
@@ -744,15 +745,20 @@ fn cmd_update(c: &mut SlashCtx<'_>, input: &str) -> Option<SlashOutcome> {
                 }
                 return Some(SlashOutcome::Handled);
             }
-            Ok(None) => emit_line(format!(
-                "{}✅ SPAVN v{} {} ({}/{}){}",
-                GREEN,
-                env!("CARGO_PKG_VERSION"),
-                tr_en("güncel.", "is up to date."),
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                RESET
-            )),
+            Ok(None) => {
+                emit_line(format!(
+                    "{}✅ SPAVN v{} {} ({}/{}){}",
+                    GREEN,
+                    env!("CARGO_PKG_VERSION"),
+                    tr_en("güncel.", "is up to date."),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    RESET
+                ));
+                if let Some(warning) = crate::update::other_installs_warning() {
+                    emit_line(format!("{}{}{}", YELLOW, warning, RESET));
+                }
+            }
             Err(e) => emit_line(format!(
                 "{}⚠️  {}: {}{}",
                 YELLOW,

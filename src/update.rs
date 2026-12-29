@@ -28,6 +28,7 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 const CACHE_FILE: &str = "update-check.json";
 const AUTO_UPDATE_STATE_FILE: &str = "auto-update.json";
+const INSTALL_CHECK_FILE: &str = "install-check-pending";
 /// Finished auto-update attempt holds off retrying the same version for 6 hours (OMP parity).
 pub const RETRY_AFTER_SECS: u64 = 6 * 60 * 60;
 
@@ -814,6 +815,132 @@ pub fn install_target_binary() -> PathBuf {
     crate::config::home_dir().join(".local/bin").join(bin_name)
 }
 
+/// Another `spavn` on this machine that an update of the main install does not touch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherInstall {
+    pub path: PathBuf,
+    /// `None` when the copy does not run or reports no version.
+    pub version: Option<String>,
+}
+
+/// Paths that start a different binary than `target`: every `spavn`/`spvn` in `path_dirs`, plus
+/// symlinks of any name in `alias_dirs` that lead to a `spavn` binary.
+fn find_other_installs(
+    target: &Path,
+    path_dirs: &[PathBuf],
+    alias_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let names = ["spavn.exe", "spvn.exe"];
+    #[cfg(not(windows))]
+    let names = ["spavn", "spvn"];
+
+    let canonical_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in path_dirs.iter().filter(|d| d.is_absolute()) {
+        // On Windows the `spvn.exe` beside the target is a copy that every update refreshes.
+        if cfg!(windows) && target.parent() == Some(dir.as_path()) {
+            continue;
+        }
+        candidates.extend(names.iter().map(|n| dir.join(n)));
+    }
+    for dir in alias_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut links: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+            .map(|e| e.path())
+            .collect();
+        links.sort();
+        candidates.extend(links);
+    }
+
+    let mut found: Vec<PathBuf> = Vec::new();
+    for path in candidates {
+        let Ok(real) = fs::canonicalize(&path) else {
+            continue;
+        };
+        let is_spavn = real
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| names.contains(&n));
+        if is_spavn && real.is_file() && real != canonical_target && !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// Other installs on `PATH` and in the user's own bin directories, with the version each reports.
+pub fn other_installs() -> Vec<OtherInstall> {
+    let home = crate::config::home_dir();
+    let alias_dirs = [home.join("bin"), home.join(".local/bin")];
+    let mut path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    path_dirs.extend(alias_dirs.iter().cloned());
+    path_dirs.push(home.join(".cargo/bin"));
+    find_other_installs(&install_target_binary(), &path_dirs, &alias_dirs)
+        .into_iter()
+        .map(|path| OtherInstall {
+            // The probe has a deadline, so a copy that hangs cannot block the caller.
+            version: crate::slash_commands::probe_binary(&path)
+                .then(|| verify_installed_version(&path))
+                .flatten(),
+            path,
+        })
+        .collect()
+}
+
+/// Warning text for [`other_installs`], or `None` when the updated binary is the only one.
+pub fn other_installs_warning() -> Option<String> {
+    let others = other_installs();
+    if others.is_empty() {
+        return None;
+    }
+    let mut text = format!(
+        "⚠️  {}",
+        tr_en(
+            "Bu makinede güncellemenin dokunmadığı başka spavn kopyaları var:",
+            "Other spavn copies on this machine are not touched by updates:",
+        )
+    );
+    for other in &others {
+        let version = match &other.version {
+            Some(v) => format!("v{v}"),
+            None => tr_en("çalışmıyor", "does not run").to_string(),
+        };
+        text.push_str(&format!("\n   {} ({version})", other.path.display()));
+    }
+    text.push_str(&format!(
+        "\n   {} {}",
+        tr_en(
+            "Kullanmıyorsanız kaldırın. Güncel kurulum:",
+            "Remove the ones you do not use. Current install:",
+        ),
+        install_target_binary().display()
+    ));
+    Some(text)
+}
+
+fn install_check_path() -> PathBuf {
+    spavn_dir().join(INSTALL_CHECK_FILE)
+}
+
+/// Asks the next start to show [`other_installs_warning`]. `/update` re-execs at once and the
+/// background updater may not print, so neither can show it itself.
+pub fn request_install_check() {
+    let _ = fs::write(install_check_path(), CURRENT);
+}
+
+/// The warning requested by [`request_install_check`]. Drains the request, so it shows once.
+pub fn take_install_check_warning() -> Option<String> {
+    fs::remove_file(install_check_path()).ok()?;
+    other_installs_warning()
+}
+
 /// Manual installer fallback command (shown only when prebuilt asset is unavailable).
 pub fn manual_install_command() -> String {
     match repo_slug() {
@@ -1250,6 +1377,7 @@ pub fn spawn_background_check() {
             crate::slash_commands::link_alias(&target_bin);
             let actual = verify_installed_version(&target_bin);
             if let Some(ver) = actual.filter(|v| is_newer(v, CURRENT)) {
+                request_install_check();
                 write_auto_update_state(&AutoUpdateState {
                     phase: AutoUpdatePhase::Ready,
                     target: target_ver,
@@ -1350,6 +1478,54 @@ mod tests {
         let slug = repo_slug().expect("Cargo.toml must set a github repository");
         assert_eq!(slug.split('/').count(), 2, "{slug}");
         assert!(!slug.ends_with(".git"), "{slug}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_installs_are_found_by_name_and_by_symlink_target() {
+        use std::os::unix::fs::symlink;
+        let root =
+            std::env::temp_dir().join(format!("spavn-other-installs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = |name: &str| {
+            let d = root.join(name);
+            fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let (main, cargo, build, user) = (dir("main"), dir("cargo"), dir("build"), dir("user"));
+        for d in [&main, &cargo, &build] {
+            fs::write(d.join("spavn"), "x").unwrap();
+        }
+        fs::write(build.join("other-tool"), "x").unwrap();
+        let target = main.join("spavn");
+        symlink(&target, main.join("spvn")).unwrap();
+        symlink(&target, user.join("spavn")).unwrap();
+        symlink(build.join("spavn"), user.join("neo")).unwrap();
+        symlink(build.join("other-tool"), user.join("tool")).unwrap();
+        symlink(root.join("missing"), user.join("dangling")).unwrap();
+
+        // `cargo` is listed twice, as PATH often repeats a directory.
+        let path_dirs = [main.clone(), cargo.clone(), user.clone(), cargo.clone()];
+        let found = find_other_installs(&target, &path_dirs, std::slice::from_ref(&user));
+        let only_main = find_other_installs(&target, std::slice::from_ref(&main), &[]);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(found, vec![cargo.join("spavn"), user.join("neo")]);
+        assert!(only_main.is_empty());
+    }
+
+    #[test]
+    fn the_install_check_request_is_drained_once() {
+        let home = std::env::temp_dir().join(format!("spavn-install-check-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+        crate::test_support::with_spavn_home(&home, || {
+            assert!(take_install_check_warning().is_none());
+            request_install_check();
+            assert!(install_check_path().exists());
+            let _ = take_install_check_warning();
+            assert!(!install_check_path().exists());
+        });
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
