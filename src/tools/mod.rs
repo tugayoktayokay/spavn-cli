@@ -687,6 +687,34 @@ extern "C" {
     pub(crate) fn getpgrp() -> i32;
     pub(crate) fn tcgetpgrp(fd: i32) -> i32;
     pub(crate) fn tcsetpgrp(fd: i32, pgrp: i32) -> i32;
+    fn getdtablesize() -> i32;
+    // Variadic in C: declaring the third argument as fixed breaks the arm64 macOS calling convention.
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+}
+
+/// Keeps a long-lived child from holding other commands' pipes open. macOS has no atomic
+/// `pipe2(O_CLOEXEC)`, so a child forked while another thread is creating a pipe inherits its write
+/// end, and that thread's `.output()` then waits for EOF until this child exits.
+pub(crate) fn drop_inherited_fds(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        const F_SETFD: i32 = 2;
+        const FD_CLOEXEC: i32 = 1;
+        // SAFETY: `fcntl` is async-signal-safe, and marking a descriptor close-on-exec leaves std's
+        // own exec-error pipe working until the exec itself.
+        unsafe {
+            let limit = getdtablesize().clamp(256, 4096);
+            cmd.pre_exec(move || {
+                for fd in 3..limit {
+                    let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
 }
 
 #[cfg(unix)]
@@ -889,6 +917,7 @@ pub(crate) fn run_command_with_timeout_and_stdin(
         }
     }
     detach_console(&mut cmd);
+    drop_inherited_fds(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| spawn_error_message(&cmd, &e))?;
     if let Some(input) = stdin_bytes {
         if let Some(mut child_stdin) = child.stdin.take() {
@@ -1581,4 +1610,34 @@ pub fn phase_locked_tool(name: &str) -> bool {
 pub fn shutdown_persistent_tools() {
     browser::shutdown_browser();
     eval::shutdown_kernels();
+}
+
+#[cfg(all(test, unix))]
+mod inherited_fd_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn a_long_lived_child_does_not_inherit_open_descriptors() {
+        const F_DUPFD: i32 = 0;
+        let file = fs::File::open("/dev/null").unwrap();
+        // A plain dup has no close-on-exec flag, like a pipe caught mid-creation on macOS.
+        let leaked = unsafe { fcntl(file.as_raw_fd(), F_DUPFD, 100) };
+        assert!(leaked >= 100);
+        let sees_fd = |guarded: bool| {
+            let mut cmd = Command::new("bash");
+            cmd.args(["-c", &format!("true <&{leaked}")])
+                .stderr(std::process::Stdio::null());
+            if guarded {
+                drop_inherited_fds(&mut cmd);
+            }
+            cmd.status().unwrap().success()
+        };
+        assert!(sees_fd(false), "the unguarded child must inherit it");
+        assert!(!sees_fd(true));
+        unsafe {
+            const F_SETFD: i32 = 2;
+            let _ = fcntl(leaked, F_SETFD, 1);
+        }
+    }
 }

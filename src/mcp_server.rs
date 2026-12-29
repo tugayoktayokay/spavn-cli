@@ -241,6 +241,7 @@ fn run_spavn(args: &Value, emit_progress: &mut dyn FnMut(u64, &str)) -> (String,
             .env("SPAVN_UPDATE_CHECK", "0");
         c
     };
+    crate::tools::drop_inherited_fds(&mut cmd);
     let mut child = match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

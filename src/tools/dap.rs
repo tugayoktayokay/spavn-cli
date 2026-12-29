@@ -276,6 +276,7 @@ impl DapSession {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        crate::tools::drop_inherited_fds(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("DAP adapter spawn failed (`{}`): {}", cfg.command, e))?;
@@ -328,6 +329,7 @@ impl DapSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        crate::tools::drop_inherited_fds(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("DAP adapter spawn failed (`{}`): {}", cfg.command, e))?;
@@ -400,6 +402,7 @@ impl DapSession {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        crate::tools::drop_inherited_fds(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("DAP adapter spawn failed (`{}`): {}", cfg.command, e))?;
@@ -439,6 +442,7 @@ impl DapSession {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::tools::drop_inherited_fds(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("DAP adapter spawn failed (`{}`): {}", cfg.command, e))?;

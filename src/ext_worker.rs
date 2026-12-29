@@ -363,12 +363,16 @@ fn host_path() -> Option<PathBuf> {
     .clone()
 }
 
-fn runtime_available(bin: &str) -> bool {
+/// No pipes on purpose: macOS cannot create them close-on-exec atomically, so a worker spawned at
+/// the same moment can inherit the write end and `.output()` would then wait for EOF forever.
+pub(crate) fn runtime_available(bin: &str) -> bool {
     Command::new(bin)
         .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn runtime() -> Option<&'static str> {
@@ -402,6 +406,7 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::tools::detach_console(&mut cmd);
+        crate::tools::drop_inherited_fds(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("extension worker spawn failed: {}", e))?;

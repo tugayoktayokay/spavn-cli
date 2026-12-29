@@ -135,15 +135,6 @@ pub fn run_extension_command(cwd: &Path, command: &str, args: &str) -> Option<St
     crate::ext_worker::run_extension_command(cwd, command, args)
 }
 
-#[cfg(test)]
-fn runtime_available(bin: &str) -> bool {
-    Command::new(bin)
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 fn command_for(script: &HookScript) -> Result<Command, String> {
     let ext = script
         .path
@@ -537,7 +528,9 @@ mod tests {
 
     #[test]
     fn js_extension_host_runs_tool_call_handler() {
-        if !runtime_available("bun") && !runtime_available("node") {
+        if !crate::ext_worker::runtime_available("bun")
+            && !crate::ext_worker::runtime_available("node")
+        {
             return;
         }
         let dir = temp_project("ext");
@@ -558,7 +551,9 @@ mod tests {
 
     #[test]
     fn js_extension_registers_and_executes_custom_tool() {
-        if !runtime_available("bun") && !runtime_available("node") {
+        if !crate::ext_worker::runtime_available("bun")
+            && !crate::ext_worker::runtime_available("node")
+        {
             return;
         }
         let dir = temp_project("ext-tool");

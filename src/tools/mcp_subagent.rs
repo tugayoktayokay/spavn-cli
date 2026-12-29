@@ -88,6 +88,7 @@ pub(crate) fn call_stdio_mcp(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     detach_console(&mut cmd);
+    drop_inherited_fds(&mut cmd);
     let Ok(mut child) = cmd.spawn() else {
         return format!(
             "MCP server '{}' failed to spawn `{}`; check the `command` in `mcpServers`",
@@ -555,6 +556,7 @@ fn fetch_raw_mcp_probe(srv: &crate::config::McpServerConfig) -> McpServerProbeRe
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     detach_console(&mut cmd);
+    drop_inherited_fds(&mut cmd);
     let Ok(mut child) = cmd.spawn() else {
         return McpServerProbeResult {
             tools_raw: None,

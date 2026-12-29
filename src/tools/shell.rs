@@ -944,6 +944,7 @@ pub(crate) fn exec_bash(ctx: &mut ToolContext, args: &Value) -> String {
             }
         }
         crate::tools::detach_console(&mut cmd_obj);
+        crate::tools::drop_inherited_fds(&mut cmd_obj);
         return match cmd_obj.spawn() {
             Ok(child) => {
                 let pid = child.id();
@@ -1431,6 +1432,7 @@ fn run_bash_with_omp_lifecycle(
         }
     }
     crate::tools::detach_console(&mut cmd);
+    crate::tools::drop_inherited_fds(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn: {}", e))?;
     if let Some(payload) = stdin_bytes {
         if let Some(mut child_stdin) = child.stdin.take() {

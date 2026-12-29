@@ -542,11 +542,13 @@ struct BrowserSession {
 
 impl BrowserSession {
     fn spawn(js_bin: &str, chrome: &str) -> Result<Self, String> {
-        let mut child = Command::new(js_bin)
-            .args(["-e", PERSISTENT_CDP_DRIVER_JS, chrome])
+        let mut cmd = Command::new(js_bin);
+        cmd.args(["-e", PERSISTENT_CDP_DRIVER_JS, chrome])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        crate::tools::drop_inherited_fds(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start browser CDP bridge: {}", e))?;
         let stdin = child
