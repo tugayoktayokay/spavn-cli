@@ -330,6 +330,11 @@ fn main() {
                 );
                 let outcome = spavn::update::upgrade_installed_binary_with_opts(force, check_only);
                 spavn::config::set_lang_en(spavn::config::detect_os_lang_en());
+                let warn_other_installs = matches!(
+                    outcome,
+                    spavn::update::UpgradeOutcome::UpToDate
+                        | spavn::update::UpgradeOutcome::Staged { .. }
+                );
                 match outcome {
                     spavn::update::UpgradeOutcome::UpToDate => println!(
                         "spavn v{} {}",
@@ -396,6 +401,11 @@ fn main() {
                     spavn::update::UpgradeOutcome::CheckError(e) => {
                         eprintln!("{}: {e}", tr_en("Güncelleme başarısız", "Update failed"));
                         std::process::exit(1);
+                    }
+                }
+                if warn_other_installs {
+                    if let Some(warning) = spavn::update::other_installs_warning() {
+                        println!("{warning}");
                     }
                 }
                 return;
@@ -877,6 +887,9 @@ fn main() {
     }
     if let Some(info) = known_update {
         hud::render_update_notice(&info);
+    }
+    if let Some(warning) = spavn::update::take_install_check_warning() {
+        hud::emit_line(&format!("{YELLOW}{warning}{RESET}"));
     }
 
     if endpoint.needs_api_key() {

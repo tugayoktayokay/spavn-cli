@@ -14,8 +14,22 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
+  # The condition sits on the step, not the job: a skipped job would also skip `build` on a manual run.
+  changelog:
+    name: Changelog entry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require a CHANGELOG.md entry for the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          if ! grep -qF "## ${GITHUB_REF_NAME} (" CHANGELOG.md; then
+            echo "::error file=CHANGELOG.md::No '## ${GITHUB_REF_NAME} (YYYY-MM-DD)' entry. Add it, then tag again."
+            exit 1
+          fi
+
   build:
-    needs: ci
+    needs: [ci, changelog]
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:

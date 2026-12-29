@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Feature, updates point out other installs**: `spavn update` and `/update` list other `spavn` copies on `PATH` and symlinks to them in `~/bin` and `~/.local/bin`, with their versions. After `/update` or a background update, the list appears on the next start.
+- **CI**: a tag without a `CHANGELOG.md` entry is not released.
+- **Docs**: added the missing entries for v0.3.0 to v0.3.20, written afterwards from the commit history.
+
 ## v0.3.21 (2026-12-29) — Crash-Safe Rewind, No More Pipe Hangs, Releases Gated on CI
 
 - **Fix, `rewind` could destroy the workspace**: files were deleted before the archive was known to be readable, and a failed safety checkpoint was ignored. The snapshot is now unpacked to staging and swapped in by rename with rollback, and a failed safety checkpoint aborts the rewind.
@@ -14,6 +20,133 @@
 - **Performance**: checkpoints use the fastest gzip level, less than half the time for an archive about 10% larger.
 - **Performance**: model requests share one HTTP agent and drain the stream tail, so consecutive calls reuse the TCP/TLS connection.
 - **CI**: the release workflow runs the full CI matrix before building.
+
+## v0.3.20 (2026-12-24) — Scroll No Longer Types Into Question Prompts
+
+- **Fix**: scrolling no longer types `^[[A` into fullscreen question prompts.
+
+## v0.3.19 (2026-12-24) — No API Key Gate for Private-Network Proxies
+
+- **Fix**: the first-run API key prompt is skipped for proxies on a private network.
+- **CI**: the Apple Silicon build uses `macos-latest` to avoid runner queue timeouts.
+
+## v0.3.18 (2026-12-23) — Windows Parity and AppContainer Sandbox
+
+- **Feature**: `--sandbox` works on Windows through a native AppContainer.
+- **Fix, Windows**: path, guard, MCP, hook, LSP, vision and search behavior matches the other platforms.
+- **Change, Windows**: Python children run in UTF-8, and leftover `.old` binaries are removed.
+- **CI**: the test suite also runs on Windows.
+
+## v0.3.17 (2026-12-23) — Native `/update` on Windows
+
+- **Feature**: `/update` installs the `.zip` release on Windows, verifies its SHA-256 and swaps the running `.exe`.
+
+## v0.3.16 (2026-12-23) — Dark Surface Contours and `/name`
+
+- **Feature**: `/name` command.
+- **Change**: sharper dark surface contours, and a rail and divider for user messages.
+
+## v0.3.15 (2026-12-23) — Windows Terminal Support and Multi-Screen Selection
+
+- **Windows**: TrueColor detection, correct `PATH` separators, no extra console windows, and child process trees are terminated.
+- **Feature**: 256-color palettes for all themes; `/theme` is saved in `config.json`.
+- **Feature**: drag selection in fullscreen continues across screens with edge autoscroll.
+- **Fix**: question and extension prompts no longer corrupt the composer.
+- **Harness**: the loop guard resets after edits or new output, the cloud investigation limit is 64, and empty `bash` calls are rejected.
+
+## v0.3.14 (2026-12-22) — One Markdown Render Path, Hardened TUI
+
+- **Change**: streaming and committed messages share one markdown renderer, so they no longer look different.
+- **Feature**: mouse selection in fullscreen, an overlay sidebar on narrow screens, and an `$EDITOR` composer (`Ctrl+G` or `/editor`).
+- **Fix**: trailing internal tag blocks no longer wipe the user text before them.
+- **Fix**: mouse and scroll escape sequences no longer leak into the input, and a stray escape byte no longer swallows typing.
+- **Fix**: Kitty inline images render instead of leaving a blank gap.
+- **Security**: `remove_custom_skill` blocks path traversal.
+- **Change**: `~/.spavn/skills` takes priority over `~/.claude/skills`.
+- **Performance**: decoded images and inline image rows are cached, and duplicate skill scans are skipped.
+
+## v0.3.13 (2026-12-18) — Fullscreen Mouse Toggle
+
+- **Feature**: `/tui mouse on|off`.
+- **Fix**: the rightmost scrollbar column is erased correctly.
+
+## v0.3.12 (2026-12-18) — Hand Pointer on Links
+
+- **Feature**: the pointer changes to a hand over links.
+- **Change**: links are rendered as markdown instead of code blocks.
+
+## v0.3.11 (2026-12-18) — Link Opens No Longer Swallowed
+
+- **Fix**: orphaned headless Chrome processes no longer swallow link opens, and opener processes are reaped.
+- **Fix**: plain-text code blocks emit real OSC 8 links, and `://` is no longer highlighted as a comment.
+
+## v0.3.10 (2026-12-18) — Clickable URLs in Code Blocks
+
+- **Fix**: URLs inside code blocks, including ones wrapped over several rows, open with a single click.
+
+## v0.3.9 (2026-12-18) — Mouse Escape Leaks and URL Opening
+
+- **Fix**: split mouse escape sequences no longer leak into the input.
+- **Fix**: URLs containing `&` and `%` open correctly in the browser.
+
+## v0.3.8 (2026-12-18) — Terminal Hardening
+
+- **Feature**: Shift+Enter, single-click links, a draggable scrollbar, and inline images in Ghostty and Kitty.
+- **Feature**: `tuiMode` setting.
+- **Fix**: `Ctrl+K` no longer spins at 100% CPU.
+- **Fix**: the scroll position is kept while a reply streams.
+- **Fix**: safer behavior in tmux, Terminal.app and with `NO_COLOR`; a panic leaves the alternate screen cleanly.
+- **Change**: `Ctrl+B` works during streaming, and the sidebar appears from 78 columns.
+
+## v0.3.7 (2026-12-17) — Queue Preview in Fullscreen
+
+- **Feature**: fullscreen queue preview and a live `/queue` modal.
+- **Fix**: stdout output no longer leaks into the alternate screen.
+
+## v0.3.6 (2026-12-17) — Background Auto-Update
+
+- **Feature**: new releases are installed in the background, with a live indicator in the welcome banner.
+- **Feature**: `/update` works in fullscreen.
+
+## v0.3.5 (2026-12-17) — Fullscreen TUI
+
+- **Feature**: fullscreen TrueColor interface with a top bar, floating composer, status footer and collapsible sidebar (`Ctrl+B`).
+- **Feature**: centered approval, `/model` and `/resume` dialogs, and a command palette (`Ctrl+K`).
+- **Feature**: six themes (`/theme`), responsive tables and inline image previews.
+
+## v0.3.4 (2026-12-17) — Proportional Compaction and Visual Verification
+
+- **Change**: compaction is proportional to the context window.
+- **Feature**: visual verification gate.
+- **Change**: roles are only used when chosen explicitly; they are no longer guessed.
+- **Change**: deleting a single temporary file without globs or recursion is allowed in AUTO mode.
+- **Feature**: a hint when a pipe hides a command's exit status.
+
+## v0.3.3 (2026-12-16) — Local Batching and Gate Fixes
+
+- **Change**: local models can batch up to 8 tool calls, and prompts ask for single-pass edits.
+- **Fix**: tamper and unittest verification gate fixes.
+
+## v0.3.2 (2026-12-16) — Fewer Redundant Checks
+
+- **Performance**: `.spavn/checks/*` do not run again unless a file changed since the last pass, and are skipped for documentation-only edits.
+
+## v0.3.1 (2026-12-16) — Fewer Verification False Positives
+
+- **Fix**: changed assertions are not flagged as tampering when the prompt targets tests and production code changed too.
+- **Fix**: temporary, backup and log files no longer trigger verification nudges.
+- **Change**: compaction triggers on the token budget only.
+- **Change**: shell children run with non-interactive defaults, and silent timeouts include a hint.
+
+## v0.3.0 (2026-12-16) — Layered Harness, New Tools and Containment
+
+- **Feature**: new tools, including `todo`, `wait`, `goal`, `context_notes`, `commit`, `ast_edit`, `github`, `gitlab`, `security_scan`, `video_read` and the memory and skill tools.
+- **Feature**: secrets vault (`/secrets`) with output redaction, and internal URLs such as `git://`, `pr://` and `session://`.
+- **Feature**: workspace helpers in `eval`, JSON Schema results for subagents, and tabs, console and network access in `browser`.
+- **Feature**: desktop control on macOS, Windows and Linux X11.
+- **Security**: relative writes and shell paths cannot leave the workspace through a symlink or `..`.
+- **Security**: a denied action cannot be retried through another command form, and removal claims are verified.
+- **Change**: a tool-call loop guard and a hard investigation budget stop unproductive turns.
 
 ## v0.2.50 (2026-12-14) — No Context Windows Guessed From Model Names
 
