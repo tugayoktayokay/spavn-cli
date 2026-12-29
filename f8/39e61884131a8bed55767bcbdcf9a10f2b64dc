@@ -1,0 +1,32 @@
+src/ext_worker.rs
+  h_8896a74f9763fb 366-368,371-375,409
+src/hooks.rs
+  h_8896a74f9763fb 531-533,554-556
+src/mcp_server.rs
+  h_8896a74f9763fb 244
+src/tools/browser.rs
+  h_8896a74f9763fb 545-546,549-551
+src/tools/dap.rs
+  h_8896a74f9763fb 279,332,405,445
+src/tools/eval.rs
+  h_8896a74f9763fb 491
+src/tools/lsp/client.rs
+  h_8896a74f9763fb 42
+src/tools/mcp_subagent.rs
+  h_8896a74f9763fb 91,559
+src/tools/mod.rs
+  h_8896a74f9763fb 690-717,920,1614-1643
+src/tools/shell.rs
+  h_8896a74f9763fb 947,1435
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f839e61884131a8bed55767bcbdcf9a10f2b64dc",
+  "prompts": {},
+  "humans": {
+    "h_8896a74f9763fb": {
+      "author": "TUGAY OKTAY OKAY <tugayoktay.okay@globalbilgi.com.tr>"
+    }
+  }
+}
