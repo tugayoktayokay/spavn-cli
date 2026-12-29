@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.21 (2026-12-29) — Crash-Safe Rewind, No More Pipe Hangs, Releases Gated on CI
 
 - **Fix, `rewind` could destroy the workspace**: files were deleted before the archive was known to be readable, and a failed safety checkpoint was ignored. The snapshot is now unpacked to staging and swapped in by rename with rollback, and a failed safety checkpoint aborts the rewind.
 - **Fix, checkpoints on macOS and Windows silently skipped nested directories**: bsdtar applied the top-level `.git`, `.spavn`, `target` and `node_modules` exclusions at every depth, so `src/target` or a vendored repository's `.git` was missing from the archive and deleted by `rewind`.
