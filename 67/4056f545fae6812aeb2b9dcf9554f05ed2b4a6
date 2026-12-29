@@ -1,0 +1,18 @@
+src/http.rs
+  h_8896a74f9763fb 16-22,36,74-83,101-104,618-626,666,679,687,695-696,702-709
+src/router/anthropic.rs
+  h_8896a74f9763fb 241
+src/router/openai.rs
+  h_8896a74f9763fb 247
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "674056f545fae6812aeb2b9dcf9554f05ed2b4a6",
+  "prompts": {},
+  "humans": {
+    "h_8896a74f9763fb": {
+      "author": "TUGAY OKTAY OKAY <tugayoktay.okay@globalbilgi.com.tr>"
+    }
+  }
+}
