@@ -11,6 +11,7 @@
 - **Fix, `rewind` dropped group-write permissions**: the restore now keeps file modes instead of applying the umask.
 - **Fix, a hook, check or `bash` command that left a background process running hung forever**: output is returned one second after the command itself exits.
 - **Fix, commands could hang on a pipe held by a background process**: long-lived children (extensions, MCP, LSP, DAP, kernels, browser, background jobs) no longer inherit unrelated descriptors.
+- **Performance**: checkpoints use the fastest gzip level, less than half the time for an archive about 10% larger.
 - **Performance**: model requests share one HTTP agent and drain the stream tail, so consecutive calls reuse the TCP/TLS connection.
 - **CI**: the release workflow runs the full CI matrix before building.
 
