@@ -361,10 +361,17 @@ mod shell_tests {
 
     #[cfg(unix)]
     fn root_with_link() -> (PathBuf, PathBuf) {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        // A counter, not the clock alone: macOS time ticks in microseconds and tests run in parallel.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let root = std::env::temp_dir().join(format!("spavn-shell-guard-{unique}"));
         let outside = std::env::temp_dir().join(format!("spavn-shell-guard-out-{unique}"));
         fs::create_dir_all(&root).unwrap();
