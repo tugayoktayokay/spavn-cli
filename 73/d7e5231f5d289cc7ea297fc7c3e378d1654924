@@ -1,0 +1,16 @@
+src/tools/checkpoint.rs
+  h_8896a74f9763fb 2-4,8-19,21-31,37-53,57,62-73,76-90,95-102,107,110-115,119-161,164-170,172,175-190,192-232,235-251,253-281,283-284,287-288,291-298,300-316,333,335-346,352-355,358-367,372-384,395-405,415-430,433,435-665
+src/tools/schema.rs
+  h_8896a74f9763fb 492,505
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "73d7e5231f5d289cc7ea297fc7c3e378d1654924",
+  "prompts": {},
+  "humans": {
+    "h_8896a74f9763fb": {
+      "author": "TUGAY OKTAY OKAY <tugayoktay.okay@globalbilgi.com.tr>"
+    }
+  }
+}
