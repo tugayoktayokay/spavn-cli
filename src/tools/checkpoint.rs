@@ -1,7 +1,9 @@
 //! `checkpoint` / `rewind` tools: workspace snapshots via tar, stored per project under
 //! `~/.spavn/checkpoints/<name>-<path hash>/`. `rewind` unpacks the requested snapshot into a
 //! staging directory, swaps it in (preserving `.git`, `.spavn`, `target`, `node_modules`) and
-//! archives the replaced files as a safety checkpoint. Nothing is deleted until all that succeeded.
+//! archives the replaced files as a safety checkpoint. Every step is journaled in staging, so the
+//! next `checkpoint` or `rewind` undoes or completes one that was killed halfway. The replaced
+//! files themselves stay in `.spavn/rewind-previous` until the next rewind.
 
 use super::*;
 
@@ -56,11 +58,22 @@ fn check_root(root: &Path) -> Result<(), String> {
 fn stamp_id() -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    format!("cp-{}-{seq}", now_nanos())
+}
+
+fn nanos(time: std::time::SystemTime) -> u128 {
+    time.duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("cp-{stamp}-{seq}")
+        .unwrap_or(0)
+}
+
+fn now_nanos() -> u128 {
+    nanos(std::time::SystemTime::now())
+}
+
+/// Sidecar with the creation time: a copied or restored archive gets a new mtime.
+fn created_path(archive: &Path) -> PathBuf {
+    archive.with_file_name(format!("{}.created", archive_id(archive)))
 }
 
 fn run_tar(cmd: &mut Command) -> Result<(), String> {
@@ -103,6 +116,9 @@ fn create_archive(
     std::fs::create_dir_all(dir).map_err(|e| format!("checkpoint dir: {e}"))?;
     crate::config::set_owner_only_mode(dir, 0o700);
     let archive = dir.join(format!("{id}{ARCHIVE_EXT}"));
+    if archive.symlink_metadata().is_ok() {
+        return Err(format!("{} already exists", archive.display()));
+    }
     let partial = dir.join(format!("{id}.{}.partial", stamp_id()));
     let mut cmd = Command::new("tar");
     cmd.arg("-czf").arg(&partial).arg("-C").arg(root);
@@ -113,7 +129,9 @@ fn create_archive(
             .write(true)
             .open(&partial)
             .and_then(|f| f.sync_all())
+            .and_then(|()| std::fs::write(created_path(&archive), now_nanos().to_string()))
             .and_then(|()| rename_new(&partial, &archive))
+            .map(|()| sync_dir(dir))
             .map_err(|e| format!("checkpoint save: {e}"))
     });
     if let Err(e) = result {
@@ -121,6 +139,16 @@ fn create_archive(
         return Err(e);
     }
     Ok(archive)
+}
+
+/// Persists a rename: without it a crash can bring the archive back under its `.partial` name.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 fn archive_id(path: &Path) -> &str {
@@ -135,15 +163,21 @@ fn list_archives(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut out: Vec<(std::time::SystemTime, PathBuf)> = entries
+    let mut out: Vec<(u128, PathBuf)> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.to_string_lossy().ends_with(ARCHIVE_EXT))
         .map(|p| {
-            let modified = std::fs::metadata(&p)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            (modified, p)
+            let created = std::fs::read_to_string(created_path(&p))
+                .ok()
+                .and_then(|text| text.trim().parse().ok());
+            let modified = || {
+                std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .map(nanos)
+                    .unwrap_or(0)
+            };
+            (created.unwrap_or_else(modified), p)
         })
         .collect();
     out.sort();
@@ -203,65 +237,158 @@ fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
-/// Moves every non-preserved top-level entry of `from` into `to`, recording each completed move.
-fn move_entries(
-    from: &Path,
-    to: &Path,
-    moved: &mut Vec<(PathBuf, PathBuf)>,
-) -> std::io::Result<()> {
-    let mut entries = std::fs::read_dir(from)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let name = entry.file_name();
-        if PRESERVED.iter().any(|p| name == *p) {
-            continue;
+/// Names of the non-preserved top-level entries of `dir`, sorted.
+fn entry_names(dir: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if !PRESERVED.iter().any(|p| name == *p) {
+            names.push(name);
         }
-        let target = to.join(&name);
-        rename_new(&entry.path(), &target)?;
-        moved.push((entry.path(), target));
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn move_entries(from: &Path, to: &Path) -> std::io::Result<()> {
+    for name in entry_names(from)? {
+        rename_new(&from.join(&name), &to.join(&name))?;
     }
     Ok(())
 }
 
-/// The one staging directory a workspace can have. Creating it is atomic, so it is also the lock
-/// against a concurrent rewind; one left behind by a crash still holds the user's files in `old`,
-/// so it is reported and never cleaned up automatically.
+/// Deletes a tree even when it holds read-only directories (a Go module cache, for one).
+fn force_remove(path: &Path) -> std::io::Result<()> {
+    if std::fs::remove_dir_all(path).is_ok() {
+        return Ok(());
+    }
+    make_writable(path);
+    std::fs::remove_dir_all(path)
+}
+
+#[cfg_attr(not(unix), allow(clippy::permissions_set_readonly_false))]
+fn make_writable(path: &Path) {
+    let Ok(meta) = path.symlink_metadata() else {
+        return;
+    };
+    #[cfg(unix)]
+    if meta.is_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = meta.permissions();
+        permissions.set_readonly(false);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            make_writable(&entry.path());
+        }
+    }
+}
+
+/// `.spavn/rewind-previous` and whatever an earlier cleanup could not finish deleting.
+fn leftover_dirs(root: &Path) -> Vec<PathBuf> {
+    let state = root.join(".spavn");
+    std::fs::read_dir(state)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name == "rewind-previous" || name.starts_with("rewind-trash-")
+        })
+        .map(|e| e.path())
+        .collect()
+}
+
+fn exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+/// Held for the whole of a `checkpoint` or `rewind`. The OS releases it when the process dies, so
+/// staging found while holding it always belongs to a rewind that was killed.
+struct WorkspaceLock {
+    _file: std::fs::File,
+}
+
+impl WorkspaceLock {
+    fn acquire(root: &Path) -> Result<Self, String> {
+        let dir = checkpoints_dir(root);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("checkpoint dir: {e}"))?;
+        crate::config::set_owner_only_mode(&dir, 0o700);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0); // a second open fails for as long as this handle lives
+        }
+        let busy = |e: std::io::Error| {
+            format!("another checkpoint or rewind is running in this workspace ({e})")
+        };
+        let file = options.open(dir.join("lock")).map_err(busy)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            const LOCK_EX: i32 = 2;
+            const LOCK_NB: i32 = 4;
+            // A process another thread is forking holds a copy of this descriptor until its
+            // exec, so a lock that looks taken is retried before it is believed.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            // SAFETY: plain syscall on a descriptor that `file` keeps open.
+            while unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+                if std::time::Instant::now() >= deadline {
+                    return Err(busy(std::io::Error::last_os_error()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        // Nobody else can be writing here now, so these are leftovers of a killed run.
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.path().extension().is_some_and(|x| x == "partial") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+/// Marker: every original is in `old`, snapshot entries may be live.
+const MOVED_OUT: &str = "moved-out";
+/// Marker: the snapshot is live and the originals are archived. From here on, only go forward.
+const COMMITTED: &str = "committed";
+
+/// Working directory of the one rewind a workspace can have, and its journal.
 struct Staging {
     /// Inside `.spavn`, so it shares the workspace's filesystem and is itself preserved.
     path: PathBuf,
 }
 
 impl Staging {
-    fn path_for(root: &Path) -> PathBuf {
-        root.join(".spavn").join("rewind-in-progress")
-    }
-
-    fn check_idle(root: &Path) -> Result<(), String> {
-        let path = Self::path_for(root);
-        if path.symlink_metadata().is_err() {
-            return Ok(());
+    fn at(root: &Path) -> Self {
+        Self {
+            path: root.join(".spavn").join("rewind-in-progress"),
         }
-        Err(format!(
-            "another rewind is running or was interrupted. If none is running, files it had set \
-             aside are in {}; compare them with the workspace, move back what you need, then \
-             remove {}",
-            path.join("old").display(),
-            path.display()
-        ))
     }
 
-    fn acquire(root: &Path) -> Result<Self, String> {
-        Self::check_idle(root)?;
-        let path = Self::path_for(root);
-        std::fs::create_dir_all(root.join(".spavn"))
-            .and_then(|()| std::fs::create_dir(&path))
-            .map_err(|e| format!("staging: {e}"))?;
-        let staging = Self { path };
-        for dir in [staging.incoming(), staging.replaced()] {
-            if let Err(e) = std::fs::create_dir(dir) {
-                let _ = staging.discard();
-                return Err(format!("staging: {e}"));
-            }
+    fn create(root: &Path) -> Result<Self, String> {
+        let staging = Self::at(root);
+        let made = std::fs::create_dir_all(root.join(".spavn"))
+            .and_then(|()| std::fs::create_dir(&staging.path))
+            .and_then(|()| std::fs::create_dir(staging.incoming()))
+            .and_then(|()| std::fs::create_dir(staging.replaced()))
+            // Kept after the rewind as `rewind-previous`; it must not show up in `git status`.
+            .and_then(|()| std::fs::write(staging.path.join(".gitignore"), "*\n"));
+        if let Err(e) = made {
+            let _ = staging.discard();
+            return Err(format!("staging: {e}"));
         }
         Ok(staging)
     }
@@ -274,88 +401,226 @@ impl Staging {
         self.path.join("old")
     }
 
+    fn mark(&self, marker: &str) -> std::io::Result<()> {
+        std::fs::File::create(self.path.join(marker))?.sync_all()
+    }
+
+    fn marked(&self, marker: &str) -> bool {
+        exists(&self.path.join(marker))
+    }
+
     fn discard(&self) -> std::io::Result<()> {
-        std::fs::remove_dir_all(&self.path)?;
+        // Another process with a different lock may still be moving originals in: never delete those.
+        if let Err(e) = std::fs::remove_dir(self.replaced()) {
+            if exists(&self.replaced()) {
+                return Err(e);
+            }
+        }
+        // `old` is gone or empty by now, so only the snapshot side can hold read-only trees.
+        force_remove(&self.path)?;
         if let Some(state_dir) = self.path.parent() {
             let _ = std::fs::remove_dir(state_dir); // only succeeds when empty
         }
         Ok(())
     }
+
+    /// Undoes a rewind that did not commit, and says what was done. Works from the directory
+    /// contents alone and is repeatable, so it serves both a failed step and a killed process.
+    /// `incoming` never regains an entry except here, so whatever it lacks relative to the list
+    /// written by `swap` is live in the workspace.
+    fn roll_back(&self, root: &Path) -> Result<String, String> {
+        let mut stuck = 0usize;
+        let was_live = self.marked(MOVED_OUT);
+        if was_live {
+            let names = self.path.join("names");
+            for name in entry_names(&names).map_err(|e| self.needs_help(&e.to_string()))? {
+                let (live, home) = (root.join(&name), self.incoming().join(&name));
+                if !exists(&home) && exists(&live) && rename_new(&live, &home).is_err() {
+                    stuck += 1;
+                    continue;
+                }
+                // Handled: a repeated run must not take the restored original for this entry.
+                let _ = std::fs::remove_file(names.join(&name));
+            }
+        }
+        for name in entry_names(&self.replaced()).map_err(|e| self.needs_help(&e.to_string()))? {
+            if rename_new(&self.replaced().join(&name), &root.join(&name)).is_err() {
+                stuck += 1;
+            }
+        }
+        if stuck > 0 {
+            return Err(self.needs_help(&format!("{stuck} entries could not be moved back")));
+        }
+        if !was_live {
+            let _ = self.discard();
+            return Ok("workspace left unchanged".to_string());
+        }
+        // An editor may have saved into the live snapshot: set it aside, do not delete it.
+        let aside = self
+            .path
+            .with_file_name(format!("rewind-discarded-{}", stamp_id()));
+        std::fs::rename(&self.path, &aside)
+            .map_err(|e| format!("original files restored, but cleanup failed: {e}"))?;
+        Ok(format!(
+            "original files restored. The snapshot, with any edit saved meanwhile, is in {}",
+            aside.join("new").display()
+        ))
+    }
+
+    fn needs_help(&self, what: &str) -> String {
+        format!(
+            "{what}. The originals are kept in {}; fix the cause (often a newer file in the way) \
+             and run `rewind` or `checkpoint` again to finish",
+            self.replaced().display()
+        )
+    }
+
+    /// After the commit: nested repositories get their current `.git` back and the replaced files
+    /// become `rewind-previous`, because a program that had one open may still be writing to it.
+    ///
+    /// `keep_displaced` is for a rewind that was killed after its commit: the `.git` found live
+    /// there may hold commits made since, so it is set aside instead of discarded.
+    fn finish(&self, root: &Path, keep_displaced: bool) -> std::io::Result<Option<PathBuf>> {
+        let spare = self.path.join("snapshot-git");
+        std::fs::create_dir_all(&spare)?;
+        keep_nested_git(&self.replaced(), root, &spare, true)?;
+        let state = root.join(".spavn");
+        let mut aside = None;
+        if keep_displaced && std::fs::read_dir(&spare)?.next().is_some() {
+            let dest = state.join(format!("rewind-discarded-{}", stamp_id()));
+            std::fs::rename(&spare, &dest)?;
+            aside = Some(dest);
+        }
+        // Renamed away first, so a tree that cannot be deleted never blocks the next rewind.
+        for old in leftover_dirs(root) {
+            let trash = state.join(format!("rewind-trash-{}", stamp_id()));
+            std::fs::rename(&old, &trash)?;
+            let _ = force_remove(&trash);
+        }
+        std::fs::rename(&self.path, previous_dir(root))?;
+        Ok(aside)
+    }
+}
+
+fn previous_dir(root: &Path) -> PathBuf {
+    root.join(".spavn").join("rewind-previous")
+}
+
+/// Moves each nested `.git` from `old` into the same directory of `live`, like the top-level one:
+/// history is not rewound, so later commits survive. The snapshot's own copy goes to `spare`.
+/// Repeatable: a `.git` that is no longer in `old` has already been handled.
+fn keep_nested_git(old: &Path, live: &Path, spare: &Path, top: bool) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(old)? {
+        let entry = entry?;
+        let target = live.join(entry.file_name());
+        if entry.file_name() == ".git" && !top {
+            if exists(&target) {
+                std::fs::rename(&target, spare.join(stamp_id()))?;
+            }
+            std::fs::rename(entry.path(), &target)?;
+        } else if entry.file_type()?.is_dir() && target.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
+            keep_nested_git(&entry.path(), &target, spare, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Finishes or undoes a rewind whose process was killed. Call with the workspace lock held.
+fn recover(root: &Path) -> Result<Option<String>, String> {
+    let staging = Staging::at(root);
+    if !exists(&staging.path) {
+        return Ok(None);
+    }
+    if staging.marked(COMMITTED) {
+        let aside = staging
+            .finish(root, true)
+            .map_err(|e| format!("completing an interrupted rewind failed: {e}"))?;
+        return Ok(Some(match aside {
+            Some(dir) => format!(
+                "an interrupted rewind was completed; nested repositories changed since had their \
+                 newer .git set aside in {}",
+                dir.display()
+            ),
+            None => "an interrupted rewind was completed".to_string(),
+        }));
+    }
+    if !exists(&staging.replaced()) {
+        let _ = staging.discard(); // killed while creating staging: nothing had moved
+        return Ok(None);
+    }
+    let done = staging
+        .roll_back(root)
+        .map_err(|e| format!("undoing an interrupted rewind failed: {e}"))?;
+    Ok(Some(format!("an interrupted rewind was undone: {done}")))
 }
 
 /// Swaps the unpacked snapshot in, then runs `keep`, which must secure the replaced files. If any
-/// step fails everything is moved back; whatever cannot be moved back without overwriting a newer
-/// file stays in staging. `between` runs between the two moves.
+/// step fails everything is moved back. `between` runs between the two moves.
 fn swap<T>(
     root: &Path,
     staging: &Staging,
     between: impl FnOnce(),
     keep: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut moved = Vec::new();
-    let swapped = move_entries(root, &staging.replaced(), &mut moved)
-        .and_then(|()| {
-            between();
-            move_entries(&staging.incoming(), root, &mut moved)
-        })
-        .map_err(|e| e.to_string())
-        .and_then(|()| keep());
-    let e = match swapped {
-        Ok(kept) => return Ok(kept),
-        Err(e) => e,
-    };
-    let stuck = moved
-        .iter()
-        .rev()
-        .filter(|(from, to)| rename_new(to, from).is_err())
-        .count();
-    if stuck > 0 {
-        return Err(format!(
-            "{e}; {stuck} entries could not be moved back and are kept in {}",
-            staging.path.display()
-        ));
-    }
-    // Once the snapshot was live, an editor may have saved into it: set it aside, do not delete it.
-    let was_live = moved
-        .iter()
-        .any(|(from, _)| from.starts_with(staging.incoming()));
-    if was_live {
-        let aside = root
-            .join(".spavn")
-            .join(format!("rewind-discarded-{}", stamp_id()));
-        if let Err(io) = std::fs::rename(staging.incoming(), &aside) {
-            return Err(format!(
-                "{e}; original files restored, but {} could not be set aside: {io}",
-                staging.path.display()
-            ));
+    let steps = || -> std::io::Result<()> {
+        // Empty files, not a text list: any file name round-trips.
+        let names = staging.path.join("names");
+        std::fs::create_dir(&names)?;
+        for name in entry_names(&staging.incoming())? {
+            std::fs::File::create(names.join(name))?;
         }
-        let _ = staging.discard();
-        return Err(format!(
-            "{e}; original files restored. The snapshot, with any edit saved meanwhile, is in {}",
-            aside.display()
-        ));
-    }
-    let _ = staging.discard();
-    Err(format!("{e}; workspace left unchanged"))
+        move_entries(root, &staging.replaced())?;
+        staging.mark(MOVED_OUT)?;
+        between();
+        move_entries(&staging.incoming(), root)
+    };
+    steps()
+        .map_err(|e| e.to_string())
+        .and_then(|()| keep())
+        .and_then(|kept| {
+            let marked = staging.mark(COMMITTED);
+            marked.map(|()| kept).map_err(|e| e.to_string())
+        })
+        .map_err(|e| {
+            // A half-written marker must not turn the rollback into a commit.
+            let _ = std::fs::remove_file(staging.path.join(COMMITTED));
+            match staging.roll_back(root) {
+                Ok(done) => format!("{e}; {done}"),
+                Err(problem) => format!("{e}; {problem}"),
+            }
+        })
 }
 
-/// Unpack, swap, safety checkpoint. Returns the safety id and an optional cleanup warning.
-fn rewind_to(root: &Path, archive: &Path) -> Result<(String, Option<String>), String> {
-    let staging = Staging::acquire(root)?;
+/// Unpack, swap, safety checkpoint. Returns the safety id and any notes for the user.
+fn rewind_to(root: &Path, archive: &Path) -> Result<(String, Vec<String>), String> {
+    let _lock = WorkspaceLock::acquire(root)?;
+    let mut notes: Vec<String> = recover(root)?.into_iter().collect();
+    // What recovery did must reach the user even when this rewind then fails.
+    let recovered = notes.clone();
+    let annotate = |e: String| {
+        recovered
+            .iter()
+            .fold(e, |e, note| format!("{e}\nNote: {note}"))
+    };
+    let staging = Staging::create(root).map_err(annotate)?;
     let mut unpack = Command::new("tar");
-    unpack.arg("-xzf").arg(archive);
+    unpack.arg("-xzpf").arg(archive);
     if let Err(e) = run_tar(unpack.arg("-C").arg(staging.incoming())) {
         let _ = staging.discard();
-        return Err(format!("{e}; workspace left unchanged"));
+        return Err(annotate(format!("{e}; workspace left unchanged")));
     }
-    let safety_id = swap(root, &staging, || {}, || save_replaced(root, &staging))?;
-    let warning = staging.discard().err().map(|e| {
-        format!(
-            "replaced files could not be removed from {}: {e}",
-            staging.path.display()
-        )
+    let safety_id =
+        swap(root, &staging, || {}, || save_replaced(root, &staging)).map_err(annotate)?;
+    notes.push(match staging.finish(root, false) {
+        Ok(_) => format!(
+            "the replaced files are also in {} until the next rewind (`checkpoint` op `clean` \
+             removes them)",
+            previous_dir(root).display()
+        ),
+        Err(e) => format!("cleanup is incomplete and will be retried next time: {e}"),
     });
-    Ok((safety_id, warning))
+    Ok((safety_id, notes))
 }
 
 /// Archives exactly the files about to be deleted. A snapshot taken before the swap would miss
@@ -396,12 +661,25 @@ pub(crate) fn exec_checkpoint(ctx: &mut ToolContext, args: &Value) -> String {
                     "checkpoint error: `{id}` already exists; pick another id or delete it first."
                 );
             }
-            let saved = check_root(&root)
-                .and_then(|()| Staging::check_idle(&root))
-                .and_then(|()| checkpoint_entries(&root))
-                .and_then(|entries| create_archive(&root, &entries, &dir, &id));
-            match saved {
-                Ok(p) => format!("Checkpoint saved: {} ({})", id, p.display()),
+            let save = || {
+                check_root(&root)?;
+                let _lock = WorkspaceLock::acquire(&root)?;
+                let note = recover(&root)?;
+                let made = checkpoint_entries(&root)
+                    .and_then(|entries| create_archive(&root, &entries, &dir, &id));
+                match (made, note) {
+                    (Ok(path), note) => Ok((path, note)),
+                    (Err(e), Some(note)) => Err(format!("{e}\nNote: {note}")),
+                    (Err(e), None) => Err(e),
+                }
+            };
+            match save() {
+                Ok((p, note)) => format!(
+                    "Checkpoint saved: {} ({}){}",
+                    id,
+                    p.display(),
+                    note.map(|n| format!("\nNote: {n}")).unwrap_or_default()
+                ),
                 Err(e) => format!("checkpoint error: {e}"),
             }
         }
@@ -431,6 +709,7 @@ pub(crate) fn exec_checkpoint(ctx: &mut ToolContext, args: &Value) -> String {
             let deleted = exact_archive(&root, id)
                 .ok_or_else(|| format!("delete needs an exact id from `list`, got `{id}`"))
                 .and_then(|p| {
+                    let _ = std::fs::remove_file(created_path(&p));
                     std::fs::remove_file(&p)
                         .map(|()| p)
                         .map_err(|e| e.to_string())
@@ -440,8 +719,26 @@ pub(crate) fn exec_checkpoint(ctx: &mut ToolContext, args: &Value) -> String {
                 Err(e) => format!("checkpoint error: {e}"),
             }
         }
+        "clean" => {
+            let clean = || {
+                check_root(&root)?;
+                let _lock = WorkspaceLock::acquire(&root)?;
+                let found = leftover_dirs(&root);
+                if found.is_empty() {
+                    return Ok("Nothing to clean.".to_string());
+                }
+                for dir in &found {
+                    force_remove(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                }
+                let _ = std::fs::remove_dir(root.join(".spavn")); // only when empty
+                Ok::<_, String>(format!("Removed {}", found[0].display()))
+            };
+            clean().unwrap_or_else(|e| format!("checkpoint error: {e}"))
+        }
         other => {
-            format!("checkpoint error: unknown op `{other}`. Supported: create, list, delete.")
+            format!(
+                "checkpoint error: unknown op `{other}`. Supported: create, list, delete, clean."
+            )
         }
     }
 }
@@ -459,13 +756,14 @@ pub(crate) fn exec_rewind(ctx: &mut ToolContext, args: &Value) -> String {
         ""
     };
     match rewound {
-        Ok((archive, (safety_id, warning))) => format!(
+        Ok((archive, (safety_id, notes))) => format!(
             "Rewound workspace to {} (safety checkpoint: {}){}{legacy_note}",
             archive_id(&archive),
             safety_id,
-            warning
-                .map(|w| format!("\nWarning: {w}"))
-                .unwrap_or_default()
+            notes
+                .iter()
+                .map(|n| format!("\nNote: {n}"))
+                .collect::<String>()
         ),
         Err(e) => format!("rewind error: {e}"),
     }
@@ -507,6 +805,14 @@ mod tests {
         assert!(out.contains(&format!("Checkpoint saved: {id}")), "{out}");
     }
 
+    fn assert_no_partial(dir: &Path) {
+        let partial = |e: &std::fs::DirEntry| e.path().extension().is_some_and(|x| x == "partial");
+        assert!(!std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .any(|e| partial(&e)));
+    }
+
     fn save_legacy(root: &Path, id: &str) {
         let entries = checkpoint_entries(root).unwrap();
         create_archive(root, &entries, &legacy_checkpoints_dir(root), id).unwrap();
@@ -524,12 +830,18 @@ mod tests {
             std::fs::write(root.join("extra.txt"), "new\n").unwrap();
             let out = exec_rewind(ctx, &json!({"id": "test"}));
             assert!(out.contains("Rewound workspace"), "{out}");
-            assert!(!out.contains("Warning"), "{out}");
+            assert!(!out.contains("incomplete"), "{out}");
             assert_eq!(read(root.join("a.txt")), "one\n");
             assert_eq!(read(root.join("sub/b.txt")), "two\n");
             assert_eq!(read(root.join(".git/HEAD")), "after");
             assert!(!root.join("extra.txt").exists());
-            assert!(!root.join(".spavn").exists(), "staging must be removed");
+            assert!(!Staging::at(root).path.exists(), "staging must be gone");
+            // What was replaced stays at hand until `clean`.
+            let previous = previous_dir(root);
+            assert_eq!(read(previous.join("old/extra.txt")), "new\n");
+            assert_eq!(read(previous.join(".gitignore")), "*\n");
+            assert!(exec_checkpoint(ctx, &json!({"op": "clean"})).contains("Removed"));
+            assert!(!previous.exists());
         });
     }
 
@@ -565,38 +877,42 @@ mod tests {
             }
             let out = exec_rewind(ctx, &json!({"id": "good"}));
             assert!(out.contains("safety checkpoint failed"), "{out}");
-            assert!(!Staging::path_for(root).exists(), "lock must be released");
+            assert!(!Staging::at(root).path.exists(), "staging must be gone");
             assert_eq!(read(root.join("a.txt")), "precious\n");
             assert!(locked.exists());
             assert_eq!(list_archives(&dir).len(), 1);
-            assert_eq!(
-                std::fs::read_dir(&dir).unwrap().count(),
-                1,
-                "no .partial left"
-            );
+            assert_no_partial(&dir);
         });
     }
 
     /// Staging holding a different `a.txt`, ready for `swap`.
     fn staged(root: &Path) -> Staging {
-        let staging = Staging::acquire(root).unwrap();
+        let staging = Staging::create(root).unwrap();
         std::fs::write(staging.incoming().join("a.txt"), "snapshot\n").unwrap();
         staging
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failure_after_some_moves_is_rolled_back() {
+        use std::os::unix::fs::PermissionsExt;
         with_workspace(|root, _| {
             let staging = staged(root);
-            // Entries move in name order: `a.txt` is already out when `sub` hits this blocker.
-            std::fs::write(staging.replaced().join("sub"), "blocker").unwrap();
-            let err = swap(
-                root,
-                &staging,
-                || panic!("must fail during the first move"),
-                || Ok(()),
-            );
-            assert!(err.unwrap_err().contains("workspace left unchanged"));
+            let sub = root.join("sub");
+            let set = |mode| {
+                std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            // Moving a directory to another parent needs write access to it. Entries move in name
+            // order, so `a.txt` is already out when `sub` fails.
+            set(0o555);
+            if std::fs::write(sub.join("probe"), "").is_ok() {
+                set(0o755);
+                return; // running as root
+            }
+            let unreachable = || panic!("must fail during the first move");
+            let err = swap(root, &staging, unreachable, || Ok(())).unwrap_err();
+            set(0o755);
+            assert!(err.contains("workspace left unchanged"), "{err}");
             assert_eq!(read(root.join("a.txt")), "one\n");
             assert_eq!(read(root.join("sub/b.txt")), "two\n");
             assert!(!root.join(".spavn").exists());
@@ -625,7 +941,7 @@ mod tests {
             let staging = staged(root);
             std::fs::write(root.join("a.txt"), "late edit\n").unwrap();
             let id = swap(root, &staging, || {}, || save_replaced(root, &staging)).unwrap();
-            staging.discard().unwrap();
+            staging.finish(root, false).unwrap();
             assert_eq!(read(root.join("a.txt")), "snapshot\n");
             let out = exec_rewind(ctx, &json!({"id": id}));
             assert!(out.contains("Rewound workspace"), "{out}");
@@ -639,7 +955,7 @@ mod tests {
         with_workspace(|root, ctx| {
             let nested = [
                 "src/target/mod.rs",
-                "vendor/lib/.git/HEAD",
+                "vendor/lib/.spavn/x",
                 "pkg/node_modules/x",
             ];
             let write_all = |text: &str| {
@@ -685,7 +1001,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .path();
-            assert_eq!(read(aside.join("a.txt")), "late edit\n");
+            assert_eq!(read(aside.join("new/a.txt")), "late edit\n");
         });
     }
 
@@ -698,24 +1014,240 @@ mod tests {
             let dir = checkpoints_dir(root);
             let entries = checkpoint_entries(root).unwrap();
             assert!(create_archive(root, &entries, &dir, "foo.tar.gz").is_err());
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            assert_eq!(list_archives(&dir).len(), 1);
+            assert_no_partial(&dir);
+        });
+    }
+
+    /// Runs `swap` and kills it by panicking, which leaves staging exactly as a crash would.
+    fn killed(root: &Path, between: impl FnOnce(), keep: impl FnOnce() -> Result<(), String>) {
+        let staging = staged(root);
+        let run = std::panic::AssertUnwindSafe(|| swap(root, &staging, between, keep));
+        let _ = std::panic::catch_unwind(run);
+        assert!(staging.path.exists());
+    }
+
+    #[test]
+    fn a_rewind_killed_before_the_commit_is_undone_by_the_next_command() {
+        with_workspace(|root, ctx| {
+            killed(root, || panic!("killed between the moves"), || Ok(()));
+            assert!(!root.join("a.txt").exists());
+            let out = exec_checkpoint(ctx, &json!({"op": "create", "id": "one"}));
+            assert!(out.contains("was undone"), "{out}");
+            assert_eq!(read(root.join("a.txt")), "one\n");
+            assert_eq!(read(root.join("sub/b.txt")), "two\n");
+
+            killed(root, || {}, || panic!("killed while archiving"));
+            assert_eq!(read(root.join("a.txt")), "snapshot\n");
+            let out = exec_checkpoint(ctx, &json!({"op": "create", "id": "two"}));
+            assert!(out.contains("was undone"), "{out}");
+            assert_eq!(read(root.join("a.txt")), "one\n");
+            assert_eq!(read(root.join("sub/b.txt")), "two\n");
         });
     }
 
     #[test]
-    fn an_interrupted_rewind_blocks_new_ones_and_names_the_leftovers() {
+    fn a_rewind_killed_during_the_first_move_or_the_rollback_is_undone() {
+        with_workspace(|root, _| {
+            // First move: `a.txt` is out, `sub` is not, no marker yet.
+            let staging = staged(root);
+            std::fs::create_dir(staging.path.join("names")).unwrap();
+            std::fs::write(staging.path.join("names/a.txt"), "").unwrap();
+            std::fs::rename(root.join("a.txt"), staging.replaced().join("a.txt")).unwrap();
+            recover(root).unwrap();
+            assert_eq!(read(root.join("a.txt")), "one\n");
+
+            // Rollback: the snapshot is back in staging and one original is already home.
+            killed(root, || {}, || panic!("killed while archiving"));
+            std::fs::rename(root.join("a.txt"), staging.incoming().join("a.txt")).unwrap();
+            std::fs::rename(staging.replaced().join("a.txt"), root.join("a.txt")).unwrap();
+            recover(root).unwrap();
+            assert_eq!(read(root.join("a.txt")), "one\n");
+            assert_eq!(read(root.join("sub/b.txt")), "two\n");
+            assert!(!staging.path.exists());
+        });
+    }
+
+    #[test]
+    fn a_rewind_killed_after_the_commit_is_completed() {
+        with_workspace(|root, _| {
+            let staging = staged(root);
+            swap(root, &staging, || {}, || Ok(())).unwrap();
+            let note = recover(root).unwrap().unwrap();
+            assert!(note.contains("completed"), "{note}");
+            assert_eq!(read(root.join("a.txt")), "snapshot\n");
+            assert_eq!(read(previous_dir(root).join("old/a.txt")), "one\n");
+            assert!(recover(root).unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn a_blocked_recovery_keeps_both_files_and_finishes_once_unblocked() {
+        with_workspace(|root, ctx| {
+            killed(root, || panic!("killed between the moves"), || Ok(()));
+            std::fs::write(root.join("a.txt"), "newer\n").unwrap();
+            let create = json!({"op": "create", "id": "later"});
+            let out = exec_checkpoint(ctx, &create);
+            assert!(out.contains("could not be moved back"), "{out}");
+            assert_eq!(read(root.join("a.txt")), "newer\n");
+            assert_eq!(read(Staging::at(root).replaced().join("a.txt")), "one\n");
+            std::fs::rename(root.join("a.txt"), root.join("mine.txt")).unwrap();
+            let out = exec_checkpoint(ctx, &create);
+            assert!(out.contains("was undone"), "{out}");
+            assert_eq!(read(root.join("a.txt")), "one\n");
+            assert_eq!(read(root.join("mine.txt")), "newer\n");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permissions_survive_a_rewind() {
+        use std::os::unix::fs::PermissionsExt;
+        with_workspace(|root, ctx| {
+            let file = root.join("a.txt");
+            let set = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode));
+            set(0o666).unwrap();
+            save(ctx, "good");
+            set(0o600).unwrap();
+            assert!(exec_rewind(ctx, &json!({"id": "good"})).contains("Rewound workspace"));
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o666, "the umask must not strip group write");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_previous_tree_that_cannot_be_deleted_does_not_block_the_next_rewind() {
+        use std::os::unix::fs::PermissionsExt;
         with_workspace(|root, ctx| {
             save(ctx, "good");
-            let staging = Staging::acquire(root).unwrap();
-            std::fs::write(staging.replaced().join("only-copy"), "x").unwrap();
+            assert!(exec_rewind(ctx, &json!({})).contains("Rewound workspace"));
+            let locked = previous_dir(root).join("old/sub");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let out = exec_rewind(ctx, &json!({}));
+            assert!(out.contains("Rewound workspace"), "{out}");
+            assert!(!out.contains("incomplete"), "{out}");
+            assert!(leftover_dirs(root)
+                .iter()
+                .all(|d| d.ends_with("rewind-previous")));
+            assert!(exec_checkpoint(ctx, &json!({"op": "clean"})).contains("Removed"));
+            assert!(leftover_dirs(root).is_empty());
+        });
+    }
+
+    #[test]
+    fn a_rewind_killed_after_the_commit_keeps_newer_nested_history() {
+        with_workspace(|root, ctx| {
+            let head = |dir: &Path| dir.join("vendor/lib/.git/HEAD");
+            std::fs::create_dir_all(head(root).parent().unwrap()).unwrap();
+            std::fs::write(head(root), "original").unwrap();
+            let staging = staged(root);
+            std::fs::create_dir_all(head(&staging.incoming()).parent().unwrap()).unwrap();
+            std::fs::write(head(&staging.incoming()), "from the snapshot").unwrap();
+            swap(root, &staging, || {}, || Ok(())).unwrap(); // committed, then killed
+            std::fs::write(head(root), "commits made after the kill").unwrap();
+            let out = exec_checkpoint(ctx, &json!({"op": "create", "id": "next"}));
+            assert!(out.contains("set aside in"), "{out}");
+            assert_eq!(read(head(root)), "original");
+            // Neither the next rewind nor `clean` may delete what was set aside.
+            save(ctx, "good");
+            assert!(exec_rewind(ctx, &json!({"id": "good"})).contains("Rewound workspace"));
+            exec_checkpoint(ctx, &json!({"op": "clean"}));
+            let aside = std::fs::read_dir(root.join(".spavn"))
+                .unwrap()
+                .flatten()
+                .find(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("rewind-discarded-")
+                })
+                .expect("the displaced .git must still exist")
+                .path();
+            let kept = std::fs::read_dir(aside)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(read(kept.join("HEAD")), "commits made after the kill");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_tree_in_a_failed_unpack_does_not_block_later_rewinds() {
+        use std::os::unix::fs::PermissionsExt;
+        with_workspace(|root, ctx| {
+            save(ctx, "good");
+            let staging = Staging::create(root).unwrap();
+            let locked = staging.incoming().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::write(locked.join("f"), "x").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+            staging.discard().unwrap();
+            assert!(!staging.path.exists());
+            assert!(exec_rewind(ctx, &json!({"id": "good"})).contains("Rewound workspace"));
+        });
+    }
+
+    #[test]
+    fn a_failure_after_recovery_still_reports_where_the_edits_went() {
+        with_workspace(|root, ctx| {
+            save(ctx, "bad");
+            let archive = checkpoints_dir(root).join("bad.tar.gz");
+            std::fs::write(&archive, b"not a tarball").unwrap();
+            killed(root, || {}, || panic!("killed while archiving"));
+            std::fs::write(root.join("a.txt"), "edited after the kill\n").unwrap();
+            let out = exec_rewind(ctx, &json!({"id": "bad"}));
+            assert!(out.contains("tar failed"), "{out}");
+            assert!(out.contains("rewind-discarded-"), "{out}");
+            assert_eq!(read(root.join("a.txt")), "one\n");
+        });
+    }
+
+    #[test]
+    fn a_running_command_locks_the_workspace() {
+        with_workspace(|root, ctx| {
+            save(ctx, "good");
+            let stale = checkpoints_dir(root).join("x.partial");
+            std::fs::write(&stale, "x").unwrap();
+            let lock = WorkspaceLock::acquire(root).unwrap();
+            assert!(!stale.exists(), "leftovers of a killed run are removed");
             for out in [
                 exec_rewind(ctx, &json!({})),
                 exec_checkpoint(ctx, &json!({"op": "create", "id": "half"})),
             ] {
-                assert!(out.contains("rewind-in-progress"), "{out}");
+                assert!(out.contains("is running in this workspace"), "{out}");
             }
-            assert_eq!(read(staging.replaced().join("only-copy")), "x");
-            assert_eq!(list_archives(&checkpoints_dir(root)).len(), 1);
+            drop(lock);
+            assert!(exec_rewind(ctx, &json!({})).contains("Rewound workspace"));
+        });
+    }
+
+    #[test]
+    fn nested_repositories_keep_their_current_history() {
+        with_workspace(|root, ctx| {
+            let repo = root.join("vendor/lib");
+            let write = |text: &str| {
+                std::fs::create_dir_all(repo.join(".git")).unwrap();
+                std::fs::write(repo.join(".git/HEAD"), text).unwrap();
+                std::fs::write(repo.join("lib.rs"), text).unwrap();
+            };
+            write("first");
+            save(ctx, "good");
+            write("second");
+            // A repository the snapshot does not know goes away, but stays recoverable.
+            std::fs::create_dir_all(root.join("added/.git")).unwrap();
+            std::fs::write(root.join("added/.git/HEAD"), "added").unwrap();
+            let out = exec_rewind(ctx, &json!({"id": "good"}));
+            assert!(out.contains("Rewound workspace"), "{out}");
+            assert_eq!(read(repo.join("lib.rs")), "first");
+            assert_eq!(read(repo.join(".git/HEAD")), "second");
+            assert!(!root.join("added").exists());
+            let out = exec_rewind(ctx, &json!({"id": SAFETY_PREFIX}));
+            assert!(out.contains("Rewound workspace"), "{out}");
+            assert_eq!(read(root.join("added/.git/HEAD")), "added");
+            assert_eq!(read(repo.join(".git/HEAD")), "second");
         });
     }
 
@@ -727,6 +1259,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             std::fs::write(root.join("a.txt"), "second\n").unwrap();
             save(ctx, "aaa");
+            // A copy or a backup restore can make the older archive look newer.
+            let older = checkpoints_dir(root).join("zzz.tar.gz");
+            let bytes = std::fs::read(&older).unwrap();
+            std::fs::remove_file(&older).unwrap();
+            std::fs::write(&older, bytes).unwrap();
             for _ in 0..2 {
                 std::fs::write(root.join("a.txt"), "scratch\n").unwrap();
                 let out = exec_rewind(ctx, &json!({}));
@@ -790,6 +1327,22 @@ mod tests {
             assert!(list_archives(&checkpoints_dir(root)).is_empty());
             assert_eq!(list_archives(&legacy_checkpoints_dir(root)).len(), 1);
         });
+    }
+
+    /// Manual trial on a copy of a real project:
+    /// `SPAVN_HOME=… SPAVN_TRIAL_ROOT=… SPAVN_TRIAL_OP=create|rewind cargo test -- --ignored trial`.
+    #[test]
+    #[ignore = "needs SPAVN_TRIAL_ROOT"]
+    fn trial_on_a_real_project() {
+        let root = PathBuf::from(std::env::var("SPAVN_TRIAL_ROOT").expect("SPAVN_TRIAL_ROOT"));
+        let mut ctx = context(&root);
+        let args = json!({"op": "create", "id": "trial"});
+        let out = match std::env::var("SPAVN_TRIAL_OP").as_deref() {
+            Ok("rewind") => exec_rewind(&mut ctx, &json!({"id": "trial"})),
+            _ => exec_checkpoint(&mut ctx, &args),
+        };
+        println!("{out}");
+        assert!(!out.contains("error"), "{out}");
     }
 
     #[test]

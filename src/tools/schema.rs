@@ -488,7 +488,7 @@ pub fn tool_definitions() -> Value {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "op": { "type": "string", "enum": ["create", "list", "delete"], "description": "Operation (default create)" },
+                        "op": { "type": "string", "enum": ["create", "list", "delete", "clean"], "description": "Operation (default create); clean removes the files kept from the last rewind" },
                         "id": { "type": "string", "description": "Checkpoint id/name (delete needs the exact id)" }
                     }
                 }
@@ -498,7 +498,7 @@ pub fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "rewind",
-                "description": "Restore the workspace to a saved checkpoint (latest when id is omitted). Saves a pre-rewind safety checkpoint first; preserves .git, .spavn, target, node_modules.",
+                "description": "Restore the workspace to a saved checkpoint (latest when id is omitted). Saves a pre-rewind safety checkpoint; preserves top-level .git, .spavn, target, node_modules and the .git of nested repositories. Stop dev servers and databases that write into the workspace first.",
                 "parameters": {
                     "type": "object",
                     "properties": {

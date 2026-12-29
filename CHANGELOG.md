@@ -6,7 +6,10 @@
 - **Fix, checkpoints on macOS and Windows silently skipped nested directories**: bsdtar applied the top-level `.git`, `.spavn`, `target` and `node_modules` exclusions at every depth, so `src/target` or a vendored repository's `.git` was missing from the archive and deleted by `rewind`.
 - **Fix, projects with the same directory name shared checkpoints**: storage is keyed by full path. Old archives are listed and restorable as `legacy:<id>`.
 - **Fix, `latest` picked by name**: it is now the newest user checkpoint, never a `pre-rewind-*` one. `delete` requires an exact id and `create` never replaces an existing one. Home and its parents are refused.
-- **Fix, files written during a rewind could be overwritten**: the swap stops instead, and an interrupted rewind blocks new ones and names the directory holding the set-aside files.
+- **Fix, files written during a rewind could be overwritten**: the swap stops instead. A rewind that was killed is undone or completed by the next `checkpoint` or `rewind`, and only one of them can run in a workspace at a time.
+- **Change, `rewind` keeps more**: nested repositories keep their current `.git`, and the replaced files stay in `.spavn/rewind-previous` until the next rewind or `checkpoint` op `clean`.
+- **Fix, `rewind` dropped group-write permissions**: the restore now keeps file modes instead of applying the umask.
+- **Fix, a hook, check or `bash` command that left a background process running hung forever**: output is returned one second after the command itself exits.
 - **Fix, commands could hang on a pipe held by a background process**: long-lived children (extensions, MCP, LSP, DAP, kernels, browser, background jobs) no longer inherit unrelated descriptors.
 - **Performance**: model requests share one HTTP agent and drain the stream tail, so consecutive calls reuse the TCP/TLS connection.
 - **CI**: the release workflow runs the full CI matrix before building.
