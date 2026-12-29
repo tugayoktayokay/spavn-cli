@@ -15,7 +15,7 @@ use crate::config::{byok_catalog, load_user_config, resolve_api_key, ModelConfig
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 

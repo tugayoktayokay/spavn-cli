@@ -257,20 +257,12 @@ where
             return;
         }
         let reader = BufReader::new(response.body_mut().as_reader());
-        for line in reader.lines() {
-            match line {
-                Ok(line) => {
-                    if tx.send(StreamEvent::Line(line)).is_err() {
-                        return;
-                    }
-                }
-                Err(err) => {
-                    let _ = tx.send(StreamEvent::Failed(format!("Stream read error: {}", err)));
-                    return;
-                }
-            }
-        }
-        let _ = tx.send(StreamEvent::End);
+        let pumped =
+            crate::http::pump_sse_lines(reader, |line| tx.send(StreamEvent::Line(line)).is_ok());
+        let _ = tx.send(match pumped {
+            Ok(()) => StreamEvent::End,
+            Err(err) => StreamEvent::Failed(format!("Stream read error: {}", err)),
+        });
     });
 
     let mut content = String::new();
