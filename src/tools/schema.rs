@@ -489,7 +489,7 @@ pub fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "op": { "type": "string", "enum": ["create", "list", "delete"], "description": "Operation (default create)" },
-                        "id": { "type": "string", "description": "Checkpoint id/name" }
+                        "id": { "type": "string", "description": "Checkpoint id/name (delete needs the exact id)" }
                     }
                 }
             }
@@ -502,7 +502,7 @@ pub fn tool_definitions() -> Value {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "id": { "type": "string", "description": "Checkpoint id or substring (default latest)" }
+                        "id": { "type": "string", "description": "Checkpoint id or unique substring (default: latest non-safety checkpoint)" }
                     }
                 }
             }
