@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Fix, `rewind` could destroy the workspace**: files were deleted before the archive was known to be readable, and a failed safety checkpoint was ignored. The snapshot is now unpacked to staging and swapped in by rename with rollback, and a failed safety checkpoint aborts the rewind.
+- **Fix, projects with the same directory name shared checkpoints**: storage is keyed by full path. Old archives are listed and restorable as `legacy:<id>`.
+- **Fix, `latest` picked by name**: it is now the newest user checkpoint, never a `pre-rewind-*` one. `delete` requires an exact id and `create` never replaces an existing one. Home and its parents are refused.
+- **Fix, files written during a rewind could be overwritten**: the swap stops instead, and an interrupted rewind blocks new ones and names the directory holding the set-aside files.
+- **Fix, commands could hang on a pipe held by a background process**: long-lived children (extensions, MCP, LSP, DAP, kernels, browser, background jobs) no longer inherit unrelated descriptors.
+- **Performance**: model requests share one HTTP agent and drain the stream tail, so consecutive calls reuse the TCP/TLS connection.
+- **CI**: the release workflow runs the full CI matrix before building.
+
 ## v0.2.50 (2026-12-14) — No Context Windows Guessed From Model Names
 
 ### Context Window (`src/router/mod.rs`, `src/router/openai.rs`)

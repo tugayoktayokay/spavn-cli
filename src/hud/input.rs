@@ -535,7 +535,7 @@ pub fn read_bottom_dock_input(
                             Some((3, csi_slice[0], csi_slice[1]))
                         } else if kbuf[idx] == b'['
                             && !csi_slice.is_empty()
-                            && matches!(csi_slice[0], b'a' | b'b' | b'c' | b'd')
+                            && matches!(csi_slice[0], b'a'..=b'd')
                         {
                             // rxvt Shift+Arrows: \x1b[a, \x1b[b, \x1b[c, \x1b[d
                             Some((2, b'2', csi_slice[0].to_ascii_uppercase()))
@@ -1430,27 +1430,26 @@ impl LiveSpinner {
                                             let bracket_ch = kbuf[bi];
                                             bi += 1;
                                             let csi_rem = &kbuf[bi..n];
-                                            let parsed_mod_csi: Option<(usize, u8, u8)> = if csi_rem
-                                                .starts_with(b"1;")
-                                                && csi_rem.len() >= 4
-                                            {
-                                                Some((4, csi_rem[2], csi_rem[3]))
-                                            } else if csi_rem.len() >= 2
-                                                && matches!(csi_rem[0], b'2'..=b'9')
-                                                && matches!(
-                                                    csi_rem[1],
-                                                    b'A' | b'B' | b'C' | b'D' | b'H' | b'F'
-                                                )
-                                            {
-                                                Some((2, csi_rem[0], csi_rem[1]))
-                                            } else if bracket_ch == b'['
-                                                && !csi_rem.is_empty()
-                                                && matches!(csi_rem[0], b'a' | b'b' | b'c' | b'd')
-                                            {
-                                                Some((1, b'2', csi_rem[0].to_ascii_uppercase()))
-                                            } else {
-                                                None
-                                            };
+                                            let parsed_mod_csi: Option<(usize, u8, u8)> =
+                                                if csi_rem.starts_with(b"1;") && csi_rem.len() >= 4
+                                                {
+                                                    Some((4, csi_rem[2], csi_rem[3]))
+                                                } else if csi_rem.len() >= 2
+                                                    && matches!(csi_rem[0], b'2'..=b'9')
+                                                    && matches!(
+                                                        csi_rem[1],
+                                                        b'A' | b'B' | b'C' | b'D' | b'H' | b'F'
+                                                    )
+                                                {
+                                                    Some((2, csi_rem[0], csi_rem[1]))
+                                                } else if bracket_ch == b'['
+                                                    && !csi_rem.is_empty()
+                                                    && matches!(csi_rem[0], b'a'..=b'd')
+                                                {
+                                                    Some((1, b'2', csi_rem[0].to_ascii_uppercase()))
+                                                } else {
+                                                    None
+                                                };
                                             if let Some((adv, mod_byte, final_b)) = parsed_mod_csi {
                                                 if matches!(mod_byte, b'2'..=b'9')
                                                     && matches!(

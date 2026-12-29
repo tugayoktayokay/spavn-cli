@@ -10,7 +10,12 @@ permissions:
   contents: write
 
 jobs:
+  # No artifact is built or published unless fmt, clippy and tests pass on the tagged commit.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: ci
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
