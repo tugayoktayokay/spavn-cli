@@ -1,0 +1,22 @@
+.github/workflows/ci.yml
+  h_8896a74f9763fb 7-11
+.github/workflows/release.yml
+  h_8896a74f9763fb 13-16,18
+CHANGELOG.md
+  h_8896a74f9763fb 3-12
+src/guard.rs
+  h_8896a74f9763fb 1489-1631
+src/hud/input.rs
+  h_8896a74f9763fb 538,1433-1452
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8d376cdca1c37395e0b766852daf4b478941da94",
+  "prompts": {},
+  "humans": {
+    "h_8896a74f9763fb": {
+      "author": "TUGAY OKTAY OKAY <tugayoktay.okay@globalbilgi.com.tr>"
+    }
+  }
+}
