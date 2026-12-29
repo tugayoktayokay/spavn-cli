@@ -51,12 +51,16 @@ fn check_root(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The counter keeps ids unique: the macOS clock only ticks in microseconds, so two threads can
+/// read the same time.
 fn stamp_id() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("cp-{stamp}")
+    format!("cp-{stamp}-{seq}")
 }
 
 fn run_tar(cmd: &mut Command) -> Result<(), String> {
@@ -70,20 +74,47 @@ fn run_tar(cmd: &mut Command) -> Result<(), String> {
     ))
 }
 
-/// Writes to a temporary name first, so a failed run never damages an existing archive.
-fn create_archive(root: &Path, dir: &Path, id: &str) -> Result<PathBuf, String> {
+/// Top-level entries of `root` that belong in a checkpoint. They are named to tar one by one because
+/// bsdtar (macOS, Windows) applies `--exclude=./target` at every depth, which silently dropped
+/// `src/target` or a vendored repository's `.git` from the archive.
+fn checkpoint_entries(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(|e| format!("read workspace: {e}"))? {
+        let name = entry
+            .map_err(|e| format!("read workspace: {e}"))?
+            .file_name();
+        if !PRESERVED.iter().any(|p| name == *p) {
+            entries.push(Path::new(".").join(name));
+        }
+    }
+    if entries.is_empty() {
+        return Err("nothing to archive: the workspace is empty".to_string());
+    }
+    Ok(entries)
+}
+
+/// Archives `entries` of `root`. Writes to a temporary name and never replaces an existing archive.
+fn create_archive(
+    root: &Path,
+    entries: &[PathBuf],
+    dir: &Path,
+    id: &str,
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("checkpoint dir: {e}"))?;
     crate::config::set_owner_only_mode(dir, 0o700);
     let archive = dir.join(format!("{id}{ARCHIVE_EXT}"));
     let partial = dir.join(format!("{id}.{}.partial", stamp_id()));
     let mut cmd = Command::new("tar");
     cmd.arg("-czf").arg(&partial).arg("-C").arg(root);
-    for name in PRESERVED {
-        cmd.arg(format!("--exclude=./{name}"));
-    }
-    let result = run_tar(cmd.arg(".")).and_then(|()| {
+    let result = run_tar(cmd.args(entries)).and_then(|()| {
         crate::config::set_owner_only_mode(&partial, 0o600);
-        std::fs::rename(&partial, &archive).map_err(|e| format!("checkpoint save: {e}"))
+        // On disk before a rewind deletes the originals. Windows needs write access to flush.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&partial)
+            .and_then(|f| f.sync_all())
+            .and_then(|()| rename_new(&partial, &archive))
+            .map_err(|e| format!("checkpoint save: {e}"))
     });
     if let Err(e) = result {
         let _ = std::fs::remove_file(&partial);
@@ -95,7 +126,7 @@ fn create_archive(root: &Path, dir: &Path, id: &str) -> Result<PathBuf, String> 
 fn archive_id(path: &Path) -> &str {
     path.file_name()
         .and_then(|n| n.to_str())
-        .map(|n| n.trim_end_matches(ARCHIVE_EXT))
+        .map(|n| n.strip_suffix(ARCHIVE_EXT).unwrap_or(n))
         .unwrap_or("?")
 }
 
@@ -166,7 +197,7 @@ fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     if to.symlink_metadata().is_ok() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            format!("{} appeared during the rewind", to.display()),
+            format!("{} already exists", to.display()),
         ));
     }
     std::fs::rename(from, to)
@@ -284,6 +315,26 @@ fn swap<T>(
             staging.path.display()
         ));
     }
+    // Once the snapshot was live, an editor may have saved into it: set it aside, do not delete it.
+    let was_live = moved
+        .iter()
+        .any(|(from, _)| from.starts_with(staging.incoming()));
+    if was_live {
+        let aside = root
+            .join(".spavn")
+            .join(format!("rewind-discarded-{}", stamp_id()));
+        if let Err(io) = std::fs::rename(staging.incoming(), &aside) {
+            return Err(format!(
+                "{e}; original files restored, but {} could not be set aside: {io}",
+                staging.path.display()
+            ));
+        }
+        let _ = staging.discard();
+        return Err(format!(
+            "{e}; original files restored. The snapshot, with any edit saved meanwhile, is in {}",
+            aside.display()
+        ));
+    }
     let _ = staging.discard();
     Err(format!("{e}; workspace left unchanged"))
 }
@@ -311,8 +362,13 @@ fn rewind_to(root: &Path, archive: &Path) -> Result<(String, Option<String>), St
 /// anything saved while the archive was being unpacked.
 fn save_replaced(root: &Path, staging: &Staging) -> Result<String, String> {
     let id = format!("{SAFETY_PREFIX}{}", stamp_id());
-    create_archive(&staging.replaced(), &checkpoints_dir(root), &id)
-        .map_err(|e| format!("safety checkpoint failed: {e}"))?;
+    create_archive(
+        &staging.replaced(),
+        &[PathBuf::from(".")],
+        &checkpoints_dir(root),
+        &id,
+    )
+    .map_err(|e| format!("safety checkpoint failed: {e}"))?;
     Ok(id)
 }
 
@@ -342,7 +398,8 @@ pub(crate) fn exec_checkpoint(ctx: &mut ToolContext, args: &Value) -> String {
             }
             let saved = check_root(&root)
                 .and_then(|()| Staging::check_idle(&root))
-                .and_then(|()| create_archive(&root, &dir, &id));
+                .and_then(|()| checkpoint_entries(&root))
+                .and_then(|entries| create_archive(&root, &entries, &dir, &id));
             match saved {
                 Ok(p) => format!("Checkpoint saved: {} ({})", id, p.display()),
                 Err(e) => format!("checkpoint error: {e}"),
@@ -395,9 +452,15 @@ pub(crate) fn exec_rewind(ctx: &mut ToolContext, args: &Value) -> String {
     let rewound = check_root(&root)
         .and_then(|()| resolve_archive(&root, id))
         .and_then(|archive| rewind_to(&root, &archive).map(|done| (archive, done)));
+    let legacy_note = if id.trim().starts_with(LEGACY_PREFIX) {
+        "\nNote: old-format archives made on macOS or Windows lack nested .git, .spavn, target and \
+         node_modules directories; recover those from the safety checkpoint."
+    } else {
+        ""
+    };
     match rewound {
         Ok((archive, (safety_id, warning))) => format!(
-            "Rewound workspace to {} (safety checkpoint: {}){}",
+            "Rewound workspace to {} (safety checkpoint: {}){}{legacy_note}",
             archive_id(&archive),
             safety_id,
             warning
@@ -442,6 +505,11 @@ mod tests {
     fn save(ctx: &mut ToolContext, id: &str) {
         let out = exec_checkpoint(ctx, &json!({"op": "create", "id": id}));
         assert!(out.contains(&format!("Checkpoint saved: {id}")), "{out}");
+    }
+
+    fn save_legacy(root: &Path, id: &str) {
+        let entries = checkpoint_entries(root).unwrap();
+        create_archive(root, &entries, &legacy_checkpoints_dir(root), id).unwrap();
     }
 
     #[test]
@@ -497,7 +565,7 @@ mod tests {
             }
             let out = exec_rewind(ctx, &json!({"id": "good"}));
             assert!(out.contains("safety checkpoint failed"), "{out}");
-            assert!(!root.join(".spavn").exists(), "staging must be released");
+            assert!(!Staging::path_for(root).exists(), "lock must be released");
             assert_eq!(read(root.join("a.txt")), "precious\n");
             assert!(locked.exists());
             assert_eq!(list_archives(&dir).len(), 1);
@@ -567,6 +635,74 @@ mod tests {
     }
 
     #[test]
+    fn nested_directories_named_like_preserved_ones_survive() {
+        with_workspace(|root, ctx| {
+            let nested = [
+                "src/target/mod.rs",
+                "vendor/lib/.git/HEAD",
+                "pkg/node_modules/x",
+            ];
+            let write_all = |text: &str| {
+                for path in nested {
+                    let path = root.join(path);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, text).unwrap();
+                }
+            };
+            let assert_all = |text: &str| {
+                for path in nested {
+                    assert_eq!(read(root.join(path)), text, "{path}");
+                }
+            };
+            write_all("first");
+            save(ctx, "nested");
+            write_all("second");
+            let out = exec_rewind(ctx, &json!({"id": "nested"}));
+            assert!(out.contains("Rewound workspace"), "{out}");
+            assert_all("first");
+            // The safety checkpoint must hold them too: it is the only copy of what was replaced.
+            let out = exec_rewind(ctx, &json!({"id": SAFETY_PREFIX}));
+            assert!(out.contains("Rewound workspace"), "{out}");
+            assert_all("second");
+        });
+    }
+
+    #[test]
+    fn an_edit_saved_before_a_failed_safety_checkpoint_is_kept() {
+        with_workspace(|root, _| {
+            let staging = staged(root);
+            let fail_late = || -> Result<(), String> {
+                std::fs::write(root.join("a.txt"), "late edit\n").unwrap();
+                Err("disk full".to_string())
+            };
+            let err = swap(root, &staging, || {}, fail_late).unwrap_err();
+            assert!(err.contains("rewind-discarded-"), "{err}");
+            assert_eq!(read(root.join("a.txt")), "one\n");
+            assert!(!staging.path.exists());
+            let aside = std::fs::read_dir(root.join(".spavn"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(read(aside.join("a.txt")), "late edit\n");
+        });
+    }
+
+    #[test]
+    fn an_id_that_looks_like_an_archive_name_is_not_replaced() {
+        with_workspace(|root, ctx| {
+            save(ctx, "foo.tar.gz");
+            let out = exec_checkpoint(ctx, &json!({"op": "create", "id": "foo.tar.gz"}));
+            assert!(out.contains("already exists"), "{out}");
+            let dir = checkpoints_dir(root);
+            let entries = checkpoint_entries(root).unwrap();
+            assert!(create_archive(root, &entries, &dir, "foo.tar.gz").is_err());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        });
+    }
+
+    #[test]
     fn an_interrupted_rewind_blocks_new_ones_and_names_the_leftovers() {
         with_workspace(|root, ctx| {
             save(ctx, "good");
@@ -618,7 +754,7 @@ mod tests {
     #[test]
     fn old_format_archives_need_the_legacy_prefix() {
         with_workspace(|root, ctx| {
-            create_archive(root, &legacy_checkpoints_dir(root), "fix").unwrap();
+            save_legacy(root, "fix");
             std::fs::write(root.join("a.txt"), "changed\n").unwrap();
             for args in [json!({}), json!({"id": "fix"})] {
                 let out = exec_rewind(ctx, &args);
@@ -638,7 +774,7 @@ mod tests {
     #[test]
     fn delete_takes_exact_ids_only_and_create_never_replaces() {
         with_workspace(|root, ctx| {
-            create_archive(root, &legacy_checkpoints_dir(root), "old").unwrap();
+            save_legacy(root, "old");
             save(ctx, "fix-1");
             for id in ["", "latest", "fix", "old"] {
                 let out = exec_checkpoint(ctx, &json!({"op": "delete", "id": id}));

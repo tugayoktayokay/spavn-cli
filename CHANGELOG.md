@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Fix, `rewind` could destroy the workspace**: files were deleted before the archive was known to be readable, and a failed safety checkpoint was ignored. The snapshot is now unpacked to staging and swapped in by rename with rollback, and a failed safety checkpoint aborts the rewind.
+- **Fix, checkpoints on macOS and Windows silently skipped nested directories**: bsdtar applied the top-level `.git`, `.spavn`, `target` and `node_modules` exclusions at every depth, so `src/target` or a vendored repository's `.git` was missing from the archive and deleted by `rewind`.
 - **Fix, projects with the same directory name shared checkpoints**: storage is keyed by full path. Old archives are listed and restorable as `legacy:<id>`.
 - **Fix, `latest` picked by name**: it is now the newest user checkpoint, never a `pre-rewind-*` one. `delete` requires an exact id and `create` never replaces an existing one. Home and its parents are refused.
 - **Fix, files written during a rewind could be overwritten**: the swap stops instead, and an interrupted rewind blocks new ones and names the directory holding the set-aside files.
