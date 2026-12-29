@@ -1,0 +1,16 @@
+CHANGELOG.md
+  h_8896a74f9763fb 6
+src/tools/checkpoint.rs
+  h_8896a74f9763fb 54-55,57-58,63,77-102,109,111-117,129,200,318-337,365-371,401-402,455-460,463,510-514,568,637-704,757,777
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0fb52053b0ffc6d684d657958bf32f32a4764aac",
+  "prompts": {},
+  "humans": {
+    "h_8896a74f9763fb": {
+      "author": "TUGAY OKTAY OKAY <tugayoktay.okay@globalbilgi.com.tr>"
+    }
+  }
+}
