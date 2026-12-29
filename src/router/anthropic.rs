@@ -238,6 +238,7 @@ where
         let mut response = match response {
             Ok(response) => response,
             Err(err) => {
+                crate::http::reset_stream_pool();
                 let _ = tx.send(StreamEvent::Failed(format!(
                     "Upstream request failed: {}",
                     err

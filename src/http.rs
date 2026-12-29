@@ -13,7 +13,13 @@ use std::time::{Duration, SystemTime};
 /// `Instant`, which stands still while the machine sleeps: after a resume a dead connection would
 /// look fresh and swallow the request. So the pool is also dropped by wall-clock idle time.
 pub fn agent_stream() -> ureq::Agent {
-    let mut slot = STREAM_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pooled_agent(&STREAM_POOL)
+}
+
+type StreamPool = Mutex<Option<(ureq::Agent, SystemTime)>>;
+
+fn pooled_agent(pool: &StreamPool) -> ureq::Agent {
+    let mut slot = pool.lock().unwrap_or_else(|e| e.into_inner());
     let now = SystemTime::now();
     let agent = match slot.take() {
         Some((agent, last_used)) if pool_is_fresh(last_used, now) => agent,
@@ -27,7 +33,7 @@ pub fn agent_stream() -> ureq::Agent {
 /// to stay under the idle limits of common NATs and proxies.
 const STREAM_IDLE: Duration = Duration::from_secs(30);
 
-static STREAM_POOL: Mutex<Option<(ureq::Agent, SystemTime)>> = Mutex::new(None);
+static STREAM_POOL: StreamPool = Mutex::new(None);
 
 /// A clock that went backwards counts as stale.
 fn pool_is_fresh(last_used: SystemTime, now: SystemTime) -> bool {
@@ -65,6 +71,16 @@ fn is_sse_terminal(line: &str) -> bool {
     })
 }
 
+/// After a transport error the other pooled sockets are suspect too (network change, VPN toggle):
+/// a retry must dial fresh.
+pub(crate) fn reset_stream_pool() {
+    clear_pool(&STREAM_POOL);
+}
+
+fn clear_pool(pool: &StreamPool) {
+    *pool.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Forwards response lines to `send` until EOF, or until `send` returns false (receiver gone).
 ///
 /// The receiver leaves at the terminal event, a few bytes before the body really ends, and ureq
@@ -82,7 +98,10 @@ pub(crate) fn pump_sse_lines(
         let line = match line {
             Ok(line) => line,
             Err(_) if receiver_gone => return Ok(()),
-            Err(err) => return Err(err),
+            Err(err) => {
+                reset_stream_pool();
+                return Err(err);
+            }
         };
         finished = finished || is_sse_terminal(&line);
         if !receiver_gone {
@@ -596,7 +615,15 @@ mod tests {
     }
 
     /// Keep-alive SSE server; reports how many TCP connections `requests` calls needed.
-    fn connections_used(body: &'static str, terminal: &'static str, requests: usize) -> usize {
+    ///
+    /// Uses its own pool: router tests that provoke transport errors clear the global one.
+    fn connections_used(
+        body: &'static str,
+        terminal: &'static str,
+        requests: usize,
+        after_each: impl Fn(&StreamPool),
+    ) -> usize {
+        let pool = StreamPool::new(None);
         use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -636,7 +663,7 @@ mod tests {
             }
         });
         for _ in 0..requests {
-            let mut response = agent_stream()
+            let mut response = pooled_agent(&pool)
                 .post(&format!("http://127.0.0.1:{port}/v1/chat"))
                 .send("{}")
                 .unwrap();
@@ -649,6 +676,7 @@ mod tests {
                 keep
             })
             .unwrap();
+            after_each(&pool);
         }
         accepted.load(Ordering::SeqCst)
     }
@@ -656,7 +684,7 @@ mod tests {
     #[test]
     fn consecutive_model_streams_reuse_one_connection() {
         assert_eq!(
-            connections_used("data: {}\n\ndata: [DONE]\n\n", "data: [DONE]", 3),
+            connections_used("data: {}\n\ndata: [DONE]\n\n", "data: [DONE]", 3, |_| {}),
             1
         );
         let stop = r#"data: {"type":"message_stop"}"#;
@@ -664,9 +692,18 @@ mod tests {
             connections_used(
                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
                 stop,
-                3
+                3,
+                |_| {}
             ),
             1
+        );
+    }
+
+    #[test]
+    fn a_cleared_pool_dials_fresh() {
+        assert_eq!(
+            connections_used("data: [DONE]\n\n", "data: [DONE]", 3, clear_pool),
+            3
         );
     }
 
