@@ -1406,6 +1406,20 @@ fn register_and_monitor_bg_child(
     job_id
 }
 
+/// Waits for a reader thread, but only until `deadline`. A background process that inherited the
+/// pipe (`npm run dev &`) keeps it open long after the command itself is gone; what was read so far
+/// is already in the tap.
+fn join_reader(handle: Option<std::thread::JoinHandle<()>>, deadline: Instant) {
+    let Some(handle) = handle else { return };
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = handle.join();
+}
+
 fn run_bash_with_omp_lifecycle(
     mut cmd: Command,
     command_str: &str,
@@ -1467,12 +1481,9 @@ fn run_bash_with_omp_lifecycle(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if let Some(h) = out_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = err_handle {
-                    let _ = h.join();
-                }
+                let grace = Instant::now() + crate::tools::PIPE_GRACE;
+                join_reader(out_handle, grace);
+                join_reader(err_handle, grace);
                 #[cfg(unix)]
                 let code = {
                     use std::os::unix::process::ExitStatusExt;
@@ -1498,12 +1509,9 @@ fn run_bash_with_omp_lifecycle(
             Ok(None) => {
                 if crate::is_interrupted() {
                     kill_child_process_group(&mut child);
-                    if let Some(h) = out_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = err_handle {
-                        let _ = h.join();
-                    }
+                    let grace = Instant::now() + crate::tools::PIPE_GRACE;
+                    join_reader(out_handle, grace);
+                    join_reader(err_handle, grace);
                     let (stdout, stderr) = if let Ok(mut g) = tap.lock() {
                         (std::mem::take(&mut g.stdout), std::mem::take(&mut g.stderr))
                     } else {
@@ -1560,12 +1568,9 @@ fn run_bash_with_omp_lifecycle(
                 if let Some(dl) = hard_deadline {
                     if Instant::now() >= dl {
                         kill_child_process_group(&mut child);
-                        if let Some(h) = out_handle {
-                            let _ = h.join();
-                        }
-                        if let Some(h) = err_handle {
-                            let _ = h.join();
-                        }
+                        let grace = Instant::now() + crate::tools::PIPE_GRACE;
+                        join_reader(out_handle, grace);
+                        join_reader(err_handle, grace);
                         let (stdout, stderr) = if let Ok(mut g) = tap.lock() {
                             (std::mem::take(&mut g.stdout), std::mem::take(&mut g.stderr))
                         } else {
@@ -2040,6 +2045,30 @@ mod security_tests {
         assert_eq!(
             inject_go_test_default_timeout(r#"git commit -m "fix go test ./..." && echo ok"#, 90),
             r#"git commit -m "fix go test ./..." && echo ok"#
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn a_background_process_holding_the_pipe_does_not_hang_bash() {
+        let command = "sleep 20 & echo ready";
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", command]);
+        let started = Instant::now();
+        let outcome = run_bash_with_omp_lifecycle(cmd, command, 1, Some(60), None, None).unwrap();
+        let BashLifecycleOutcome::Completed { code, stdout, .. } = outcome else {
+            panic!("the command must complete, not be promoted");
+        };
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8_lossy(&stdout), "ready\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
         );
     }
 }
